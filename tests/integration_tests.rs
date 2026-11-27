@@ -2,13 +2,14 @@
 
 use kp_crm_sync::audit::AuditLogger;
 use kp_crm_sync::cdc::consumer::MariaDbDirtyTableReader;
-use kp_crm_sync::cdc::contract::{AckStatus, CdcAction, CdcRecord, CdcSourceReader};
+use kp_crm_sync::cdc::contract::{AckDiagnosis, AckStatus, CdcAction, CdcRecord, CdcSourceReader};
 use kp_crm_sync::config::AppConfig;
 use kp_crm_sync::database::{DatabaseService, DbPools};
 use kp_crm_sync::domain::table::CrmTable;
 use kp_crm_sync::error::CdcError;
 use kp_crm_sync::reconciliation::ReconciliationEngine;
 use kp_crm_sync::reports::{PeriodManager, ReportExecutor, ReportQueue};
+use kp_crm_sync::sync::bootstrap::BootstrapEngine;
 use kp_crm_sync::sync::lock::DistributedSyncLock;
 use kp_crm_sync::sync::SyncEngine;
 use sqlx::Row;
@@ -53,6 +54,23 @@ async fn setup_pools() -> DbPools {
     let _ = sqlx::query("DELETE FROM kp_crm_replica_v3_test.users")
         .execute(&pools.target)
         .await;
+
+    // Limpiar tablas temporales de staging residuales si existieran de ejecuciones anteriores
+    if let Ok(stage_rows) = sqlx::query(
+        "SELECT CAST(TABLE_NAME AS CHAR) AS table_name FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME LIKE '_stage_%'",
+    )
+    .bind(&config.target_schema)
+    .fetch_all(&pools.target)
+    .await
+    {
+        for r in stage_rows {
+            if let Ok(tbl) = r.try_get::<String, _>("table_name") {
+                let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{}`.`{}`", config.target_schema, tbl))
+                    .execute(&pools.target)
+                    .await;
+            }
+        }
+    }
 
     pools
 }
@@ -1178,4 +1196,250 @@ async fn test_pilot_isolated_user_permissions() {
 
     // Probar que el doctor funciona limpiamente sin consultar kp_reportes cuando execute_reports = false
     assert!(!config.execute_reports);
+}
+
+#[tokio::test]
+async fn test_bootstrap_atomicity_over_existing_baseline_and_rollback_on_failure() {
+    let pools = setup_pools().await;
+    let config = AppConfig::load().unwrap();
+
+    let bootstrap =
+        BootstrapEngine::new(pools.source.clone(), pools.target.clone(), config.clone());
+
+    // 1. Ejecutar bootstrap inicial
+    let summary1 = bootstrap
+        .run_bootstrap(500, false)
+        .await
+        .expect("Primer bootstrap debe tener éxito");
+    assert!(!summary1.epoch.is_empty());
+
+    let local_epoch1 = AuditLogger::get_local_epoch(&pools.target, &config.control_db)
+        .await
+        .unwrap()
+        .expect("Debe existir época local tras bootstrap");
+    assert_eq!(local_epoch1, summary1.epoch);
+
+    // 2. Re-ejecutar bootstrap sobre un baseline existente: debe sobrescribir atómicamente y confirmar
+    let summary2 = bootstrap
+        .run_bootstrap(500, false)
+        .await
+        .expect("Bootstrap sobre baseline existente debe tener éxito");
+    assert_eq!(summary2.epoch, summary1.epoch);
+
+    let local_epoch2 = AuditLogger::get_local_epoch(&pools.target, &config.control_db)
+        .await
+        .unwrap()
+        .expect("Debe existir época local tras segundo bootstrap");
+    assert_eq!(local_epoch2, summary2.epoch);
+
+    // 3. Simular fallo antes del COMMIT (ejemplo: captura desactivada en origen durante preparación)
+    let _ = sqlx::query("UPDATE crm_sync_state SET capture_active = 0 WHERE id = 1")
+        .execute(&pools.source)
+        .await;
+
+    let fail_res = bootstrap.run_bootstrap(500, false).await;
+    assert!(
+        fail_res.is_err(),
+        "Debe fallar si la captura está inactiva antes del commit"
+    );
+
+    // Restaurar captura
+    let _ = sqlx::query("UPDATE crm_sync_state SET capture_active = 1 WHERE id = 1")
+        .execute(&pools.source)
+        .await;
+
+    // Verificar que el baseline anterior y la época local permanecen intactos
+    let local_epoch_after_fail = AuditLogger::get_local_epoch(&pools.target, &config.control_db)
+        .await
+        .unwrap()
+        .expect("Época local debe conservarse tras fallo antes de commit");
+    assert_eq!(local_epoch_after_fail, local_epoch2);
+}
+
+#[tokio::test]
+async fn test_bootstrap_dry_run_is_strictly_read_only() {
+    let pools = setup_pools().await;
+    let config = AppConfig::load().unwrap();
+
+    // Contar filas antes del dry-run
+    let count_before: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) AS cnt FROM `{}`.`users`",
+        config.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get("cnt");
+
+    let bootstrap =
+        BootstrapEngine::new(pools.source.clone(), pools.target.clone(), config.clone());
+
+    // Ejecutar simulación
+    let summary = bootstrap
+        .run_bootstrap(500, true)
+        .await
+        .expect("Dry-run debe tener éxito");
+    assert!(summary.dry_run, "El resumen debe marcar dry_run = true");
+
+    // Verificar que no se crearon tablas de staging en destino
+    let stage_tables: Vec<String> = sqlx::query(
+        "SELECT CAST(TABLE_NAME AS CHAR) AS table_name FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME LIKE '_stage_%'",
+    )
+    .bind(&config.target_schema)
+    .fetch_all(&pools.target)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| r.get("table_name"))
+    .collect();
+
+    assert!(
+        stage_tables.is_empty(),
+        "Dry-run no debe dejar tablas de staging en destino: {:?}",
+        stage_tables
+    );
+
+    // Verificar que el conteo en tablas persistentes no cambió
+    let count_after: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) AS cnt FROM `{}`.`users`",
+        config.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get("cnt");
+
+    assert_eq!(
+        count_before, count_after,
+        "Dry-run no debe modificar datos en las tablas de destino"
+    );
+}
+
+#[tokio::test]
+async fn test_rejected_ack_diagnosis_same_revision_pending_and_epoch_mismatch() {
+    let pools = setup_pools().await;
+    let reader = MariaDbDirtyTableReader::new(pools.source.clone());
+    let state = reader.get_state().await.unwrap();
+
+    let test_rev = "550e8400-e29b-41d4-a716-446655440000";
+    let newer_rev = "660e8400-e29b-41d4-a716-446655440001";
+
+    // 1. Insertar fila con test_rev en crm_sync_dirty
+    let _ = sqlx::query("INSERT INTO crm_sync_dirty (tabla, fila_id, revision, fecha_utc) VALUES ('users', 99999, ?, UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE revision = VALUES(revision)")
+        .bind(test_rev)
+        .execute(&pools.source)
+        .await;
+
+    // Caso A: Misma revisión en dirty -> SameRevisionStillPending
+    let diag_same = reader
+        .diagnose_rejected_ack(&state.epoch, "users", 99999, test_rev)
+        .await
+        .unwrap();
+    assert_eq!(
+        diag_same,
+        AckDiagnosis::SameRevisionStillPending {
+            current_revision: test_rev.into()
+        }
+    );
+
+    // Caso B: Revisión diferente en dirty -> Superseded
+    let diag_super = reader
+        .diagnose_rejected_ack(&state.epoch, "users", 99999, newer_rev)
+        .await
+        .unwrap();
+    assert_eq!(
+        diag_super,
+        AckDiagnosis::Superseded {
+            current_revision: test_rev.into()
+        }
+    );
+
+    // Caso C: Fila eliminada de dirty -> AlreadyAbsent
+    let _ = sqlx::query("DELETE FROM crm_sync_dirty WHERE tabla = 'users' AND fila_id = 99999")
+        .execute(&pools.source)
+        .await;
+    let diag_absent = reader
+        .diagnose_rejected_ack(&state.epoch, "users", 99999, test_rev)
+        .await
+        .unwrap();
+    assert_eq!(diag_absent, AckDiagnosis::AlreadyAbsent);
+
+    // Caso D: Epoch modificado -> EpochMismatchOrInactive
+    let diag_mismatch = reader
+        .diagnose_rejected_ack(
+            "00000000-0000-0000-0000-000000000000",
+            "users",
+            99999,
+            test_rev,
+        )
+        .await
+        .unwrap();
+    assert_eq!(diag_mismatch, AckDiagnosis::EpochMismatchOrInactive);
+}
+
+#[tokio::test]
+async fn test_distributed_sync_lock_source_isolation_different_targets() {
+    let pools = setup_pools().await;
+    let config = AppConfig::load().unwrap();
+
+    let run_id1 = Uuid::new_v4();
+    let run_id2 = Uuid::new_v4();
+
+    // Generar nombres para dos consumidores con el mismo origen pero destinos diferentes
+    let lock_name1 =
+        DistributedSyncLock::generate_lock_name(&config.source_db_name, "kp_crm_replica_v3_test");
+    let lock_name2 =
+        DistributedSyncLock::generate_lock_name(&config.source_db_name, "kp_crm_replica_other");
+
+    // Ambos deben generar el mismo nombre de bloqueo para proteger el origen MariaDB
+    assert_eq!(
+        lock_name1, lock_name2,
+        "Consumidores del mismo origen deben compartir el mismo lock name"
+    );
+
+    let mut lock1 = DistributedSyncLock::new(
+        pools.target.clone(),
+        config.control_db.clone(),
+        lock_name1,
+        run_id1,
+    );
+    let mut lock2 = DistributedSyncLock::new(
+        pools.target.clone(),
+        config.control_db.clone(),
+        lock_name2,
+        run_id2,
+    );
+
+    // Lock 1 adquiere el bloqueo exclusivo
+    lock1
+        .acquire(5)
+        .await
+        .expect("Lock 1 debe adquirir bloqueo");
+
+    // Verificar propiedad del lock con IS_USED_LOCK = CONNECTION_ID()
+    lock1
+        .verify_connection()
+        .await
+        .expect("Lock 1 debe verificar propiedad activa");
+
+    // Lock 2 debe ser rechazado
+    let res2 = lock2.acquire(1).await;
+    assert!(
+        res2.is_err(),
+        "Lock 2 debe fallar porque Lock 1 ya posee el bloqueo del origen"
+    );
+
+    // Lock 1 libera
+    lock1.release().await.expect("Lock 1 debe liberar bloqueo");
+
+    // Lock 2 ahora puede adquirir
+    lock2
+        .acquire(5)
+        .await
+        .expect("Lock 2 debe poder adquirir tras liberación de Lock 1");
+    lock2
+        .verify_connection()
+        .await
+        .expect("Lock 2 debe verificar propiedad activa");
+    lock2.release().await.expect("Lock 2 debe liberar");
 }

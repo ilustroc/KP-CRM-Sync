@@ -11,6 +11,7 @@ pub enum AckResolution {
     Superseded,
     AlreadyAbsent,
     PendingEpochCheck,
+    PendingRetry,
 }
 
 impl AckResolution {
@@ -20,6 +21,7 @@ impl AckResolution {
             Self::Superseded => "superseded",
             Self::AlreadyAbsent => "already_absent",
             Self::PendingEpochCheck => "pending_epoch_check",
+            Self::PendingRetry => "pending_retry",
         }
     }
 
@@ -394,6 +396,40 @@ impl AuditLogger {
             .bind(baseline_run_id)
             .bind(notes)
             .execute(pool)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: format!("{}.crm_sync_state_local", control_db),
+                source: e,
+            })?;
+
+        Ok(())
+    }
+
+    /// Actualiza la época validada localmente en el VPS dentro de una transacción existente
+    pub async fn set_local_epoch_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+        control_db: &str,
+        epoch: &str,
+        baseline_run_id: Option<&str>,
+        notes: Option<&str>,
+    ) -> Result<()> {
+        let insert_sql = format!(
+            "INSERT INTO `{}`.`crm_sync_state_local` \
+             (id, epoch, baseline_run_id, validated_at_utc, notes) \
+             VALUES (1, ?, ?, UTC_TIMESTAMP(6), ?) \
+             ON DUPLICATE KEY UPDATE \
+                 epoch = VALUES(epoch), \
+                 baseline_run_id = VALUES(baseline_run_id), \
+                 validated_at_utc = VALUES(validated_at_utc), \
+                 notes = VALUES(notes)",
+            control_db
+        );
+
+        sqlx::query(&insert_sql)
+            .bind(epoch)
+            .bind(baseline_run_id)
+            .bind(notes)
+            .execute(&mut **tx)
             .await
             .map_err(|e| DatabaseError::QueryFailed {
                 target: format!("{}.crm_sync_state_local", control_db),

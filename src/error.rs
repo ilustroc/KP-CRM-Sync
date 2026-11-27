@@ -56,6 +56,9 @@ pub enum ConfigError {
     #[error("Operación --apply rechazada: Entorno no autorizado o flag KP_SYNC_ALLOW_APPLY=false")]
     ApplyNotAllowed,
 
+    #[error("Configuración de piloto inválida: {message}")]
+    PilotMisconfigured { message: String },
+
     #[error("Error leyendo directorio de credenciales systemd: {0}")]
     CredentialsDirError(String),
 }

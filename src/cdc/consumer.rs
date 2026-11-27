@@ -286,15 +286,60 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
         expected_epoch: &str,
         tabla: &str,
         fila_id: u64,
-        _expected_revision: &str,
+        expected_revision: &str,
     ) -> Result<AckDiagnosis> {
-        // 1. Verificar estado de captura y época en origen
-        let state = self.get_state().await?;
-        if !state.capture_active || state.epoch != expected_epoch {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| DatabaseError::ConnectionFailed {
+                target: "Diagnóstico consistente de ACK en origen".into(),
+                source: e,
+            })?;
+
+        sqlx::query("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| {
+                CdcError::ReadFailed(format!(
+                    "Error iniciando snapshot para diagnóstico ACK: {}",
+                    e
+                ))
+            })?;
+
+        // 1. Leer estado actual de captura y época bajo el snapshot
+        let state_query = format!(
+            "SELECT epoch, capture_active FROM `{}` WHERE id = 1",
+            self.state_table_name
+        );
+        let state_row = sqlx::query(&state_query)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| {
+                CdcError::ReadFailed(format!(
+                    "Error consultando crm_sync_state en diagnóstico: {}",
+                    e
+                ))
+            })?;
+
+        let (current_epoch, capture_active) = match state_row {
+            Some(r) => {
+                let ep = DatabaseService::decode_str_or_bytes(&r, "epoch");
+                let ca: u8 = r.try_get("capture_active").unwrap_or(0);
+                (ep, ca == 1)
+            }
+            None => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                return Ok(AckDiagnosis::EpochMismatchOrInactive);
+            }
+        };
+
+        if !capture_active || current_epoch != expected_epoch {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
             return Ok(AckDiagnosis::EpochMismatchOrInactive);
         }
 
-        // 2. Consultar crm_sync_dirty para determinar si la fila ya no está o fue reemplazada
+        // 2. Consultar crm_sync_dirty bajo la misma transacción
         let check_query = format!(
             "SELECT revision FROM `{}` WHERE tabla = ? AND fila_id = ?",
             self.dirty_table_name
@@ -302,7 +347,7 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
         let row_opt = sqlx::query(&check_query)
             .bind(tabla)
             .bind(fila_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *conn)
             .await
             .map_err(|e| {
                 CdcError::ReadFailed(format!(
@@ -311,12 +356,20 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
                 ))
             })?;
 
+        let _ = sqlx::query("COMMIT").execute(&mut *conn).await;
+
         match row_opt {
             Some(r) => {
                 let current_rev = DatabaseService::decode_str_or_bytes(&r, "revision");
-                Ok(AckDiagnosis::Superseded {
-                    current_revision: current_rev,
-                })
+                if current_rev != expected_revision {
+                    Ok(AckDiagnosis::Superseded {
+                        current_revision: current_rev,
+                    })
+                } else {
+                    Ok(AckDiagnosis::SameRevisionStillPending {
+                        current_revision: current_rev,
+                    })
+                }
             }
             None => Ok(AckDiagnosis::AlreadyAbsent),
         }

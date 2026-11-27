@@ -94,7 +94,7 @@ impl DistributedSyncLock {
         Ok(())
     }
 
-    /// Verifica que la conexión que mantiene el bloqueo siga activa
+    /// Verifica que la conexión que mantiene el bloqueo siga activa y sea dueña de GET_LOCK
     pub async fn verify_connection(&mut self) -> Result<()> {
         if !self.is_acquired {
             return Err(LockError::LockLost {
@@ -104,18 +104,60 @@ impl DistributedSyncLock {
         }
 
         if let Some(ref mut conn) = self.conn {
-            let ping_res = sqlx::query("SELECT 1").execute(&mut **conn).await;
-            if ping_res.is_err() {
+            let row = sqlx::query(
+                "SELECT IS_USED_LOCK(?) AS owner_conn_id, CONNECTION_ID() AS my_conn_id",
+            )
+            .bind(&self.lock_name)
+            .fetch_one(&mut **conn)
+            .await
+            .map_err(|e| {
+                self.is_acquired = false;
+                LockError::LockLost {
+                    lock_name: format!(
+                        "{}: fallo al verificar propiedad del lock: {}",
+                        self.lock_name, e
+                    ),
+                }
+            })?;
+
+            let owner_conn_id: Option<u64> = row
+                .try_get::<Option<u64>, _>("owner_conn_id")
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    row.try_get::<Option<i64>, _>("owner_conn_id")
+                        .ok()
+                        .flatten()
+                        .map(|v| v as u64)
+                });
+
+            let my_conn_id: u64 = row
+                .try_get::<u64, _>("my_conn_id")
+                .or_else(|_| row.try_get::<i64, _>("my_conn_id").map(|v| v as u64))
+                .map_err(|e| {
+                    self.is_acquired = false;
+                    LockError::LockLost {
+                        lock_name: format!(
+                            "{}: fallo leyendo CONNECTION_ID(): {}",
+                            self.lock_name, e
+                        ),
+                    }
+                })?;
+
+            if owner_conn_id != Some(my_conn_id) {
                 self.is_acquired = false;
                 tracing::error!(
                     lock = self.lock_name,
-                    "La conexión dedicada del lock exclusivo se perdió. Abortando escrituras."
+                    owner = ?owner_conn_id,
+                    my_conn = my_conn_id,
+                    "La conexión dedicada ya no es propietaria del lock exclusivo (IS_USED_LOCK != CONNECTION_ID). Abortando."
                 );
                 return Err(LockError::LockLost {
                     lock_name: self.lock_name.clone(),
                 }
                 .into());
             }
+
             Ok(())
         } else {
             self.is_acquired = false;
@@ -191,9 +233,23 @@ impl DistributedSyncLock {
     }
 }
 
-/// Genera el nombre del bloqueo exclusivo aislado por base de datos de origen y esquema de destino
-pub fn generate_lock_name(source_db: &str, target_schema: &str) -> String {
-    let raw = format!("crm_sync_lock_{}_{}", source_db, target_schema);
+impl Drop for DistributedSyncLock {
+    fn drop(&mut self) {
+        if self.is_acquired {
+            if let Some(conn) = self.conn.take() {
+                // Desconectar del pool para cerrar el socket TCP de inmediato, garantizando
+                // que el servidor MySQL libere automáticamente el advisory lock adquirido.
+                conn.detach();
+            }
+        }
+    }
+}
+
+/// Genera el nombre del bloqueo exclusivo aislado por base de datos de origen.
+/// Protege la cola CDC del origen para que dos consumidores no confirmen simultáneamente
+/// la misma fuente, independientemente del esquema de destino configurado.
+pub fn generate_lock_name(source_db: &str, _target_schema: &str) -> String {
+    let raw = format!("crm_sync_src_{}", source_db);
     if raw.len() > 64 {
         raw[..64].to_string()
     } else {

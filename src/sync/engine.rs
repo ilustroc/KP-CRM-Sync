@@ -156,6 +156,7 @@ impl SyncEngine {
                         "Recuperando revisiones pendientes de confirmación en origen..."
                     );
                     for rec in unconfirmed {
+                        sync_lock.verify_connection().await?;
                         match reader
                             .acknowledge_revision(
                                 &source_state.epoch,
@@ -166,7 +167,7 @@ impl SyncEngine {
                             .await
                         {
                             Ok(AckStatus::Confirmed) => {
-                                let _ = AuditLogger::mark_revision_ack_resolution(
+                                AuditLogger::mark_revision_ack_resolution(
                                     &self.target_pool,
                                     &self.config.control_db,
                                     &self.config.source_db_name,
@@ -176,7 +177,7 @@ impl SyncEngine {
                                     &rec.revision,
                                     AckResolution::Confirmed,
                                 )
-                                .await;
+                                .await?;
                             }
                             Ok(AckStatus::Rejected) => {
                                 match reader
@@ -189,7 +190,7 @@ impl SyncEngine {
                                     .await
                                 {
                                     Ok(AckDiagnosis::EpochMismatchOrInactive) => {
-                                        let _ = AuditLogger::mark_revision_ack_resolution(
+                                        AuditLogger::mark_revision_ack_resolution(
                                             &self.target_pool,
                                             &self.config.control_db,
                                             &self.config.source_db_name,
@@ -199,12 +200,12 @@ impl SyncEngine {
                                             &rec.revision,
                                             AckResolution::PendingEpochCheck,
                                         )
-                                        .await;
+                                        .await?;
                                         tracing::warn!("Recuperación de ACK pausada: época cambiada o captura inactiva");
                                         break;
                                     }
                                     Ok(AckDiagnosis::Superseded { .. }) => {
-                                        let _ = AuditLogger::mark_revision_ack_resolution(
+                                        AuditLogger::mark_revision_ack_resolution(
                                             &self.target_pool,
                                             &self.config.control_db,
                                             &self.config.source_db_name,
@@ -214,10 +215,10 @@ impl SyncEngine {
                                             &rec.revision,
                                             AckResolution::Superseded,
                                         )
-                                        .await;
+                                        .await?;
                                     }
                                     Ok(AckDiagnosis::AlreadyAbsent) => {
-                                        let _ = AuditLogger::mark_revision_ack_resolution(
+                                        AuditLogger::mark_revision_ack_resolution(
                                             &self.target_pool,
                                             &self.config.control_db,
                                             &self.config.source_db_name,
@@ -227,15 +228,51 @@ impl SyncEngine {
                                             &rec.revision,
                                             AckResolution::AlreadyAbsent,
                                         )
-                                        .await;
+                                        .await?;
+                                    }
+                                    Ok(AckDiagnosis::SameRevisionStillPending { .. }) => {
+                                        AuditLogger::mark_revision_ack_resolution(
+                                            &self.target_pool,
+                                            &self.config.control_db,
+                                            &self.config.source_db_name,
+                                            &source_state.epoch,
+                                            &rec.tabla,
+                                            rec.fila_id,
+                                            &rec.revision,
+                                            AckResolution::PendingRetry,
+                                        )
+                                        .await?;
+                                        tracing::warn!("Recuperación de ACK: revisión aún presente en dirty; se mantiene como PendingRetry");
                                     }
                                     Err(e) => {
-                                        tracing::warn!(error = %e, "Error diagnosticando ACK rechazado en recuperación");
+                                        tracing::warn!(error = %e, "Error diagnosticando ACK rechazado en recuperación; se mantiene pendiente");
+                                        AuditLogger::mark_revision_ack_resolution(
+                                            &self.target_pool,
+                                            &self.config.control_db,
+                                            &self.config.source_db_name,
+                                            &source_state.epoch,
+                                            &rec.tabla,
+                                            rec.fila_id,
+                                            &rec.revision,
+                                            AckResolution::PendingRetry,
+                                        )
+                                        .await?;
                                     }
                                 }
                             }
                             Err(e) => {
-                                tracing::warn!(error = %e, "Error al enviar ACK de recuperación");
+                                tracing::warn!(error = %e, "Error ejecutando ACK en recuperación; se mantiene pendiente");
+                                AuditLogger::mark_revision_ack_resolution(
+                                    &self.target_pool,
+                                    &self.config.control_db,
+                                    &self.config.source_db_name,
+                                    &source_state.epoch,
+                                    &rec.tabla,
+                                    rec.fila_id,
+                                    &rec.revision,
+                                    AckResolution::PendingRetry,
+                                )
+                                .await?;
                             }
                         }
                     }
@@ -261,7 +298,7 @@ impl SyncEngine {
             // Actualizar heartbeat del lock y verificar conexión
             if !is_dry_run {
                 sync_lock.verify_connection().await?;
-                let _ = sync_lock.heartbeat().await;
+                sync_lock.heartbeat().await?;
             }
 
             // Leer lote consistente: claves, estado y filas de negocio bajo una sola transacción corta
@@ -299,6 +336,11 @@ impl SyncEngine {
 
             summary.total_leidos += snapshot.records.len();
 
+            // Verificar propiedad del lock antes de escrituras críticas en réplica
+            if !is_dry_run {
+                sync_lock.verify_connection().await?;
+            }
+
             // Procesar lote transaccionalmente en réplica
             let batch_res = match BatchProcessor::process_snapshot_batch(
                 &self.target_pool,
@@ -327,6 +369,9 @@ impl SyncEngine {
 
             // Confirmar en MariaDB mediante stored procedure SOLO tras el COMMIT confirmado en réplica
             if !is_dry_run && !batch_res.confirmed_revisions.is_empty() {
+                // Verificar que la conexión sigue manteniendo el GET_LOCK exclusivo antes de enviar ACKs
+                sync_lock.verify_connection().await?;
+
                 for rec in &batch_res.confirmed_revisions {
                     match reader
                         .acknowledge_revision(
@@ -338,7 +383,7 @@ impl SyncEngine {
                         .await
                     {
                         Ok(AckStatus::Confirmed) => {
-                            let _ = AuditLogger::mark_revision_ack_resolution(
+                            AuditLogger::mark_revision_ack_resolution(
                                 &self.target_pool,
                                 &self.config.control_db,
                                 &self.config.source_db_name,
@@ -348,7 +393,7 @@ impl SyncEngine {
                                 &rec.revision,
                                 AckResolution::Confirmed,
                             )
-                            .await;
+                            .await?;
                         }
                         Ok(AckStatus::Rejected) => {
                             tracing::warn!(
@@ -367,7 +412,7 @@ impl SyncEngine {
                                 .await
                             {
                                 Ok(AckDiagnosis::EpochMismatchOrInactive) => {
-                                    let _ = AuditLogger::mark_revision_ack_resolution(
+                                    AuditLogger::mark_revision_ack_resolution(
                                         &self.target_pool,
                                         &self.config.control_db,
                                         &self.config.source_db_name,
@@ -377,14 +422,14 @@ impl SyncEngine {
                                         &rec.revision,
                                         AckResolution::PendingEpochCheck,
                                     )
-                                    .await;
+                                    .await?;
                                     let err_msg = "Época modificada o captura desactivada en origen durante ACK";
                                     tracing::error!(err_msg);
                                     loop_error = Some(err_msg.into());
                                     break;
                                 }
                                 Ok(AckDiagnosis::Superseded { .. }) => {
-                                    let _ = AuditLogger::mark_revision_ack_resolution(
+                                    AuditLogger::mark_revision_ack_resolution(
                                         &self.target_pool,
                                         &self.config.control_db,
                                         &self.config.source_db_name,
@@ -394,10 +439,10 @@ impl SyncEngine {
                                         &rec.revision,
                                         AckResolution::Superseded,
                                     )
-                                    .await;
+                                    .await?;
                                 }
                                 Ok(AckDiagnosis::AlreadyAbsent) => {
-                                    let _ = AuditLogger::mark_revision_ack_resolution(
+                                    AuditLogger::mark_revision_ack_resolution(
                                         &self.target_pool,
                                         &self.config.control_db,
                                         &self.config.source_db_name,
@@ -407,7 +452,26 @@ impl SyncEngine {
                                         &rec.revision,
                                         AckResolution::AlreadyAbsent,
                                     )
-                                    .await;
+                                    .await?;
+                                }
+                                Ok(AckDiagnosis::SameRevisionStillPending { .. }) => {
+                                    tracing::warn!(
+                                        tabla = %rec.tabla,
+                                        fila_id = rec.fila_id,
+                                        revision = %rec.revision,
+                                        "ACK devuelto con confirmed=0 y misma revisión aún en cola dirty. Se mantiene como PendingRetry."
+                                    );
+                                    AuditLogger::mark_revision_ack_resolution(
+                                        &self.target_pool,
+                                        &self.config.control_db,
+                                        &self.config.source_db_name,
+                                        &snapshot.state.epoch,
+                                        &rec.tabla,
+                                        rec.fila_id,
+                                        &rec.revision,
+                                        AckResolution::PendingRetry,
+                                    )
+                                    .await?;
                                 }
                                 Err(e) => {
                                     tracing::warn!(
@@ -415,8 +479,19 @@ impl SyncEngine {
                                         tabla = %rec.tabla,
                                         fila_id = rec.fila_id,
                                         revision = %rec.revision,
-                                        "Error de red diagnosticando ACK rechazado. Se conserva pendiente."
+                                        "Error de red diagnosticando ACK rechazado. Se conserva pendiente como PendingRetry."
                                     );
+                                    AuditLogger::mark_revision_ack_resolution(
+                                        &self.target_pool,
+                                        &self.config.control_db,
+                                        &self.config.source_db_name,
+                                        &snapshot.state.epoch,
+                                        &rec.tabla,
+                                        rec.fila_id,
+                                        &rec.revision,
+                                        AckResolution::PendingRetry,
+                                    )
+                                    .await?;
                                 }
                             }
                         }
@@ -426,8 +501,19 @@ impl SyncEngine {
                                 tabla = %rec.tabla,
                                 fila_id = rec.fila_id,
                                 revision = %rec.revision,
-                                "Fallo de red al ejecutar ACK en origen (se reintentará en el siguiente ciclo)"
+                                "Fallo de red al ejecutar ACK en origen. Se conserva pendiente como PendingRetry."
                             );
+                            AuditLogger::mark_revision_ack_resolution(
+                                &self.target_pool,
+                                &self.config.control_db,
+                                &self.config.source_db_name,
+                                &snapshot.state.epoch,
+                                &rec.tabla,
+                                rec.fila_id,
+                                &rec.revision,
+                                AckResolution::PendingRetry,
+                            )
+                            .await?;
                         }
                     }
                 }

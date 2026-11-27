@@ -28,11 +28,13 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Ensure rustfmt and clippy components
+        run: rustup component add rustfmt clippy
+
       - name: Cache Cargo dependencies
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
@@ -86,7 +88,7 @@ jobs:
 
           docker run --rm --network host -v ${{ github.workspace }}:/workspace mysql:8.0 \
             mysql -h 127.0.0.1 -P 23306 -u root -proot_target_pass \
-            -e "source /workspace/docker/target-init/01_kp_crm_replica.sql; source /workspace/docker/target-init/02_kp_control.sql; source /workspace/docker/target-init/03_kp_reportes.sql; source /workspace/docker/target-init/04_grants.sql; source /workspace/sql/pilot/01_pilot_target_schema.sql; source /workspace/sql/pilot/02_pilot_control_schema.sql; source /workspace/sql/pilot/03_pilot_grants.sql;"
+            -e "source /workspace/docker/target-init/01_kp_crm_replica.sql; source /workspace/docker/target-init/02_kp_control.sql; source /workspace/docker/target-init/03_kp_reportes.sql; source /workspace/docker/target-init/04_grants.sql; source /workspace/sql/pilot/01_pilot_target_schema.sql; source /workspace/sql/pilot/02_pilot_control_schema.sql;"
 
       - name: Run Unit Tests
         run: cargo test --test unit_tests

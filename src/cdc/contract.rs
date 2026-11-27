@@ -67,6 +67,7 @@ pub enum AckDiagnosis {
     EpochMismatchOrInactive,
     Superseded { current_revision: String },
     AlreadyAbsent,
+    SameRevisionStillPending { current_revision: String },
 }
 
 /// Lote consistente de captura: estado, claves pendientes y proyecciones leídas en la misma transacción

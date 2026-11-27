@@ -87,9 +87,17 @@ impl BootstrapEngine {
             .await?;
         }
 
+        let mut committed = false;
+
         // Ejecutar el pipeline de bootstrap capturando posibles fallos para rollback limpio
         match self
-            .execute_pipeline(&mut sync_lock, run_id, batch_size, is_dry_run)
+            .execute_pipeline(
+                &mut sync_lock,
+                run_id,
+                batch_size,
+                is_dry_run,
+                &mut committed,
+            )
             .await
         {
             Ok(summary) => {
@@ -136,12 +144,21 @@ impl BootstrapEngine {
             }
             Err(e) => {
                 let duration_ms = start_time.elapsed().as_millis();
-                tracing::error!(
-                    run_id = %run_id,
-                    error = %e,
-                    duration_ms = duration_ms,
-                    "Fallo durante ejecución de bootstrap. El baseline anterior se mantiene intacto."
-                );
+                if committed {
+                    tracing::error!(
+                        run_id = %run_id,
+                        error = %e,
+                        duration_ms = duration_ms,
+                        "El nuevo baseline fue confirmado en destino, pero ocurrió un error en la limpieza o verificación posterior."
+                    );
+                } else {
+                    tracing::error!(
+                        run_id = %run_id,
+                        error = %e,
+                        duration_ms = duration_ms,
+                        "Fallo antes de la confirmación del baseline. El baseline anterior se mantiene intacto."
+                    );
+                }
 
                 if !is_dry_run {
                     let _ = AuditLogger::finish_run(
@@ -177,6 +194,7 @@ impl BootstrapEngine {
         run_id: Uuid,
         batch_size: usize,
         is_dry_run: bool,
+        committed: &mut bool,
     ) -> Result<BootstrapSummary> {
         // 3. Abrir un snapshot consistente único en origen (MariaDB)
         let mut source_conn =
@@ -234,75 +252,54 @@ impl BootstrapEngine {
             "Snapshot consistente de origen inicializado con éxito"
         );
 
-        // 5. Inicializar generación de staging aislada en el target
-        let stage_users = "_stage_users";
-        let stage_cc = "_stage_clientes_cuentas";
-        let stage_ac = "_stage_asignar_clientes";
-
-        self.prepare_staging_table(CrmTable::Users, stage_users)
-            .await?;
-        self.prepare_staging_table(CrmTable::ClientesCuentas, stage_cc)
-            .await?;
-        self.prepare_staging_table(CrmTable::AsignarClientes, stage_ac)
-            .await?;
-
-        // 6. Leer las tres proyecciones completas mediante paginación por PK conservando el mismo snapshot
-        if !is_dry_run {
-            sync_lock.verify_connection().await?;
-        }
-
-        let (users_count, users_hash) = self
-            .stream_and_stage_table(&mut source_conn, CrmTable::Users, stage_users, batch_size)
-            .await?;
-
-        if !is_dry_run {
-            sync_lock.verify_connection().await?;
-        }
-
-        let (cc_count, cc_hash) = self
-            .stream_and_stage_table(
+        if is_dry_run {
+            // Modo simulación: estrictamente de solo lectura.
+            // No crea, trunca ni modifica ninguna tabla en el destino MySQL.
+            self.execute_dry_run_pipeline(&mut source_conn, epoch, run_id, batch_size)
+                .await
+        } else {
+            // Modo aplicación: requiere lock exclusivo y utiliza staging aislado por run_id
+            self.execute_apply_pipeline(
                 &mut source_conn,
-                CrmTable::ClientesCuentas,
-                stage_cc,
+                sync_lock,
+                epoch,
+                run_id,
                 batch_size,
+                committed,
             )
+            .await
+        }
+    }
+
+    async fn execute_dry_run_pipeline(
+        &self,
+        source_conn: &mut sqlx::pool::PoolConnection<sqlx::MySql>,
+        epoch: String,
+        run_id: Uuid,
+        batch_size: usize,
+    ) -> Result<BootstrapSummary> {
+        let (users_count, users_hash, user_ids) = self
+            .stream_and_collect_ids(source_conn, CrmTable::Users, batch_size)
             .await?;
 
-        if !is_dry_run {
-            sync_lock.verify_connection().await?;
-        }
+        let (cc_count, cc_hash, cc_ids) = self
+            .stream_and_collect_ids(source_conn, CrmTable::ClientesCuentas, batch_size)
+            .await?;
 
         let (ac_count, ac_hash) = self
-            .stream_and_stage_table(
-                &mut source_conn,
+            .stream_and_validate_fks(
+                source_conn,
                 CrmTable::AsignarClientes,
-                stage_ac,
                 batch_size,
+                &user_ids,
+                &cc_ids,
             )
             .await?;
 
-        // Liberar transacción consistente en origen tras lectura completa
-        let _ = sqlx::query("COMMIT").execute(&mut *source_conn).await;
+        // Liberar transacción consistente en origen
+        let _ = sqlx::query("COMMIT").execute(&mut **source_conn).await;
 
-        tracing::info!(
-            users = users_count,
-            clientes_cuentas = cc_count,
-            asignar_clientes = ac_count,
-            "Carga a generación de staging completada. Iniciando validación..."
-        );
-
-        // 7. Validar conteos, hashes, integridad referencial y ausencia de registros sobrantes en staging
-        self.validate_staging_table(CrmTable::Users, stage_users, users_count, &users_hash)
-            .await?;
-        self.validate_staging_table(CrmTable::ClientesCuentas, stage_cc, cc_count, &cc_hash)
-            .await?;
-        self.validate_staging_table(CrmTable::AsignarClientes, stage_ac, ac_count, &ac_hash)
-            .await?;
-
-        self.validate_referential_integrity(stage_users, stage_cc, stage_ac)
-            .await?;
-
-        // 8. Revalidar la época en origen antes de publicar
+        // Revalidar época en origen
         let current_state = MariaDbDirtyTableReader::new(self.source_pool.clone())
             .get_state()
             .await?;
@@ -317,18 +314,121 @@ impl BootstrapEngine {
             return Err(CdcError::CaptureInactive.into());
         }
 
-        // 9. Publicar baseline y su epoch de forma atómica y recuperable
-        if !is_dry_run {
-            self.publish_baseline_atomic(stage_users, stage_cc, stage_ac, &epoch, run_id)
-                .await?;
-        } else {
-            tracing::info!(
-                "Modo simulación (dry-run): validación exitosa, omitiendo publicación atómica"
-            );
+        tracing::info!(
+            users = users_count,
+            users_hash = %users_hash,
+            clientes_cuentas = cc_count,
+            cc_hash = %cc_hash,
+            asignar_clientes = ac_count,
+            ac_hash = %ac_hash,
+            "Simulación (dry-run) de bootstrap completada con éxito: validación de lectura, hashes e integridad referencial aprobada sin modificar destino"
+        );
+
+        Ok(BootstrapSummary {
+            run_id,
+            epoch,
+            users_count,
+            clientes_cuentas_count: cc_count,
+            asignar_clientes_count: ac_count,
+            total_rows: users_count + cc_count + ac_count,
+            duration_ms: 0,
+            dry_run: true,
+        })
+    }
+
+    async fn execute_apply_pipeline(
+        &self,
+        source_conn: &mut sqlx::pool::PoolConnection<sqlx::MySql>,
+        sync_lock: &mut DistributedSyncLock,
+        epoch: String,
+        run_id: Uuid,
+        batch_size: usize,
+        committed: &mut bool,
+    ) -> Result<BootstrapSummary> {
+        let suffix = &run_id.simple().to_string()[..8];
+        let stage_users = format!("_stage_users_{}", suffix);
+        let stage_cc = format!("_stage_cc_{}", suffix);
+        let stage_ac = format!("_stage_ac_{}", suffix);
+
+        self.prepare_staging_table(CrmTable::Users, &stage_users)
+            .await?;
+        self.prepare_staging_table(CrmTable::ClientesCuentas, &stage_cc)
+            .await?;
+        self.prepare_staging_table(CrmTable::AsignarClientes, &stage_ac)
+            .await?;
+
+        sync_lock.verify_connection().await?;
+
+        let (users_count, users_hash) = self
+            .stream_and_stage_table(source_conn, CrmTable::Users, &stage_users, batch_size)
+            .await?;
+
+        sync_lock.verify_connection().await?;
+
+        let (cc_count, cc_hash) = self
+            .stream_and_stage_table(
+                source_conn,
+                CrmTable::ClientesCuentas,
+                &stage_cc,
+                batch_size,
+            )
+            .await?;
+
+        sync_lock.verify_connection().await?;
+
+        let (ac_count, ac_hash) = self
+            .stream_and_stage_table(
+                source_conn,
+                CrmTable::AsignarClientes,
+                &stage_ac,
+                batch_size,
+            )
+            .await?;
+
+        // Liberar transacción consistente en origen tras lectura completa
+        let _ = sqlx::query("COMMIT").execute(&mut **source_conn).await;
+
+        tracing::info!(
+            users = users_count,
+            clientes_cuentas = cc_count,
+            asignar_clientes = ac_count,
+            "Carga a generación de staging completada. Iniciando validación..."
+        );
+
+        // Validar conteos, hashes, integridad referencial y ausencia de registros sobrantes en staging
+        self.validate_staging_table(CrmTable::Users, &stage_users, users_count, &users_hash)
+            .await?;
+        self.validate_staging_table(CrmTable::ClientesCuentas, &stage_cc, cc_count, &cc_hash)
+            .await?;
+        self.validate_staging_table(CrmTable::AsignarClientes, &stage_ac, ac_count, &ac_hash)
+            .await?;
+        self.validate_referential_integrity(&stage_users, &stage_cc, &stage_ac)
+            .await?;
+
+        // Revalidar época en origen
+        let current_state = MariaDbDirtyTableReader::new(self.source_pool.clone())
+            .get_state()
+            .await?;
+        if current_state.epoch != epoch {
+            return Err(CdcError::EpochMismatch {
+                source_epoch: current_state.epoch,
+                local_epoch: epoch,
+            }
+            .into());
+        }
+        if !current_state.capture_active {
+            return Err(CdcError::CaptureInactive.into());
         }
 
-        // 10. Limpieza de tablas de staging
-        self.cleanup_staging(stage_users, stage_cc, stage_ac)
+        sync_lock.verify_connection().await?;
+
+        // Publicar baseline y su epoch de forma atómica y conjunta dentro de la misma transacción
+        self.publish_baseline_atomic(&stage_users, &stage_cc, &stage_ac, &epoch, run_id)
+            .await?;
+        *committed = true;
+
+        // Limpieza de tablas de staging
+        self.cleanup_staging(&stage_users, &stage_cc, &stage_ac)
             .await?;
 
         Ok(BootstrapSummary {
@@ -339,7 +439,7 @@ impl BootstrapEngine {
             asignar_clientes_count: ac_count,
             total_rows: users_count + cc_count + ac_count,
             duration_ms: 0,
-            dry_run: is_dry_run,
+            dry_run: false,
         })
     }
 
@@ -651,6 +751,174 @@ impl BootstrapEngine {
         Ok(())
     }
 
+    async fn stream_and_collect_ids(
+        &self,
+        source_conn: &mut sqlx::pool::PoolConnection<sqlx::MySql>,
+        table: CrmTable,
+        batch_size: usize,
+    ) -> Result<(usize, String, std::collections::HashSet<u64>)> {
+        let cols = table.pilot_columns();
+        let col_names = cols
+            .iter()
+            .map(|c| format!("`{}`", c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let pk = table.primary_key();
+
+        let mut last_id: u64 = 0;
+        let mut total_rows = 0;
+        let mut hasher = Sha256::new();
+        let mut ids = std::collections::HashSet::new();
+
+        loop {
+            let select_sql = format!(
+                "SELECT {} FROM `{}` WHERE `{}` > ? ORDER BY `{}` ASC LIMIT ?",
+                col_names,
+                table.table_name(),
+                pk,
+                pk
+            );
+
+            let rows = sqlx::query(&select_sql)
+                .bind(last_id)
+                .bind(batch_size as u32)
+                .fetch_all(&mut **source_conn)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("Origen {}", table.table_name()),
+                    source: e,
+                })?;
+
+            if rows.is_empty() {
+                break;
+            }
+
+            let count_chunk = rows.len();
+            total_rows += count_chunk;
+
+            let db_rows: Vec<DatabaseRow> = rows
+                .iter()
+                .map(|r| DatabaseService::row_to_database_row(r, cols))
+                .collect();
+
+            for row in &db_rows {
+                if let Some(id) = row.get("id").and_then(|v| v.as_u64()) {
+                    ids.insert(id);
+                    last_id = id;
+                }
+
+                for col in cols {
+                    if let Some(val) = row.get(col) {
+                        hasher.update(col.as_bytes());
+                        hasher.update(b"=");
+                        hasher.update(val.to_canonical_string().as_bytes());
+                        hasher.update(b";");
+                    }
+                }
+            }
+        }
+
+        let hash_hex = format!("{:x}", hasher.finalize());
+        Ok((total_rows, hash_hex, ids))
+    }
+
+    async fn stream_and_validate_fks(
+        &self,
+        source_conn: &mut sqlx::pool::PoolConnection<sqlx::MySql>,
+        table: CrmTable,
+        batch_size: usize,
+        user_ids: &std::collections::HashSet<u64>,
+        cc_ids: &std::collections::HashSet<u64>,
+    ) -> Result<(usize, String)> {
+        let cols = table.pilot_columns();
+        let col_names = cols
+            .iter()
+            .map(|c| format!("`{}`", c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let pk = table.primary_key();
+
+        let mut last_id: u64 = 0;
+        let mut total_rows = 0;
+        let mut hasher = Sha256::new();
+
+        loop {
+            let select_sql = format!(
+                "SELECT {} FROM `{}` WHERE `{}` > ? ORDER BY `{}` ASC LIMIT ?",
+                col_names,
+                table.table_name(),
+                pk,
+                pk
+            );
+
+            let rows = sqlx::query(&select_sql)
+                .bind(last_id)
+                .bind(batch_size as u32)
+                .fetch_all(&mut **source_conn)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("Origen {}", table.table_name()),
+                    source: e,
+                })?;
+
+            if rows.is_empty() {
+                break;
+            }
+
+            let count_chunk = rows.len();
+            total_rows += count_chunk;
+
+            let db_rows: Vec<DatabaseRow> = rows
+                .iter()
+                .map(|r| DatabaseService::row_to_database_row(r, cols))
+                .collect();
+
+            for row in &db_rows {
+                if let Some(id) = row.get("id").and_then(|v| v.as_u64()) {
+                    last_id = id;
+                }
+
+                // Validar integridad referencial en memoria para las 4 FKs de asignar_clientes
+                if let Some(cc_id) = row.get("cliente_cuenta_id").and_then(|v| v.as_u64()) {
+                    if !cc_ids.contains(&cc_id) {
+                        return Err(SyncError::IntegrityValidationFailed(format!(
+                            "Validación de FK en dry-run fallida: cliente_cuenta_id {} huérfano",
+                            cc_id
+                        ))
+                        .into());
+                    }
+                }
+                for fk_col in [
+                    "solicitante_user_id",
+                    "asesor_destino_user_id",
+                    "aprobado_por_user_id",
+                ] {
+                    if let Some(u_id) = row.get(fk_col).and_then(|v| v.as_u64()) {
+                        if !user_ids.contains(&u_id) {
+                            return Err(SyncError::IntegrityValidationFailed(format!(
+                                "Validación de FK en dry-run fallida: {} {} huérfano",
+                                fk_col, u_id
+                            ))
+                            .into());
+                        }
+                    }
+                }
+
+                for col in cols {
+                    if let Some(val) = row.get(col) {
+                        hasher.update(col.as_bytes());
+                        hasher.update(b"=");
+                        hasher.update(val.to_canonical_string().as_bytes());
+                        hasher.update(b";");
+                    }
+                }
+            }
+        }
+
+        let hash_hex = format!("{:x}", hasher.finalize());
+        Ok((total_rows, hash_hex))
+    }
+
     async fn publish_baseline_atomic(
         &self,
         stage_users: &str,
@@ -723,17 +991,9 @@ impl BootstrapEngine {
                 })?;
         }
 
-        // 3. Confirmar transacción de publicación en réplica
-        tx.commit()
-            .await
-            .map_err(|e| DatabaseError::TransactionError {
-                target: "Commit publish baseline".into(),
-                source: e,
-            })?;
-
-        // 4. Registrar epoch validado persistentemente en crm_sync_state_local
-        AuditLogger::set_local_epoch(
-            &self.target_pool,
+        // 3. Registrar epoch validado persistentemente en crm_sync_state_local DENTRO de la misma transacción
+        AuditLogger::set_local_epoch_tx(
+            &mut tx,
             &self.config.control_db,
             epoch,
             Some(&run_id.to_string()),
@@ -741,9 +1001,17 @@ impl BootstrapEngine {
         )
         .await?;
 
+        // 4. Confirmar transacción conjuntamente (datos y estado)
+        tx.commit()
+            .await
+            .map_err(|e| DatabaseError::TransactionError {
+                target: "Commit publish baseline y epoch local".into(),
+                source: e,
+            })?;
+
         tracing::info!(
             epoch = %epoch,
-            "Publicación atómica de baseline y época local completada con éxito"
+            "Publicación atómica conjunta de baseline y época local completada con éxito"
         );
 
         Ok(())
@@ -756,9 +1024,11 @@ impl BootstrapEngine {
         stage_ac: &str,
     ) -> Result<()> {
         for stage in [stage_users, stage_cc, stage_ac] {
-            let truncate_sql =
-                format!("TRUNCATE TABLE `{}`.`{}`", self.config.target_schema, stage);
-            let _ = sqlx::query(&truncate_sql).execute(&self.target_pool).await;
+            let drop_sql = format!(
+                "DROP TABLE IF EXISTS `{}`.`{}`",
+                self.config.target_schema, stage
+            );
+            let _ = sqlx::query(&drop_sql).execute(&self.target_pool).await;
         }
         Ok(())
     }

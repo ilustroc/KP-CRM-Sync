@@ -143,12 +143,54 @@ impl AppConfig {
 
         let source_db_name =
             extract_db_name_from_url(&source_url).unwrap_or_else(|| "unknown".into());
-        if !authorized_source_dbs.is_empty() && !authorized_source_dbs.contains(&source_db_name) {
+        // Regla estricta: Una lista vacía de orígenes autorizados NO desactiva la protección
+        if authorized_source_dbs.is_empty() || !authorized_source_dbs.contains(&source_db_name) {
             return Err(ConfigError::UnauthorizedSourceDatabase {
                 db_name: source_db_name,
                 authorized: authorized_source_dbs,
             }
             .into());
+        }
+
+        // Validación estricta de aislamiento del modo piloto cuando se activa KP_SYNC_ENVIRONMENT=pilot
+        let is_pilot_mode = environment == "pilot";
+        if is_pilot_mode {
+            if source_db_name != "u480021566_prueba" {
+                return Err(ConfigError::PilotMisconfigured {
+                    message: format!(
+                        "En modo piloto solo se autoriza el origen 'u480021566_prueba' (configurado: '{}')",
+                        source_db_name
+                    ),
+                }
+                .into());
+            }
+
+            if target_schema != "kp_crm_replica_v3_test" {
+                return Err(ConfigError::PilotMisconfigured {
+                    message: format!(
+                        "En modo piloto el esquema réplica debe ser 'kp_crm_replica_v3_test' (configurado: '{}')",
+                        target_schema
+                    ),
+                }
+                .into());
+            }
+
+            if control_db != "kp_control_v3_test" {
+                return Err(ConfigError::PilotMisconfigured {
+                    message: format!(
+                        "En modo piloto el esquema de control debe ser 'kp_control_v3_test' (configurado: '{}')",
+                        control_db
+                    ),
+                }
+                .into());
+            }
+
+            if execute_reports {
+                return Err(ConfigError::PilotMisconfigured {
+                    message: "En modo piloto la ejecución de reportes debe estar deshabilitada (KP_SYNC_EXECUTE_REPORTS=false)".into(),
+                }
+                .into());
+            }
         }
 
         let batch_size = get_env_or_default("KP_SYNC_BATCH_SIZE", "500")
