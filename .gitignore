@@ -1,13 +1,30 @@
-﻿/target/
+﻿# Rust
+/target/
+Cargo.lock.bak
+**/*.rs.bk
+
+# Environment & Credentials
 .env
 .env.*
 !.env.example
-/secrets/
-/credentials/
-/logs/
-/backups/
-/local-reference/
+credentials/
 *.pem
 *.key
-*.sql.gz
+*.id_rsa
+
+# Logs & Temporary files
+logs/
 *.log
+*.tmp
+*.dump
+
+# Docker local data
+.docker-data/
+
+# IDE & OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
