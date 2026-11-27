@@ -1,0 +1,13 @@
+﻿/target/
+.env
+.env.*
+!.env.example
+/secrets/
+/credentials/
+/logs/
+/backups/
+/local-reference/
+*.pem
+*.key
+*.sql.gz
+*.log
