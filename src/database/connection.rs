@@ -76,13 +76,26 @@ impl DatabaseService {
                     RowValue::Null
                 }
             }
-            "SMALLINT" | "TINYINT" => {
-                if let Ok(Some(val)) = row.try_get::<Option<i16>, _>(col_name) {
+            "SMALLINT" | "SMALLINT UNSIGNED" | "TINYINT" | "TINYINT UNSIGNED" | "BOOLEAN"
+            | "BOOL" | "BIT" => {
+                if let Ok(Some(val)) = row.try_get::<Option<i8>, _>(col_name) {
                     RowValue::Integer(val as i64)
-                } else if let Ok(Some(val)) = row.try_get::<Option<i8>, _>(col_name) {
+                } else if let Ok(Some(val)) = row.try_get::<Option<u8>, _>(col_name) {
+                    RowValue::Integer(val as i64)
+                } else if let Ok(Some(val)) = row.try_get::<Option<i16>, _>(col_name) {
+                    RowValue::Integer(val as i64)
+                } else if let Ok(Some(val)) = row.try_get::<Option<u16>, _>(col_name) {
                     RowValue::Integer(val as i64)
                 } else if let Ok(Some(val)) = row.try_get::<Option<bool>, _>(col_name) {
-                    RowValue::Boolean(val)
+                    RowValue::Integer(if val { 1 } else { 0 })
+                } else if let Ok(Some(val)) = row.try_get::<Option<i32>, _>(col_name) {
+                    RowValue::Integer(val as i64)
+                } else if let Ok(val) = row.try_get::<i8, _>(col_name) {
+                    RowValue::Integer(val as i64)
+                } else if let Ok(val) = row.try_get::<u8, _>(col_name) {
+                    RowValue::Integer(val as i64)
+                } else if let Ok(val) = row.try_get::<bool, _>(col_name) {
+                    RowValue::Integer(if val { 1 } else { 0 })
                 } else {
                     RowValue::Null
                 }
@@ -123,6 +136,16 @@ impl DatabaseService {
             _ => {
                 if let Ok(Some(val)) = row.try_get::<Option<String>, _>(col_name) {
                     RowValue::Text(val)
+                } else if let Ok(Some(bytes)) = row.try_get::<Option<Vec<u8>>, _>(col_name) {
+                    RowValue::Text(String::from_utf8_lossy(&bytes).to_string())
+                } else if let Ok(Some(val)) = row.try_get::<Option<i64>, _>(col_name) {
+                    RowValue::Integer(val)
+                } else if let Ok(Some(val)) = row.try_get::<Option<i8>, _>(col_name) {
+                    RowValue::Integer(val as i64)
+                } else if let Ok(Some(val)) = row.try_get::<Option<u8>, _>(col_name) {
+                    RowValue::Integer(val as i64)
+                } else if let Ok(Some(val)) = row.try_get::<Option<bool>, _>(col_name) {
+                    RowValue::Integer(if val { 1 } else { 0 })
                 } else {
                     RowValue::Null
                 }
@@ -130,42 +153,34 @@ impl DatabaseService {
         }
     }
 
-    /// Lee una fila por clave primaria desde el origen (MariaDB)
-    pub async fn fetch_source_row_by_pk(
-        pool: &MySqlPool,
-        table: CrmTable,
-        pk_value: &str,
-    ) -> Result<Option<DatabaseRow>> {
-        let cols = table.replicated_columns().join(", ");
-        let query_str = format!(
-            "SELECT {} FROM `{}` WHERE `{}` = ? LIMIT 1",
-            cols,
-            table.table_name(),
-            table.primary_key()
-        );
-
-        let row_opt = sqlx::query(&query_str)
-            .bind(pk_value)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| DatabaseError::QueryFailed {
-                target: format!("Origen: {}", table.table_name()),
-                source: e,
-            })?;
-
-        Ok(row_opt.map(|r| Self::row_to_database_row(&r, table.replicated_columns())))
+    /// Decodifica de forma segura columnas de texto o binarias (e.g. COLLATE ascii_bin / utf8mb4_bin)
+    pub fn decode_str_or_bytes(row: &MySqlRow, col_name: &str) -> String {
+        row.try_get::<String, _>(col_name)
+            .or_else(|_| {
+                row.try_get::<Vec<u8>, _>(col_name)
+                    .map(|b| String::from_utf8_lossy(&b).to_string())
+            })
+            .unwrap_or_default()
     }
 
     /// Lee una fila por clave primaria desde el destino (MySQL)
     pub async fn fetch_target_row_by_pk(
         pool: &MySqlPool,
+        schema: &str,
         table: CrmTable,
-        pk_value: &str,
+        pk_value: u64,
     ) -> Result<Option<DatabaseRow>> {
-        let cols = table.replicated_columns().join(", ");
+        let cols_vec = table.replicated_columns();
+        let cols = cols_vec
+            .iter()
+            .map(|c| format!("`{}`", c))
+            .collect::<Vec<_>>()
+            .join(", ");
+
         let query_str = format!(
-            "SELECT {} FROM `{}` WHERE `{}` = ? LIMIT 1",
+            "SELECT {} FROM `{}`.`{}` WHERE `{}` = ? LIMIT 1",
             cols,
+            schema,
             table.table_name(),
             table.primary_key()
         );
@@ -175,11 +190,11 @@ impl DatabaseService {
             .fetch_optional(pool)
             .await
             .map_err(|e| DatabaseError::QueryFailed {
-                target: format!("Destino: {}", table.table_name()),
+                target: format!("{}.{}", schema, table.table_name()),
                 source: e,
             })?;
 
-        Ok(row_opt.map(|r| Self::row_to_database_row(&r, table.replicated_columns())))
+        Ok(row_opt.map(|r| Self::row_to_database_row(&r, cols_vec)))
     }
 
     /// Obtiene la versión de la base de datos
@@ -212,5 +227,61 @@ impl DatabaseService {
 
         let count: i64 = row.try_get("cnt").unwrap_or(0);
         Ok(count > 0)
+    }
+
+    /// Valida la integridad referencial en la réplica sombra tras drenar la cola
+    pub async fn validate_shadow_replica_integrity(
+        pool: &MySqlPool,
+        schema: &str,
+    ) -> Result<Vec<String>> {
+        let mut violations = Vec::new();
+
+        // 1. Asignaciones con cliente_cuenta_id huérfano
+        let q1 = format!(
+            "SELECT COUNT(*) AS cnt FROM `{}`.asignar_clientes a \
+             LEFT JOIN `{}`.clientes_cuentas c ON a.cliente_cuenta_id = c.id \
+             WHERE a.cliente_cuenta_id IS NOT NULL AND c.id IS NULL",
+            schema, schema
+        );
+        let row1 =
+            sqlx::query(&q1)
+                .fetch_one(pool)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("{}.asignar_clientes FK check", schema),
+                    source: e,
+                })?;
+        let cnt1: i64 = row1.try_get("cnt").unwrap_or(0);
+        if cnt1 > 0 {
+            violations.push(format!(
+                "{} asignaciones con cliente_cuenta_id huérfano",
+                cnt1
+            ));
+        }
+
+        // 2. Asignaciones con asesor_destino_user_id huérfano
+        let q2 = format!(
+            "SELECT COUNT(*) AS cnt FROM `{}`.asignar_clientes a \
+             LEFT JOIN `{}`.users u ON a.asesor_destino_user_id = u.id \
+             WHERE a.asesor_destino_user_id IS NOT NULL AND u.id IS NULL",
+            schema, schema
+        );
+        let row2 =
+            sqlx::query(&q2)
+                .fetch_one(pool)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("{}.asignar_clientes FK check asesor", schema),
+                    source: e,
+                })?;
+        let cnt2: i64 = row2.try_get("cnt").unwrap_or(0);
+        if cnt2 > 0 {
+            violations.push(format!(
+                "{} asignaciones con asesor_destino_user_id huérfano",
+                cnt2
+            ));
+        }
+
+        Ok(violations)
     }
 }

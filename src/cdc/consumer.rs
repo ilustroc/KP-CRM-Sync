@@ -1,12 +1,16 @@
-use crate::cdc::contract::{CdcAction, CdcRecord, CdcSourceReader};
+use crate::cdc::contract::{AckStatus, CdcRecord, CdcSnapshotBatch, CdcSourceReader, CdcState};
+use crate::database::DatabaseService;
+use crate::domain::row::DatabaseRow;
 use crate::domain::table::CrmTable;
-use crate::error::{CdcError, Result};
+use crate::error::{CdcError, DatabaseError, Result};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use sqlx::{MySqlPool, Row};
+use std::collections::HashMap;
 
 pub struct MariaDbDirtyTableReader {
     pool: MySqlPool,
     dirty_table_name: String,
+    state_table_name: String,
 }
 
 impl MariaDbDirtyTableReader {
@@ -14,6 +18,7 @@ impl MariaDbDirtyTableReader {
         Self {
             pool,
             dirty_table_name: "crm_sync_dirty".to_string(),
+            state_table_name: "crm_sync_state".to_string(),
         }
     }
 
@@ -21,6 +26,7 @@ impl MariaDbDirtyTableReader {
         Self {
             pool,
             dirty_table_name: table_name,
+            state_table_name: "crm_sync_state".to_string(),
         }
     }
 
@@ -35,123 +41,241 @@ impl MariaDbDirtyTableReader {
         let cnt: i64 = row.try_get("cnt").unwrap_or(0);
         Ok(cnt)
     }
+
+    /// Obtiene el estado actual del CDC en MariaDB Hostinger
+    pub async fn get_state(&self) -> Result<CdcState> {
+        let query_str = format!(
+            "SELECT epoch, capture_active FROM `{}` WHERE id = 1",
+            self.state_table_name
+        );
+        let row = sqlx::query(&query_str)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| CdcError::ReadFailed(e.to_string()))?;
+
+        match row {
+            Some(r) => {
+                let epoch = DatabaseService::decode_str_or_bytes(&r, "epoch");
+                let capture_active: u8 = r.try_get("capture_active").unwrap_or(0);
+                Ok(CdcState {
+                    epoch,
+                    capture_active: capture_active == 1,
+                })
+            }
+            None => Err(CdcError::StateMissing.into()),
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl CdcSourceReader for MariaDbDirtyTableReader {
-    async fn fetch_pending_batch(
-        &self,
-        tables: &[CrmTable],
-        limit: usize,
-    ) -> Result<Vec<CdcRecord>> {
-        if tables.is_empty() {
-            return Ok(Vec::new());
-        }
+    async fn fetch_snapshot_batch(&self, limit: usize) -> Result<CdcSnapshotBatch> {
+        // Regla obligatoria: Toda la lectura del lote se ejecuta en una única conexión
+        // y bajo la misma vista transaccional con REPEATABLE READ y snapshot consistente.
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| DatabaseError::ConnectionFailed {
+                target: "Origen MariaDB Hostinger (Snapshot)".into(),
+                source: e,
+            })?;
 
-        let table_names: Vec<String> = tables.iter().map(|t| t.table_name().to_string()).collect();
-        let placeholders = vec!["?"; table_names.len()].join(", ");
+        // 1. Configurar snapshot consistente de solo lectura
+        sqlx::query("SET SESSION time_zone = '+00:00'")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| CdcError::ReadFailed(format!("Error estableciendo time_zone: {}", e)))?;
 
-        let query_str = format!(
-            "SELECT id, tabla, fila_id, accion, revision_id, created_at_utc \
-             FROM `{}` \
-             WHERE tabla IN ({}) \
-             ORDER BY id ASC \
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| {
+                CdcError::ReadFailed(format!("Error configurando nivel de aislamiento: {}", e))
+            })?;
+
+        sqlx::query("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| {
+                CdcError::ReadFailed(format!("Error iniciando consistent snapshot: {}", e))
+            })?;
+
+        // 2. Leer estado de captura en la misma transacción
+        let state_query = format!(
+            "SELECT epoch, capture_active FROM `{}` WHERE id = 1",
+            self.state_table_name
+        );
+        let state_row = sqlx::query(&state_query)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| {
+                CdcError::ReadFailed(format!("Error consultando crm_sync_state: {}", e))
+            })?;
+
+        let state = match state_row {
+            Some(r) => {
+                let epoch = DatabaseService::decode_str_or_bytes(&r, "epoch");
+                let capture_active: u8 = r.try_get("capture_active").unwrap_or(0);
+                CdcState {
+                    epoch,
+                    capture_active: capture_active == 1,
+                }
+            }
+            None => {
+                let _ = sqlx::query("COMMIT").execute(&mut *conn).await;
+                return Err(CdcError::StateMissing.into());
+            }
+        };
+
+        // 3. Consultar claves pendientes utilizando FORCE INDEX (crm_sync_poll)
+        let dirty_query = format!(
+            "SELECT tabla, fila_id, revision, fecha_utc \
+             FROM `{}` FORCE INDEX (crm_sync_poll) \
+             ORDER BY fecha_utc, tabla, fila_id \
              LIMIT {}",
-            self.dirty_table_name, placeholders, limit
+            self.dirty_table_name, limit
         );
 
-        let mut query = sqlx::query(&query_str);
-        for name in table_names {
-            query = query.bind(name);
-        }
-
-        let rows = query
-            .fetch_all(&self.pool)
+        let dirty_rows = sqlx::query(&dirty_query)
+            .fetch_all(&mut *conn)
             .await
-            .map_err(|e| CdcError::ReadFailed(e.to_string()))?;
+            .map_err(|e| {
+                CdcError::ReadFailed(format!("Error consultando crm_sync_dirty: {}", e))
+            })?;
 
-        let mut records = Vec::with_capacity(rows.len());
+        let mut records = Vec::with_capacity(dirty_rows.len());
+        let mut ids_by_table: HashMap<String, Vec<u64>> = HashMap::new();
 
-        for row in rows {
-            let id: u64 = row
-                .try_get::<u64, _>("id")
-                .or_else(|_| row.try_get::<i64, _>("id").map(|v| v as u64))
+        for row in dirty_rows {
+            let tabla = DatabaseService::decode_str_or_bytes(&row, "tabla");
+            let fila_id: u64 = row
+                .try_get::<u64, _>("fila_id")
+                .or_else(|_| row.try_get::<i64, _>("fila_id").map(|v| v as u64))
                 .unwrap_or(0);
 
-            let table: String = row.try_get("tabla").unwrap_or_default();
-            let row_id: String = row.try_get("fila_id").unwrap_or_default();
-            let accion_str: String = row.try_get("accion").unwrap_or_default();
-            let revision_id: String = row.try_get("revision_id").unwrap_or_default();
-
-            let created_at_utc: DateTime<Utc> = row
-                .try_get::<DateTime<Utc>, _>("created_at_utc")
+            let revision = DatabaseService::decode_str_or_bytes(&row, "revision");
+            let fecha_utc: DateTime<Utc> = row
+                .try_get::<DateTime<Utc>, _>("fecha_utc")
                 .or_else(|_| {
-                    row.try_get::<NaiveDateTime, _>("created_at_utc")
+                    row.try_get::<NaiveDateTime, _>("fecha_utc")
                         .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
                 })
                 .unwrap_or_else(|_| Utc::now());
 
-            if let Ok(action) = accion_str.parse::<CdcAction>() {
-                records.push(CdcRecord {
-                    id,
-                    table,
-                    row_id,
-                    action,
-                    revision_id,
-                    created_at_utc,
-                });
-            } else {
-                tracing::warn!(
-                    id = id,
-                    accion = accion_str,
-                    "Acción CDC desconocida, ignorando registro"
+            records.push(CdcRecord {
+                tabla: tabla.clone(),
+                fila_id,
+                revision,
+                fecha_utc,
+            });
+
+            ids_by_table.entry(tabla).or_default().push(fila_id);
+        }
+
+        // 4. Cargar proyecciones de las filas de negocio bajo el mismo snapshot consistente
+        let mut source_rows = HashMap::new();
+
+        for (table_name, mut ids) in ids_by_table {
+            ids.sort_unstable();
+            ids.dedup();
+
+            let crm_table = match CrmTable::from_name(&table_name) {
+                Some(t) if t.is_pilot() => t,
+                _ => {
+                    tracing::warn!(
+                        table = table_name,
+                        "Tabla no autorizada o no contemplada en el piloto CDC, omitiendo lectura"
+                    );
+                    continue;
+                }
+            };
+
+            let pilot_columns = crm_table.pilot_columns();
+            let cols_sql = pilot_columns
+                .iter()
+                .map(|c| format!("`{}`", c))
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            // Paginamos por lotes de 200 IDs para no exceder los límites de parámetros SQL
+            for chunk in ids.chunks(200) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let query_sql = format!(
+                    "SELECT {} FROM `{}` WHERE `{}` IN ({})",
+                    cols_sql,
+                    crm_table.table_name(),
+                    crm_table.primary_key(),
+                    placeholders
                 );
-            }
-        }
 
-        Ok(records)
-    }
+                let mut query = sqlx::query(&query_sql);
+                for id in chunk {
+                    query = query.bind(*id);
+                }
 
-    async fn acknowledge_revisions(&self, records: &[CdcRecord]) -> Result<usize> {
-        if records.is_empty() {
-            return Ok(0);
-        }
-
-        let mut total_deleted = 0;
-
-        // Eliminamos confirmando id y revision_id exactos
-        // Si la revisión cambió concurrentemente en origen, no se eliminará el nuevo cambio
-        let delete_sql = format!(
-            "DELETE FROM `{}` WHERE id = ? AND revision_id = ?",
-            self.dirty_table_name
-        );
-
-        for record in records {
-            let res = sqlx::query(&delete_sql)
-                .bind(record.id)
-                .bind(&record.revision_id)
-                .execute(&self.pool)
-                .await
-                .map_err(|e| {
-                    CdcError::AckFailed(format!(
-                        "Fallo al confirmar id {} (revision {}): {}",
-                        record.id, record.revision_id, e
+                let bus_rows = query.fetch_all(&mut *conn).await.map_err(|e| {
+                    CdcError::ReadFailed(format!(
+                        "Error leyendo proyección de '{}' en snapshot: {}",
+                        table_name, e
                     ))
                 })?;
 
-            let rows_affected = res.rows_affected();
-            if rows_affected == 0 {
-                tracing::warn!(
-                    id = record.id,
-                    table = record.table,
-                    row_id = record.row_id,
-                    revision = record.revision_id,
-                    "Revisión ya no estaba en dirty o fue actualizada concurrentemente"
-                );
+                for r in bus_rows {
+                    let db_row = DatabaseService::row_to_database_row(&r, pilot_columns);
+                    if let Some(id_val) = db_row.get("id").and_then(|v| v.as_u64()) {
+                        source_rows.insert((table_name.clone(), id_val), db_row);
+                    }
+                }
             }
-            total_deleted += rows_affected as usize;
         }
 
-        Ok(total_deleted)
+        // 5. Cerrar la transacción corta de origen
+        sqlx::query("COMMIT")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| CdcError::ReadFailed(format!("Error cerrando snapshot COMMIT: {}", e)))?;
+
+        Ok(CdcSnapshotBatch {
+            state,
+            records,
+            source_rows,
+        })
+    }
+
+    async fn acknowledge_revision(
+        &self,
+        epoch: &str,
+        tabla: &str,
+        fila_id: u64,
+        revision: &str,
+    ) -> Result<AckStatus> {
+        let ack_sql = "CALL crm_sync_ack_v1(?, ?, ?, ?)";
+        let row = sqlx::query(ack_sql)
+            .bind(epoch)
+            .bind(tabla)
+            .bind(fila_id)
+            .bind(revision)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| {
+                CdcError::AckFailed(format!(
+                    "Error ejecutando crm_sync_ack_v1({}, {}, {}): {}",
+                    tabla, fila_id, revision, e
+                ))
+            })?;
+
+        let confirmed: i64 = row
+            .try_get::<i64, _>("confirmed")
+            .or_else(|_| row.try_get::<i32, _>("confirmed").map(|v| v as i64))
+            .or_else(|_| row.try_get::<u64, _>("confirmed").map(|v| v as i64))
+            .or_else(|_| row.try_get::<i64, _>(0))
+            .unwrap_or(0);
+
+        if confirmed == 1 {
+            Ok(AckStatus::Confirmed)
+        } else {
+            Ok(AckStatus::Rejected)
+        }
     }
 }

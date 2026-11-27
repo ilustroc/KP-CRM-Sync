@@ -65,9 +65,50 @@ impl CrmTable {
     }
 
     pub fn primary_key(&self) -> &'static str {
+        "id"
+    }
+
+    /// Indica si la tabla forma parte del piloto CDC activo
+    pub fn is_pilot(&self) -> bool {
+        matches!(
+            self,
+            Self::AsignarClientes | Self::ClientesCuentas | Self::Users
+        )
+    }
+
+    /// Columnas de la proyección reducida del piloto CDC según contrato Laravel
+    pub fn pilot_columns(&self) -> &'static [&'static str] {
         match self {
-            Self::Notifications => "id", // UUID / Char(36)
-            _ => "id",                   // BIGINT UNSIGNED
+            Self::AsignarClientes => &[
+                "id",
+                "numdoc",
+                "operacion",
+                "cliente_cuenta_id",
+                "name",
+                "solicitante_user_id",
+                "asesor_destino_user_id",
+                "fecha_solicitud",
+                "motivo",
+                "estado",
+                "aprobado_por_user_id",
+                "fecha_aprobacion",
+                "observacion_resolucion",
+                "origen",
+                "created_at",
+                "updated_at",
+            ],
+            Self::ClientesCuentas => &[
+                "id",
+                "numdoc",
+                "cuenta",
+                "nombre",
+                "operacion",
+                "entidad",
+                "producto",
+                "cosecha",
+            ],
+            Self::Users => &["id", "name", "role", "active"],
+            _ => &[],
         }
     }
 
@@ -93,44 +134,14 @@ impl CrmTable {
     }
 
     /// Columnas autorizadas para réplica.
-    /// Excluye estrictamente contraseñas, tokens y secretos de autenticación.
+    /// Para tablas piloto devuelve estrictamente la proyección del contrato Laravel.
+    /// Excluye contraseñas, tokens y secretos de autenticación.
     pub fn replicated_columns(&self) -> &'static [&'static str] {
+        if self.is_pilot() {
+            return self.pilot_columns();
+        }
+
         match self {
-            Self::Users => &[
-                "id",
-                "name",
-                "email",
-                "role",
-                "supervisor_id",
-                "email_verified_at",
-                "active",
-                "is_active",
-                "created_at",
-                "updated_at",
-            ],
-            Self::ClientesCuentas => &[
-                "id",
-                "numdoc",
-                "cuenta",
-                "nombre",
-                "dpto",
-                "operacion",
-                "entidad",
-                "producto",
-                "cosecha",
-                "moneda",
-                "fecha_compra",
-                "fecha_castigo",
-                "deuda_capital",
-                "interes",
-                "deuda_total",
-                "direccion",
-                "provincia",
-                "distrito",
-                "created_at",
-                "updated_at",
-            ],
-            Self::AsignarClientes => &["id", "numdoc", "operacion", "name"],
             Self::ClienteBloqueos => {
                 &["id", "user_id", "dni", "motivo", "created_at", "updated_at"]
             }
@@ -253,6 +264,7 @@ impl CrmTable {
                 "updated_at",
             ],
             Self::Migrations => &["id", "migration", "batch"],
+            _ => &[],
         }
     }
 

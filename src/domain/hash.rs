@@ -22,6 +22,11 @@ impl RowHasher {
 
         hex::encode(hasher.finalize())
     }
+
+    /// Alias para compute_hash
+    pub fn calculate_hash(row: &DatabaseRow, columns: &[&str]) -> String {
+        Self::compute_hash(row, columns)
+    }
 }
 
 #[cfg(test)]

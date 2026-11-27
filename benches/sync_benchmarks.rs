@@ -54,13 +54,15 @@ fn main() {
 
     for i in 1..=row_count as u64 {
         rows_a.push(generate_synthetic_row(i, "Gestor Original"));
-        // 5% de diferencias simuladas
-        let gestor_b = if i % 20 == 0 {
-            "Gestor Modificado"
-        } else {
-            "Gestor Original"
-        };
-        rows_b.push(generate_synthetic_row(i, gestor_b));
+        // 5% de diferencias simuladas en la columna 'nombre'
+        let mut row_b = generate_synthetic_row(i, "Gestor Original");
+        if i % 20 == 0 {
+            row_b.insert(
+                "nombre".into(),
+                RowValue::Text(format!("CLIENTE PRUEBA {} MODIFICADO", i)),
+            );
+        }
+        rows_b.push(row_b);
     }
     let gen_duration = start_gen.elapsed();
     println!("  -> Tiempo de generación: {:.2?}", gen_duration);
@@ -88,12 +90,7 @@ fn main() {
     let start_cmp = Instant::now();
     let mut diff_count = 0;
     for i in 0..row_count {
-        if let Some(_diff) = RowComparator::compare_rows(
-            CrmTable::AsignarClientes,
-            &i.to_string(),
-            &rows_a[i],
-            &rows_b[i],
-        ) {
+        if let Some(_diff) = RowComparator::compare_rows(&rows_a[i], &rows_b[i], cols) {
             diff_count += 1;
         }
     }

@@ -75,25 +75,37 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
             println!("  [OK] Origen MariaDB Hostinger: {}", source_ver);
             println!("  [OK] Destino MySQL VPS:        {}", target_ver);
 
-            println!("\n--- 2. VERIFICACIÓN DE TABLAS EN RÉPLICA (kp_crm_replica) ---");
+            println!(
+                "\n--- 2. VERIFICACIÓN DE TABLAS EN RÉPLICA ({}) ---",
+                config.target_schema
+            );
             for table in CrmTable::all_in_dependency_order() {
+                if !table.is_pilot() {
+                    continue;
+                }
                 let exists = DatabaseService::table_exists(
                     &pools.target,
-                    "kp_crm_replica",
+                    &config.target_schema,
                     table.table_name(),
                 )
                 .await?;
                 let status = if exists { "[OK]" } else { "[FALTA]" };
-                println!("  {} Tabla réplica: {}", status, table.table_name());
+                println!(
+                    "  {} Tabla réplica: {}.{}",
+                    status,
+                    config.target_schema,
+                    table.table_name()
+                );
             }
 
-            println!("\n--- 3. CONTROL Y AUDITORÍA (kp_control) ---");
+            println!("\n--- 3. CONTROL Y AUDITORÍA ({}) ---", config.control_db);
             let control_tables = [
                 "crm_sync_cambios",
                 "crm_sync_runs",
                 "crm_sync_cdc_revisions",
                 "crm_sync_reportes_pendientes",
                 "crm_sync_locks",
+                "crm_sync_state_local",
             ];
             for ct in &control_tables {
                 let exists =
@@ -102,7 +114,10 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
                 println!("  {} Tabla control: {}.{}", status, config.control_db, ct);
             }
 
-            println!("\n--- 4. REPORTES Y PROCEDIMIENTOS (kp_reportes) ---");
+            println!(
+                "\n--- 4. REPORTES Y PROCEDIMIENTOS ({}) ---",
+                config.reports_db
+            );
             let has_asignaciones =
                 DatabaseService::table_exists(&pools.target, &config.reports_db, "asignaciones")
                     .await?;
@@ -112,10 +127,41 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
                 config.reports_db
             );
 
-            println!("\n--- 5. ESTADO DE COLA CDC EN ORIGEN ---");
+            println!("\n--- 5. ESTADO DE COLA CDC Y ÉPOCA EN ORIGEN ---");
             let dirty_reader = cdc::MariaDbDirtyTableReader::new(pools.source.clone());
+            match dirty_reader.get_state().await {
+                Ok(state) => {
+                    println!(
+                        "  [OK] Estado CDC:       captura activa = {}, época = {}",
+                        state.capture_active, state.epoch
+                    );
+                    let local_epoch = audit::AuditLogger::get_local_epoch(&pools.target)
+                        .await
+                        .unwrap_or(None);
+                    match local_epoch {
+                        Some(loc_ep) => {
+                            if loc_ep == state.epoch {
+                                println!(
+                                    "  [OK] Época en VPS:     coincide exactamente ({})",
+                                    loc_ep
+                                );
+                            } else {
+                                println!(
+                                    "  [ALERTA] Época en VPS: DISCREPANCIA (local: {}, origen: {})",
+                                    loc_ep, state.epoch
+                                );
+                            }
+                        }
+                        None => {
+                            println!("  [INFO] Época en VPS:   no inicializada aún (se adoptará en el primer ciclo o reconciliación)");
+                        }
+                    }
+                }
+                Err(e) => println!("  [ALERTA] No se pudo leer crm_sync_state en origen: {}", e),
+            }
+
             match dirty_reader.count_pending().await {
-                Ok(cnt) => println!("  [OK] Registros pendientes en crm_sync_dirty: {}", cnt),
+                Ok(cnt) => println!("  [OK] Pendientes dirty: {}", cnt),
                 Err(e) => println!("  [ALERTA] No se pudo leer crm_sync_dirty: {}", e),
             }
 
@@ -127,6 +173,10 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
             let pools = DbPools::init(config).await?;
             let dirty_reader = cdc::MariaDbDirtyTableReader::new(pools.source.clone());
             let pending_cdc = dirty_reader.count_pending().await.unwrap_or(-1);
+            let state_opt = dirty_reader.get_state().await.ok();
+            let local_epoch = audit::AuditLogger::get_local_epoch(&pools.target)
+                .await
+                .unwrap_or(None);
 
             let pending_reps = reports::ReportQueue::fetch_pending(&pools.target, 100)
                 .await
@@ -135,7 +185,22 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
 
             println!("\n=== ESTADO DEL SISTEMA KP CRM SYNC V3 ===");
             println!("  Entorno:             {}", config.environment);
+            println!("  Esquema réplica:     {}", config.target_schema);
             println!("  Periodo activo:      {}", config.periodo_activo);
+            if let Some(st) = state_opt {
+                println!(
+                    "  Época en origen:     {} (captura: {})",
+                    st.epoch,
+                    if st.capture_active {
+                        "activa"
+                    } else {
+                        "INACTIVA"
+                    }
+                );
+            }
+            if let Some(loc_ep) = local_epoch {
+                println!("  Época validada VPS:  {}", loc_ep);
+            }
             println!("  Pendientes CDC:      {}", pending_cdc);
             println!("  Reportes pendientes: {}", pending_reps);
             println!("  Tablas autorizadas:  {:?}", config.enabled_tables);
@@ -228,8 +293,12 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
                 .collect();
 
             let batch_size = args.batch_size.unwrap_or(config.batch_size);
-            let engine =
-                ReconciliationEngine::new(pools.source, pools.target, config.periodo_activo);
+            let engine = ReconciliationEngine::new(
+                pools.source,
+                pools.target,
+                config.target_schema.clone(),
+                config.periodo_activo,
+            );
 
             println!("\n=== RESULTADOS DE RECONCILIACIÓN ===");
             for table in selected_tables {

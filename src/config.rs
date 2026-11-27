@@ -1,5 +1,5 @@
 use crate::error::{ConfigError, Result};
-use std::env;
+use crate::reports::period::PeriodManager;
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -10,6 +10,8 @@ pub struct AppConfig {
     pub allow_apply: bool,
     pub log_format: String,
     pub periodo_activo: u32,
+    pub enabled_periods: Vec<u32>,
+    pub execute_reports: bool,
 
     pub source_url: String,
     pub source_max_connections: u32,
@@ -17,6 +19,7 @@ pub struct AppConfig {
     pub source_timeout_secs: u64,
 
     pub target_url: String,
+    pub target_schema: String,
     pub target_max_connections: u32,
     pub target_min_connections: u32,
     pub target_timeout_secs: u64,
@@ -39,11 +42,14 @@ impl fmt::Debug for AppConfig {
             .field("allow_apply", &self.allow_apply)
             .field("log_format", &self.log_format)
             .field("periodo_activo", &self.periodo_activo)
+            .field("enabled_periods", &self.enabled_periods)
+            .field("execute_reports", &self.execute_reports)
             .field("source_url", &"[PROTECTED_SOURCE_URL]")
             .field("source_max_connections", &self.source_max_connections)
             .field("source_min_connections", &self.source_min_connections)
             .field("source_timeout_secs", &self.source_timeout_secs)
             .field("target_url", &"[PROTECTED_TARGET_URL]")
+            .field("target_schema", &self.target_schema)
             .field("target_max_connections", &self.target_max_connections)
             .field("target_min_connections", &self.target_min_connections)
             .field("target_timeout_secs", &self.target_timeout_secs)
@@ -67,17 +73,31 @@ impl AppConfig {
             .parse::<bool>()
             .unwrap_or(false);
         let log_format = get_env_or_default("KP_SYNC_LOG_FORMAT", "text");
-        let periodo_activo = get_env_or_default("KP_SYNC_PERIODO_ACTIVO", "202611")
-            .parse::<u32>()
-            .map_err(|e| ConfigError::InvalidValue {
+
+        // Periodo activo: se calcula dinámicamente con America/Lima o se toma de variable
+        let periodo_activo = match std::env::var("KP_SYNC_PERIODO_ACTIVO") {
+            Ok(val) => val.parse::<u32>().map_err(|e| ConfigError::InvalidValue {
                 key: "KP_SYNC_PERIODO_ACTIVO".into(),
                 message: e.to_string(),
-            })?;
+            })?,
+            Err(_) => PeriodManager::current_period_lima(),
+        };
+
+        let enabled_periods_str = get_env_or_default("KP_SYNC_ENABLED_PERIODS", "202611,202612");
+        let enabled_periods: Vec<u32> = enabled_periods_str
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u32>().ok())
+            .collect();
+
+        let execute_reports = get_env_or_default("KP_SYNC_EXECUTE_REPORTS", "false")
+            .parse::<bool>()
+            .unwrap_or(false);
 
         let source_url = resolve_credential_or_env("KP_SYNC_SOURCE_URL")?;
-        let source_max_connections = get_env_or_default("KP_SYNC_SOURCE_MAX_CONNECTIONS", "5")
+        // Restricción VPS: origen máximo inicial 2 conexiones
+        let source_max_connections = get_env_or_default("KP_SYNC_SOURCE_MAX_CONNECTIONS", "2")
             .parse::<u32>()
-            .unwrap_or(5);
+            .unwrap_or(2);
         let source_min_connections = get_env_or_default("KP_SYNC_SOURCE_MIN_CONNECTIONS", "1")
             .parse::<u32>()
             .unwrap_or(1);
@@ -86,12 +106,14 @@ impl AppConfig {
             .unwrap_or(30);
 
         let target_url = resolve_credential_or_env("KP_SYNC_TARGET_URL")?;
-        let target_max_connections = get_env_or_default("KP_SYNC_TARGET_MAX_CONNECTIONS", "8")
+        let target_schema = get_env_or_default("KP_SYNC_TARGET_SCHEMA", "kp_crm_replica_v3_test");
+        // Restricción VPS: destino máximo inicial 3 conexiones (1 reservable para advisory lock)
+        let target_max_connections = get_env_or_default("KP_SYNC_TARGET_MAX_CONNECTIONS", "3")
             .parse::<u32>()
-            .unwrap_or(8);
-        let target_min_connections = get_env_or_default("KP_SYNC_TARGET_MIN_CONNECTIONS", "2")
+            .unwrap_or(3);
+        let target_min_connections = get_env_or_default("KP_SYNC_TARGET_MIN_CONNECTIONS", "1")
             .parse::<u32>()
-            .unwrap_or(2);
+            .unwrap_or(1);
         let target_timeout_secs = get_env_or_default("KP_SYNC_TARGET_TIMEOUT_SECS", "30")
             .parse::<u64>()
             .unwrap_or(30);
@@ -112,6 +134,7 @@ impl AppConfig {
             .parse::<u64>()
             .unwrap_or(500);
 
+        // Piloto CDC: solo asignar_clientes, clientes_cuentas y users
         let enabled_tables_str = get_env_or_default(
             "KP_SYNC_ENABLED_TABLES",
             "asignar_clientes,clientes_cuentas,users",
@@ -127,11 +150,14 @@ impl AppConfig {
             allow_apply,
             log_format,
             periodo_activo,
+            enabled_periods,
+            execute_reports,
             source_url,
             source_max_connections,
             source_min_connections,
             source_timeout_secs,
             target_url,
+            target_schema,
             target_max_connections,
             target_min_connections,
             target_timeout_secs,
@@ -145,8 +171,9 @@ impl AppConfig {
         })
     }
 
+    /// Valida que el modo de aplicación esté permitido en el entorno
     pub fn validate_for_apply(&self) -> Result<()> {
-        if self.environment == "production" && !self.allow_apply {
+        if !self.allow_apply {
             return Err(ConfigError::ApplyNotAllowed.into());
         }
         Ok(())
@@ -154,22 +181,20 @@ impl AppConfig {
 }
 
 fn get_env_or_default(key: &str, default: &str) -> String {
-    env::var(key).unwrap_or_else(|_| default.to_string())
+    std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
-/// Permite cargar credenciales desde systemd LoadCredential (`CREDENTIALS_DIRECTORY`) o variable de entorno.
+/// Resuelve credenciales soportando tanto variables de entorno como ficheros de systemd LoadCredential
 fn resolve_credential_or_env(key: &str) -> Result<String> {
-    if let Ok(credentials_dir) = env::var("CREDENTIALS_DIRECTORY") {
-        let cred_path = Path::new(&credentials_dir).join(key.to_lowercase());
-        if cred_path.is_file() {
-            if let Ok(content) = fs::read_to_string(&cred_path) {
-                let trimmed = content.trim().to_string();
-                if !trimmed.is_empty() {
-                    return Ok(trimmed);
-                }
-            }
+    if let Ok(credentials_dir) = std::env::var("CREDENTIALS_DIRECTORY") {
+        let path = Path::new(&credentials_dir).join(key);
+        if path.exists() {
+            let content = fs::read_to_string(&path).map_err(|e| {
+                ConfigError::CredentialsDirError(format!("Error leyendo {}: {}", path.display(), e))
+            })?;
+            return Ok(content.trim().to_string());
         }
     }
 
-    env::var(key).map_err(|_| ConfigError::MissingVariable(key.to_string()).into())
+    std::env::var(key).map_err(|_| ConfigError::MissingKey(key.to_string()).into())
 }

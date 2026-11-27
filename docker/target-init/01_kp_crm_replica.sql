@@ -272,3 +272,53 @@ CREATE TABLE IF NOT EXISTS `migrations` (
   `batch` int(11) NOT NULL,
   PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ============================================================================
+-- Base de datos kp_crm_replica_v3_test: Réplica sombra para pruebas de integración aisladas
+-- Sin claves foráneas físicas, siguiendo el contrato Laravel
+-- ============================================================================
+CREATE DATABASE IF NOT EXISTS kp_crm_replica_v3_test
+  CHARACTER SET utf8mb4
+  COLLATE utf8mb4_unicode_ci;
+
+USE kp_crm_replica_v3_test;
+
+CREATE TABLE IF NOT EXISTS `users` (
+  `id` bigint(20) UNSIGNED NOT NULL,
+  `name` varchar(255) NOT NULL,
+  `role` enum('administrador','supervisor','asesor','sistemas','soporte','usuario') NOT NULL DEFAULT 'usuario',
+  `active` tinyint(1) NOT NULL DEFAULT 1,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `clientes_cuentas` (
+  `id` bigint(20) UNSIGNED NOT NULL,
+  `numdoc` varchar(30) DEFAULT NULL,
+  `cuenta` varchar(50) DEFAULT NULL,
+  `nombre` varchar(180) DEFAULT NULL,
+  `operacion` varchar(50) DEFAULT NULL,
+  `entidad` varchar(120) DEFAULT NULL,
+  `producto` varchar(120) DEFAULT NULL,
+  `cosecha` varchar(120) DEFAULT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `asignar_clientes` (
+  `id` bigint(20) UNSIGNED NOT NULL,
+  `numdoc` varchar(20) NOT NULL,
+  `operacion` varchar(50) NOT NULL,
+  `cliente_cuenta_id` bigint(20) UNSIGNED DEFAULT NULL,
+  `name` varchar(150) NOT NULL,
+  `solicitante_user_id` bigint(20) UNSIGNED DEFAULT NULL,
+  `asesor_destino_user_id` bigint(20) UNSIGNED DEFAULT NULL,
+  `fecha_solicitud` datetime DEFAULT NULL,
+  `motivo` varchar(255) DEFAULT NULL,
+  `estado` enum('pendiente','aprobada','rechazada') NOT NULL DEFAULT 'pendiente',
+  `aprobado_por_user_id` bigint(20) UNSIGNED DEFAULT NULL,
+  `fecha_aprobacion` datetime DEFAULT NULL,
+  `observacion_resolucion` text DEFAULT NULL,
+  `origen` enum('manual','automatica','carga_masiva') NOT NULL DEFAULT 'manual',
+  `created_at` timestamp NULL DEFAULT current_timestamp(),
+  `updated_at` timestamp NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

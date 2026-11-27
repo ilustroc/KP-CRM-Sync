@@ -1,13 +1,15 @@
-use crate::domain::table::CrmTable;
+use crate::domain::row::DatabaseRow;
 use crate::error::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CdcAction {
     Insert,
     Update,
     Delete,
+    NoOp,
 }
 
 impl std::str::FromStr for CdcAction {
@@ -18,6 +20,7 @@ impl std::str::FromStr for CdcAction {
             "INSERT" => Ok(Self::Insert),
             "UPDATE" => Ok(Self::Update),
             "DELETE" => Ok(Self::Delete),
+            "NOOP" | "NO_OP" => Ok(Self::NoOp),
             _ => Err(()),
         }
     }
@@ -29,32 +32,55 @@ impl CdcAction {
             Self::Insert => "INSERT",
             Self::Update => "UPDATE",
             Self::Delete => "DELETE",
+            Self::NoOp => "NO_OP",
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Registro pendiente en la cola crm_sync_dirty de MariaDB Hostinger
+/// Contrato definitivo Laravel: PRIMARY KEY (tabla, fila_id), revision CHAR(36), fecha_utc DATETIME(6)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CdcRecord {
-    pub id: u64,
-    pub table: String,
-    pub row_id: String,
-    pub action: CdcAction,
-    pub revision_id: String,
-    pub created_at_utc: DateTime<Utc>,
+    pub tabla: String,
+    pub fila_id: u64,
+    pub revision: String,
+    pub fecha_utc: DateTime<Utc>,
 }
 
-/// Interfaz desacoplada para la lectura y confirmación de eventos CDC.
-/// Permite adaptar el contrato definitivo de Laravel sin modificar el motor de sincronización.
+/// Estado de la captura CDC en MariaDB Hostinger (tabla crm_sync_state)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdcState {
+    pub epoch: String,
+    pub capture_active: bool,
+}
+
+/// Resultado de confirmación mediante stored procedure crm_sync_ack_v1
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckStatus {
+    Confirmed, // confirmed = 1
+    Rejected,  // confirmed = 0 (revisión cambiada, época distinta o inactiva)
+}
+
+/// Lote consistente de captura: estado, claves pendientes y proyecciones leídas en la misma transacción
+#[derive(Debug, Clone)]
+pub struct CdcSnapshotBatch {
+    pub state: CdcState,
+    pub records: Vec<CdcRecord>,
+    pub source_rows: HashMap<(String, u64), DatabaseRow>,
+}
+
+/// Interfaz desacoplada para la lectura y confirmación de eventos CDC
 #[async_trait::async_trait]
 pub trait CdcSourceReader: Send + Sync {
-    /// Lee un lote acotado de registros pendientes
-    async fn fetch_pending_batch(
-        &self,
-        tables: &[CrmTable],
-        limit: usize,
-    ) -> Result<Vec<CdcRecord>>;
+    /// Lee un snapshot consistente: época, capture_active, claves pendientes y filas de negocio
+    async fn fetch_snapshot_batch(&self, limit: usize) -> Result<CdcSnapshotBatch>;
 
-    /// Confirma en origen exclusivamente las revisiones que fueron consolidadas (COMMIT) en destino.
-    /// Valida que la revisión coincida para no eliminar cambios concurrentes.
-    async fn acknowledge_revisions(&self, records: &[CdcRecord]) -> Result<usize>;
+    /// Confirma en origen mediante CALL crm_sync_ack_v1(epoch, tabla, fila_id, revision)
+    async fn acknowledge_revision(
+        &self,
+        epoch: &str,
+        tabla: &str,
+        fila_id: u64,
+        revision: &str,
+    ) -> Result<AckStatus>;
 }

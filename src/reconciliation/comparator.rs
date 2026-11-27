@@ -1,17 +1,19 @@
 use crate::domain::hash::RowHasher;
 use crate::domain::row::DatabaseRow;
-use crate::domain::table::CrmTable;
 
 #[derive(Debug, Clone)]
 pub enum RowDifference {
-    Insert(DatabaseRow),
+    Insert {
+        row_id: u64,
+        source_row: DatabaseRow,
+    },
     Update {
-        row_id: String,
+        row_id: u64,
         source_row: DatabaseRow,
         target_row: DatabaseRow,
     },
     Delete {
-        row_id: String,
+        row_id: u64,
         target_row: DatabaseRow,
     },
 }
@@ -25,6 +27,7 @@ pub struct TableReconciliationStats {
     pub inserts: usize,
     pub updates: usize,
     pub deletes: usize,
+    pub duration_ms: u128,
 }
 
 pub struct RowComparator;
@@ -32,18 +35,17 @@ pub struct RowComparator;
 impl RowComparator {
     /// Compara dos filas correspondientes al mismo ID mediante hash canónico
     pub fn compare_rows(
-        table: CrmTable,
-        row_id: &str,
         source_row: &DatabaseRow,
         target_row: &DatabaseRow,
+        columns: &[&str],
     ) -> Option<RowDifference> {
-        let cols = table.replicated_columns();
-        let source_hash = RowHasher::compute_hash(source_row, cols);
-        let target_hash = RowHasher::compute_hash(target_row, cols);
+        let source_hash = RowHasher::compute_hash(source_row, columns);
+        let target_hash = RowHasher::compute_hash(target_row, columns);
 
         if source_hash != target_hash {
+            let row_id = source_row.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
             Some(RowDifference::Update {
-                row_id: row_id.to_string(),
+                row_id,
                 source_row: source_row.clone(),
                 target_row: target_row.clone(),
             })

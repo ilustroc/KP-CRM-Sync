@@ -1,4 +1,5 @@
 use crate::error::{ReportError, Result};
+use crate::reports::period::PeriodManager;
 use crate::reports::queue::ReportQueue;
 use sqlx::{Column, MySqlPool, Row};
 
@@ -6,9 +7,14 @@ pub struct ReportExecutor;
 
 impl ReportExecutor {
     /// Ejecuta el refresco de gestores para el reporte prioritario
-    pub async fn refresh_nuevo_gestor(pool: &MySqlPool, periodo: u32, apply: bool) -> Result<u64> {
-        // Protección explícita de periodos habilitados
-        if periodo != 202611 {
+    pub async fn refresh_nuevo_gestor(
+        pool: &MySqlPool,
+        periodo: u32,
+        enabled_periods: &[u32],
+        apply: bool,
+    ) -> Result<u64> {
+        // Validación obligatoria contra periodos habilitados (desacoplado de hardcode)
+        if !PeriodManager::is_period_enabled(periodo, enabled_periods) {
             return Err(ReportError::UnauthorizedPeriod(periodo).into());
         }
 
@@ -32,7 +38,7 @@ impl ReportExecutor {
             })?;
 
         let cols: Vec<&str> = row.columns().iter().map(|c| c.name()).collect();
-        tracing::info!(columns = ?cols, "Resultado devuelto por procedimiento");
+        tracing::debug!(columns = ?cols, "Resultado devuelto por procedimiento");
 
         let affected: u64 = if apply {
             row.try_get::<i64, _>("filas_actualizadas")
@@ -73,11 +79,26 @@ impl ReportExecutor {
         Ok(affected)
     }
 
-    /// Procesa todas las tareas pendientes en la cola persistente de reportes
-    pub async fn process_pending_reports(pool: &MySqlPool, apply: bool) -> Result<usize> {
+    /// Procesa las tareas pendientes en la cola persistente de reportes.
+    /// Si `execute_reports` es false, preserva las tareas en estado 'deferred' para ser procesadas
+    /// por el cron /usr/local/sbin/kp-refresh-reportes sin interferencias.
+    pub async fn process_pending_reports(
+        pool: &MySqlPool,
+        enabled_periods: &[u32],
+        execute_reports: bool,
+        apply: bool,
+    ) -> Result<usize> {
         let pending = ReportQueue::fetch_pending(pool, 50).await?;
         if pending.is_empty() {
             tracing::debug!("No hay reportes pendientes en la cola");
+            return Ok(0);
+        }
+
+        if !execute_reports {
+            tracing::info!(
+                total = pending.len(),
+                "Ejecución de reportes deshabilitada en esta instancia (delegada al servicio del VPS). Tareas preservadas en crm_sync_reportes_pendientes."
+            );
             return Ok(0);
         }
 
@@ -89,9 +110,24 @@ impl ReportExecutor {
         let mut completed = 0;
 
         for item in pending {
+            if !PeriodManager::is_period_enabled(item.periodo, enabled_periods) {
+                tracing::warn!(
+                    periodo = item.periodo,
+                    "Periodo no habilitado para actualización, conservando reporte como pendiente"
+                );
+                let _ = ReportQueue::update_status(
+                    pool,
+                    item.id,
+                    "period_not_enabled",
+                    Some("Periodo no habilitado en configuración"),
+                )
+                .await;
+                continue;
+            }
+
             let res = match item.reporte_codigo.as_str() {
                 "sp_refresh_nuevo_gestor" | "asignaciones" => {
-                    Self::refresh_nuevo_gestor(pool, item.periodo, apply).await
+                    Self::refresh_nuevo_gestor(pool, item.periodo, enabled_periods, apply).await
                 }
                 other => {
                     tracing::warn!(codigo = other, "Reporte no implementado todavía, omitiendo");

@@ -105,14 +105,22 @@ impl DatabaseRow {
             "dni",
             "operacion",
             "cuenta",
+            "nombre",
             "entidad",
+            "producto",
             "cosecha",
             "cliente_cuenta_id",
+            "solicitante_user_id",
             "asesor_destino_user_id",
+            "aprobado_por_user_id",
             "user_id",
             "promesa_id",
             "lote_id",
             "name",
+            "role",
+            "active",
+            "estado",
+            "motivo",
         ];
 
         for key in &candidate_keys {

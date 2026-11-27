@@ -10,7 +10,6 @@ CREATE DATABASE IF NOT EXISTS kp_control
 USE kp_control;
 
 -- 1. Tabla de auditoría existente y respetada: crm_sync_cambios
--- Contrato existente del VPS: run_id, tabla, fila_id, accion, alcance_anterior, alcance_nuevo, fecha_utc
 CREATE TABLE IF NOT EXISTS kp_control.crm_sync_cambios (
   id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   run_id CHAR(36) NOT NULL,
@@ -47,31 +46,32 @@ CREATE TABLE IF NOT EXISTS kp_control.crm_sync_runs (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 3. Clave persistente de idempotencia para revisiones CDC: crm_sync_cdc_revisions
--- Garantiza que un fallo entre el COMMIT en réplica y el ACK en Hostinger no duplique registros ni auditoría.
+-- Incluye origen, epoch, tabla, fila_id y revisión única.
 CREATE TABLE IF NOT EXISTS kp_control.crm_sync_cdc_revisions (
   id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  origen VARCHAR(64) NOT NULL DEFAULT 'hostinger_mariadb',
+  epoch CHAR(36) NOT NULL,
   tabla VARCHAR(64) NOT NULL,
-  fila_id VARCHAR(64) NOT NULL,
-  revision_id VARCHAR(64) NOT NULL,
+  fila_id BIGINT UNSIGNED NOT NULL,
+  revision CHAR(36) NOT NULL,
   accion ENUM('INSERT', 'UPDATE', 'DELETE') NOT NULL,
   applied_run_id CHAR(36) NOT NULL,
   source_ts_utc DATETIME(6) NULL,
   applied_at_utc DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   confirmed_to_source TINYINT(1) NOT NULL DEFAULT 0,
   confirmed_at_utc DATETIME(6) NULL,
-  UNIQUE KEY unique_tabla_revision (tabla, revision_id),
+  UNIQUE KEY unique_origen_epoch_tabla_rev (origen, epoch, tabla, revision),
   KEY idx_unconfirmed (confirmed_to_source, id),
   KEY idx_tabla_fila (tabla, fila_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 4. Registro persistente de reportes pendientes: crm_sync_reportes_pendientes
--- Garantiza recuperación de reportes desfasados o fallidos aún sin nuevos cambios CDC.
 CREATE TABLE IF NOT EXISTS kp_control.crm_sync_reportes_pendientes (
   id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   run_id CHAR(36) NOT NULL,
   reporte_codigo VARCHAR(64) NOT NULL DEFAULT 'sp_refresh_nuevo_gestor',
   periodo INT UNSIGNED NOT NULL DEFAULT 202611,
-  estado ENUM('pending', 'in_progress', 'completed', 'failed') NOT NULL DEFAULT 'pending',
+  estado ENUM('pending', 'in_progress', 'completed', 'failed', 'period_not_enabled', 'deferred') NOT NULL DEFAULT 'pending',
   intentos INT UNSIGNED NOT NULL DEFAULT 0,
   ultimo_error TEXT NULL,
   metadatos_alcance JSON NULL,
@@ -89,4 +89,13 @@ CREATE TABLE IF NOT EXISTS kp_control.crm_sync_locks (
   heartbeat_at_utc DATETIME(6) NOT NULL,
   hostname VARCHAR(128) NULL,
   pid INT UNSIGNED NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 6. Estado local y época validada en el VPS: crm_sync_state_local
+CREATE TABLE IF NOT EXISTS kp_control.crm_sync_state_local (
+  id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+  epoch CHAR(36) NOT NULL,
+  baseline_run_id CHAR(36) NULL,
+  validated_at_utc DATETIME(6) NOT NULL,
+  notes VARCHAR(255) NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

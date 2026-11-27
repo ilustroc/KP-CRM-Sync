@@ -2,7 +2,7 @@ use crate::database::DatabaseService;
 use crate::domain::row::DatabaseRow;
 use crate::domain::table::CrmTable;
 use crate::error::{DatabaseError, Result};
-use sqlx::MySqlPool;
+use sqlx::{MySqlPool, Row};
 
 pub struct TableStreamer;
 
@@ -10,6 +10,7 @@ impl TableStreamer {
     /// Lee un bloque ordenado por clave primaria evitando estrictamente OFFSET
     pub async fn fetch_next_chunk(
         pool: &MySqlPool,
+        schema: Option<&str>,
         table: CrmTable,
         last_id: u64,
         limit: usize,
@@ -17,19 +18,21 @@ impl TableStreamer {
     ) -> Result<Vec<DatabaseRow>> {
         let cols = table.replicated_columns().join(", ");
         let pk = table.primary_key();
+
+        let table_spec = match schema {
+            Some(s) => format!("`{}`.`{}`", s, table.table_name()),
+            None => format!("`{}`", table.table_name()),
+        };
+
         let query_sql = format!(
-            "SELECT {} FROM `{}` WHERE `{}` > ? ORDER BY `{}` ASC LIMIT {}",
-            cols,
-            table.table_name(),
-            pk,
-            pk,
-            limit
+            "SELECT {} FROM {} WHERE `{}` > ? ORDER BY `{}` ASC LIMIT {}",
+            cols, table_spec, pk, pk, limit
         );
 
         let target_desc = if is_source {
             format!("Origen {}", table.table_name())
         } else {
-            format!("Destino {}", table.table_name())
+            format!("Destino {}", table_spec)
         };
 
         let rows = sqlx::query(&query_sql)
@@ -51,22 +54,32 @@ impl TableStreamer {
 
     /// Obtiene el máximo ID existente en la tabla
     #[allow(dead_code)]
-    pub async fn get_max_id(pool: &MySqlPool, table: CrmTable) -> Result<u64> {
+    pub async fn get_max_id(
+        pool: &MySqlPool,
+        schema: Option<&str>,
+        table: CrmTable,
+    ) -> Result<u64> {
+        let table_spec = match schema {
+            Some(s) => format!("`{}`.`{}`", s, table.table_name()),
+            None => format!("`{}`", table.table_name()),
+        };
+
         let query_sql = format!(
-            "SELECT COALESCE(MAX(`{}`), 0) AS max_id FROM `{}`",
+            "SELECT COALESCE(MAX(`{}`), 0) AS max_id FROM {}",
             table.primary_key(),
-            table.table_name()
+            table_spec
         );
 
         let row = sqlx::query(&query_sql).fetch_one(pool).await.map_err(|e| {
             DatabaseError::QueryFailed {
-                target: table.table_name().into(),
+                target: table_spec,
                 source: e,
             }
         })?;
 
-        let max_id: u64 = sqlx::Row::try_get::<u64, _>(&row, "max_id")
-            .or_else(|_| sqlx::Row::try_get::<i64, _>(&row, "max_id").map(|v| v as u64))
+        let max_id: u64 = row
+            .try_get::<u64, _>("max_id")
+            .or_else(|_| row.try_get::<i64, _>("max_id").map(|v| v as u64))
             .unwrap_or(0);
 
         Ok(max_id)

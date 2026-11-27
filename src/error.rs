@@ -36,6 +36,9 @@ pub enum ConfigError {
     #[error("Variable de entorno requerida no encontrada: {0}")]
     MissingVariable(String),
 
+    #[error("Clave de configuración requerida no encontrada: {0}")]
+    MissingKey(String),
+
     #[error("Valor de configuración inválido para '{key}': {message}")]
     InvalidValue { key: String, message: String },
 
@@ -75,6 +78,18 @@ pub enum DatabaseError {
 pub enum CdcError {
     #[error("Error leyendo registros dirty de origen: {0}")]
     ReadFailed(String),
+
+    #[error("Estado CDC no encontrado en crm_sync_state id=1")]
+    StateMissing,
+
+    #[error("Captura CDC inactiva en origen (capture_active = 0)")]
+    CaptureInactive,
+
+    #[error("Discrepancia o rotación de época detectada (origen: {source_epoch}, local: {local_epoch}). Se requiere reconciliación completa")]
+    EpochMismatch {
+        source_epoch: String,
+        local_epoch: String,
+    },
 
     #[error("Revisión ya no es válida o fue modificada concurrentemente: tabla {table}, id {row_id}, revision {revision}")]
     RevisionChanged {

@@ -1,9 +1,9 @@
 use crate::audit::AuditLogger;
 use crate::cdc::consumer::MariaDbDirtyTableReader;
-use crate::cdc::contract::{CdcRecord, CdcSourceReader};
+use crate::cdc::contract::{AckStatus, CdcSourceReader};
 use crate::config::AppConfig;
 use crate::domain::table::CrmTable;
-use crate::error::Result;
+use crate::error::{CdcError, Result};
 use crate::reports::ReportExecutor;
 use crate::sync::batch::BatchProcessor;
 use crate::sync::lock::DistributedSyncLock;
@@ -40,7 +40,7 @@ impl SyncEngine {
 
     pub async fn run_incremental_sync(
         &self,
-        tables: &[CrmTable],
+        _tables: &[CrmTable],
         batch_size: usize,
         max_budget_secs: u64,
         run_reports: bool,
@@ -53,13 +53,13 @@ impl SyncEngine {
             run_id = %run_id,
             mode = "cdc",
             dry_run = is_dry_run,
-            tables = ?tables.iter().map(|t| t.table_name()).collect::<Vec<_>>(),
+            target_schema = %self.config.target_schema,
             batch_size = batch_size,
             budget_secs = max_budget_secs,
             "Iniciando motor de sincronización incremental V3..."
         );
 
-        // 1. Adquirir bloqueo exclusivo de sincronización
+        // 1. Adquirir bloqueo exclusivo de sincronización (conexión dedicada)
         let mut sync_lock = DistributedSyncLock::new(self.target_pool.clone(), run_id);
         if !is_dry_run {
             sync_lock.acquire(10).await?;
@@ -76,39 +76,100 @@ impl SyncEngine {
             ..Default::default()
         };
 
-        // 3. RECUPERACIÓN ANTE CAÍDAS:
-        // Si existen revisiones que ya se aplicaron en la réplica pero el proceso anterior cayó antes de enviar ACK a Hostinger,
-        // enviar ACK ahora para garantizar que la cola en origen avance sin duplicar datos en destino.
+        // 3. Control estricto de época y estado CDC en origen
+        let source_state = reader.get_state().await?;
+        if !source_state.capture_active {
+            tracing::error!(
+                "Captura CDC inactiva en origen (capture_active = 0). Deteniendo sincronización."
+            );
+            if !is_dry_run {
+                let _ = sync_lock.release().await;
+            }
+            return Err(CdcError::CaptureInactive.into());
+        }
+
+        // Validar contra la época almacenada persistentemente en el VPS
+        let local_epoch_opt = AuditLogger::get_local_epoch(&self.target_pool).await?;
+        match local_epoch_opt {
+            Some(ref local_epoch) if local_epoch != &source_state.epoch => {
+                tracing::error!(
+                    source_epoch = %source_state.epoch,
+                    local_epoch = %local_epoch,
+                    "Rotación o discrepancia de época detectada. Deteniendo procesamiento y confirmaciones hasta reconciliación validada."
+                );
+                if !is_dry_run {
+                    let _ = sync_lock.release().await;
+                }
+                return Err(CdcError::EpochMismatch {
+                    source_epoch: source_state.epoch,
+                    local_epoch: local_epoch.clone(),
+                }
+                .into());
+            }
+            None => {
+                // Si aún no hay época local guardada, se registra la época inicial
+                if !is_dry_run {
+                    AuditLogger::set_local_epoch(
+                        &self.target_pool,
+                        &source_state.epoch,
+                        Some(&run_id.to_string()),
+                        Some("Registro inicial de época"),
+                    )
+                    .await?;
+                }
+            }
+            _ => {}
+        }
+
+        // 4. RECUPERACIÓN DE CONFIRMACIONES PENDIENTES TRAS CAÍDAS
+        // Si la ejecución anterior hizo COMMIT en réplica pero cayó antes del ACK en MariaDB,
+        // reintentamos ACK de forma segura sin reprocesar escrituras.
         if !is_dry_run {
-            if let Ok(unconfirmed) = AuditLogger::get_unconfirmed_revisions(&self.target_pool).await
+            if let Ok(unconfirmed) =
+                AuditLogger::get_unconfirmed_revisions(&self.target_pool, &source_state.epoch).await
             {
                 if !unconfirmed.is_empty() {
                     tracing::info!(
                         count = unconfirmed.len(),
-                        "Recuperando revisiones aplicadas previamente sin confirmación en origen..."
+                        "Recuperando revisiones pendientes de confirmación en origen..."
                     );
-                    let mut unconfirmed_records = Vec::new();
-                    for (table, row_id, revision_id) in unconfirmed {
-                        unconfirmed_records.push(CdcRecord {
-                            id: 0,
-                            table,
-                            row_id,
-                            action: crate::cdc::contract::CdcAction::Update,
-                            revision_id,
-                            created_at_utc: chrono::Utc::now(),
-                        });
+                    for rec in unconfirmed {
+                        match reader
+                            .acknowledge_revision(
+                                &source_state.epoch,
+                                &rec.tabla,
+                                rec.fila_id,
+                                &rec.revision,
+                            )
+                            .await
+                        {
+                            Ok(AckStatus::Confirmed) => {
+                                let _ = AuditLogger::mark_revision_confirmed(
+                                    &self.target_pool,
+                                    &rec.tabla,
+                                    rec.fila_id,
+                                    &rec.revision,
+                                )
+                                .await;
+                            }
+                            Ok(AckStatus::Rejected) => {
+                                tracing::debug!(
+                                    tabla = %rec.tabla,
+                                    fila_id = rec.fila_id,
+                                    revision = %rec.revision,
+                                    "Revisión ya no estaba pendiente en dirty"
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "Error al enviar ACK de recuperación");
+                            }
+                        }
                     }
-                    let _ = reader.acknowledge_revisions(&unconfirmed_records).await;
-                    let _ = AuditLogger::mark_revisions_confirmed(
-                        &self.target_pool,
-                        &unconfirmed_records,
-                    )
-                    .await;
                 }
             }
         }
 
-        // 4. Bucle de procesamiento por lotes limitados
+        // 5. Bucle de procesamiento por lotes limitados bajo snapshot consistente
         let mut loop_error: Option<String> = None;
 
         loop {
@@ -126,29 +187,47 @@ impl SyncEngine {
             // Actualizar heartbeat del lock
             let _ = sync_lock.heartbeat().await;
 
-            // Leer lote de la cola CDC de origen
-            let records = match reader.fetch_pending_batch(tables, batch_size).await {
-                Ok(recs) => recs,
+            // Leer lote consistente: claves, estado y filas de negocio bajo una sola transacción corta
+            let snapshot = match reader.fetch_snapshot_batch(batch_size).await {
+                Ok(s) => s,
                 Err(e) => {
-                    tracing::error!(error = %e, "Error leyendo lote CDC de origen");
+                    tracing::error!(error = %e, "Error leyendo snapshot CDC de origen");
                     loop_error = Some(e.to_string());
                     break;
                 }
             };
 
-            if records.is_empty() {
+            // Validar que la época no haya cambiado durante el procesamiento
+            if snapshot.state.epoch != source_state.epoch {
+                let err_msg = format!(
+                    "Época rotada durante el lote: esperada {}, obtenida {}",
+                    source_state.epoch, snapshot.state.epoch
+                );
+                tracing::error!(err_msg);
+                loop_error = Some(err_msg);
+                break;
+            }
+
+            if !snapshot.state.capture_active {
+                let err_msg = "La captura CDC fue desactivada en origen durante el procesamiento";
+                tracing::error!(err_msg);
+                loop_error = Some(err_msg.to_string());
+                break;
+            }
+
+            if snapshot.records.is_empty() {
                 tracing::debug!("No hay más registros CDC pendientes en este ciclo");
                 break;
             }
 
-            summary.total_leidos += records.len();
+            summary.total_leidos += snapshot.records.len();
 
-            // Procesar lote transaccionalmente
-            let batch_res = match BatchProcessor::process_batch(
-                &self.source_pool,
+            // Procesar lote transaccionalmente en réplica
+            let batch_res = match BatchProcessor::process_snapshot_batch(
                 &self.target_pool,
+                &self.config.target_schema,
+                &snapshot,
                 run_id,
-                &records,
                 self.config.periodo_activo,
                 is_dry_run,
             )
@@ -167,27 +246,60 @@ impl SyncEngine {
             summary.deletes += batch_res.deletes;
             summary.no_ops += batch_res.no_ops;
 
-            // Confirmar en Hostinger exclusivamente las revisiones consolidadas en MySQL
+            // Confirmar en MariaDB mediante stored procedure SOLO tras el COMMIT confirmado en réplica
             if !is_dry_run && !batch_res.confirmed_revisions.is_empty() {
-                if let Err(e) = reader
-                    .acknowledge_revisions(&batch_res.confirmed_revisions)
-                    .await
-                {
-                    tracing::error!(error = %e, "Fallo al confirmar revisiones en origen (se reintentará en el siguiente ciclo)");
-                } else {
-                    let _ = AuditLogger::mark_revisions_confirmed(
-                        &self.target_pool,
-                        &batch_res.confirmed_revisions,
-                    )
-                    .await;
+                for rec in &batch_res.confirmed_revisions {
+                    match reader
+                        .acknowledge_revision(
+                            &snapshot.state.epoch,
+                            &rec.tabla,
+                            rec.fila_id,
+                            &rec.revision,
+                        )
+                        .await
+                    {
+                        Ok(AckStatus::Confirmed) => {
+                            let _ = AuditLogger::mark_revision_confirmed(
+                                &self.target_pool,
+                                &rec.tabla,
+                                rec.fila_id,
+                                &rec.revision,
+                            )
+                            .await;
+                        }
+                        Ok(AckStatus::Rejected) => {
+                            tracing::warn!(
+                                tabla = %rec.tabla,
+                                fila_id = rec.fila_id,
+                                revision = %rec.revision,
+                                "ACK devuelto con confirmed=0 (revisión modificada o época distinta)"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                error = %e,
+                                tabla = %rec.tabla,
+                                fila_id = rec.fila_id,
+                                revision = %rec.revision,
+                                "Fallo al ejecutar ACK en origen (se reintentará en el siguiente ciclo)"
+                            );
+                        }
+                    }
                 }
             }
         }
 
-        // 5. Procesamiento de reportes pendientes
+        // 6. Procesamiento seguro de reportes pendientes
         if run_reports && loop_error.is_none() {
-            tracing::info!("Procesando cola de reportes pendientes tras replicación...");
-            match ReportExecutor::process_pending_reports(&self.target_pool, !is_dry_run).await {
+            tracing::info!("Verificando cola de reportes pendientes tras replicación...");
+            match ReportExecutor::process_pending_reports(
+                &self.target_pool,
+                &self.config.enabled_periods,
+                self.config.execute_reports,
+                !is_dry_run,
+            )
+            .await
+            {
                 Ok(reps) => summary.reportes_procesados = reps,
                 Err(e) => {
                     tracing::warn!(error = %e, "Fallo durante refresco de reportes pendientes");
@@ -197,7 +309,7 @@ impl SyncEngine {
 
         summary.duracion_ms = start_time.elapsed().as_millis();
 
-        // 6. Registrar resultado final y liberar bloqueo
+        // 7. Registrar resultado final y liberar bloqueo
         if !is_dry_run {
             let status = if loop_error.is_some() {
                 "failed"
@@ -218,6 +330,8 @@ impl SyncEngine {
                 Some(serde_json::json!({
                     "duracion_ms": summary.duracion_ms,
                     "reportes_procesados": summary.reportes_procesados,
+                    "target_schema": self.config.target_schema,
+                    "epoch": source_state.epoch,
                     "dry_run": is_dry_run,
                 })),
             )

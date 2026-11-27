@@ -1,51 +1,38 @@
 -- ============================================================================
--- Contrato provisional CDC en MariaDB Hostinger: crm_sync_dirty
+-- Contrato Definitivo CDC en MariaDB Hostinger: crm_sync_dirty, crm_sync_state y crm_sync_ack_v1
+-- Basado en la implementación de Laravel: app/Services/Cdc/AssignmentCaptureSchema.php
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS `crm_sync_dirty` (
-  `id` BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-  `tabla` VARCHAR(64) NOT NULL,
-  `fila_id` VARCHAR(64) NOT NULL,
-  `accion` ENUM('INSERT', 'UPDATE', 'DELETE') NOT NULL,
-  `revision_id` VARCHAR(64) NOT NULL,
-  `created_at_utc` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-  KEY `idx_tabla_id` (`tabla`, `id`),
-  KEY `idx_created` (`created_at_utc`),
-  UNIQUE KEY `unique_revision` (`tabla`, `revision_id`)
+  `tabla` varchar(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  `fila_id` bigint(20) UNSIGNED NOT NULL,
+  `revision` char(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  `fecha_utc` datetime(6) NOT NULL,
+  PRIMARY KEY (`tabla`, `fila_id`),
+  UNIQUE KEY `crm_sync_revision` (`revision`),
+  KEY `crm_sync_poll` (`fecha_utc`, `tabla`, `fila_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- Triggers de ejemplo para captura CDC en origen (simulación o piloto en Hostinger)
--- NOTA: El agente del CRM Laravel implementará la captura definitiva.
+CREATE TABLE IF NOT EXISTS `crm_sync_state` (
+  `id` tinyint(3) UNSIGNED NOT NULL,
+  `epoch` char(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  `capture_active` tinyint(3) UNSIGNED NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-DROP TRIGGER IF EXISTS trg_asignar_clientes_cdc_insert;
+-- Procedimiento oficial de confirmación condicional
+DROP PROCEDURE IF EXISTS `crm_sync_ack_v1`;
 DELIMITER $$
-CREATE TRIGGER trg_asignar_clientes_cdc_insert
-AFTER INSERT ON `asignar_clientes`
-FOR EACH ROW
+CREATE PROCEDURE `crm_sync_ack_v1`(
+    IN p_epoch CHAR(36) CHARACTER SET ascii COLLATE ascii_bin,
+    IN p_tabla VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin,
+    IN p_fila_id BIGINT UNSIGNED,
+    IN p_revision CHAR(36) CHARACTER SET ascii COLLATE ascii_bin
+) MODIFIES SQL DATA SQL SECURITY DEFINER
 BEGIN
-  INSERT INTO `crm_sync_dirty` (`tabla`, `fila_id`, `accion`, `revision_id`, `created_at_utc`)
-  VALUES ('asignar_clientes', CAST(NEW.id AS CHAR), 'INSERT', UUID(), UTC_TIMESTAMP(6));
-END$$
-DELIMITER ;
-
-DROP TRIGGER IF EXISTS trg_asignar_clientes_cdc_update;
-DELIMITER $$
-CREATE TRIGGER trg_asignar_clientes_cdc_update
-AFTER UPDATE ON `asignar_clientes`
-FOR EACH ROW
-BEGIN
-  INSERT INTO `crm_sync_dirty` (`tabla`, `fila_id`, `accion`, `revision_id`, `created_at_utc`)
-  VALUES ('asignar_clientes', CAST(NEW.id AS CHAR), 'UPDATE', UUID(), UTC_TIMESTAMP(6));
-END$$
-DELIMITER ;
-
-DROP TRIGGER IF EXISTS trg_asignar_clientes_cdc_delete;
-DELIMITER $$
-CREATE TRIGGER trg_asignar_clientes_cdc_delete
-AFTER DELETE ON `asignar_clientes`
-FOR EACH ROW
-BEGIN
-  INSERT INTO `crm_sync_dirty` (`tabla`, `fila_id`, `accion`, `revision_id`, `created_at_utc`)
-  VALUES ('asignar_clientes', CAST(OLD.id AS CHAR), 'DELETE', UUID(), UTC_TIMESTAMP(6));
+    DELETE d FROM crm_sync_dirty d JOIN crm_sync_state s ON s.id = 1
+    WHERE s.capture_active = 1 AND s.epoch = p_epoch
+      AND d.tabla = p_tabla AND d.fila_id = p_fila_id AND d.revision = p_revision;
+    SELECT ROW_COUNT() AS confirmed;
 END$$
 DELIMITER ;
