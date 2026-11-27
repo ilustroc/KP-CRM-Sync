@@ -24,9 +24,12 @@ pub struct BatchProcessor;
 
 impl BatchProcessor {
     /// Procesa un lote consistente de captura CDC de forma transaccional e idempotente
+    #[allow(clippy::too_many_arguments)]
     pub async fn process_snapshot_batch(
         target_pool: &MySqlPool,
         target_schema: &str,
+        control_db: &str,
+        origen: &str,
         snapshot: &CdcSnapshotBatch,
         run_id: Uuid,
         periodo_activo: u32,
@@ -72,8 +75,16 @@ impl BatchProcessor {
             };
 
             // 1. Verificar idempotencia persistente: ¿Ya aplicamos esta revisión en una ejecución anterior?
-            if AuditLogger::is_revision_applied(target_pool, &record.tabla, &record.revision)
-                .await?
+            if AuditLogger::is_revision_applied(
+                target_pool,
+                control_db,
+                origen,
+                &snapshot.state.epoch,
+                &record.tabla,
+                record.fila_id,
+                &record.revision,
+            )
+            .await?
             {
                 tracing::debug!(
                     table = record.tabla,
@@ -135,6 +146,7 @@ impl BatchProcessor {
                         // Registrar auditoría con ON DUPLICATE KEY UPDATE para soportar cambios múltiples en el mismo run
                         AuditLogger::log_change(
                             transaction,
+                            control_db,
                             run_id,
                             table.table_name(),
                             record.fila_id,
@@ -147,7 +159,8 @@ impl BatchProcessor {
                         // Registrar revisión CDC en idempotencia
                         AuditLogger::log_cdc_revision(
                             transaction,
-                            "hostinger_mariadb",
+                            control_db,
+                            origen,
                             &snapshot.state.epoch,
                             record,
                             CdcAction::Delete,
@@ -162,6 +175,7 @@ impl BatchProcessor {
                         {
                             ReportQueue::enqueue(
                                 transaction,
+                                control_db,
                                 run_id,
                                 "sp_refresh_nuevo_gestor",
                                 periodo_activo,
@@ -188,6 +202,7 @@ impl BatchProcessor {
                         // Registrar auditoría
                         AuditLogger::log_change(
                             transaction,
+                            control_db,
                             run_id,
                             table.table_name(),
                             record.fila_id,
@@ -200,7 +215,8 @@ impl BatchProcessor {
                         // Registrar revisión CDC en idempotencia
                         AuditLogger::log_cdc_revision(
                             transaction,
-                            "hostinger_mariadb",
+                            control_db,
+                            origen,
                             &snapshot.state.epoch,
                             record,
                             action,
@@ -215,6 +231,7 @@ impl BatchProcessor {
                         {
                             ReportQueue::enqueue(
                                 transaction,
+                                control_db,
                                 run_id,
                                 "sp_refresh_nuevo_gestor",
                                 periodo_activo,

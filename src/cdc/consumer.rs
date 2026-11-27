@@ -1,4 +1,6 @@
-use crate::cdc::contract::{AckStatus, CdcRecord, CdcSnapshotBatch, CdcSourceReader, CdcState};
+use crate::cdc::contract::{
+    AckDiagnosis, AckStatus, CdcRecord, CdcSnapshotBatch, CdcSourceReader, CdcState,
+};
 use crate::database::DatabaseService;
 use crate::domain::row::DatabaseRow;
 use crate::domain::table::CrmTable;
@@ -276,6 +278,47 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
             Ok(AckStatus::Confirmed)
         } else {
             Ok(AckStatus::Rejected)
+        }
+    }
+
+    async fn diagnose_rejected_ack(
+        &self,
+        expected_epoch: &str,
+        tabla: &str,
+        fila_id: u64,
+        _expected_revision: &str,
+    ) -> Result<AckDiagnosis> {
+        // 1. Verificar estado de captura y época en origen
+        let state = self.get_state().await?;
+        if !state.capture_active || state.epoch != expected_epoch {
+            return Ok(AckDiagnosis::EpochMismatchOrInactive);
+        }
+
+        // 2. Consultar crm_sync_dirty para determinar si la fila ya no está o fue reemplazada
+        let check_query = format!(
+            "SELECT revision FROM `{}` WHERE tabla = ? AND fila_id = ?",
+            self.dirty_table_name
+        );
+        let row_opt = sqlx::query(&check_query)
+            .bind(tabla)
+            .bind(fila_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| {
+                CdcError::ReadFailed(format!(
+                    "Error verificando revisión rechazada en crm_sync_dirty: {}",
+                    e
+                ))
+            })?;
+
+        match row_opt {
+            Some(r) => {
+                let current_rev = DatabaseService::decode_str_or_bytes(&r, "revision");
+                Ok(AckDiagnosis::Superseded {
+                    current_revision: current_rev,
+                })
+            }
+            None => Ok(AckDiagnosis::AlreadyAbsent),
         }
     }
 }

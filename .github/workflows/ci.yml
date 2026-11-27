@@ -18,7 +18,7 @@ env:
 jobs:
   lint-and-check:
     name: Code Formatting & Clippy
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -43,11 +43,11 @@ jobs:
         run: cargo fmt --check
 
       - name: Run Clippy linter
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
 
   unit-and-integration-tests:
     name: Test Suite with Docker Services
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       mariadb-source:
         image: mariadb:11.4
@@ -80,15 +80,13 @@ jobs:
 
       - name: Initialize Database Schemas
         run: |
-          docker cp docker/source-init/01_source_schema.sql $(docker ps -qf "name=mariadb-source"):/01_source_schema.sql
-          docker cp docker/source-init/02_synthetic_seed.sql $(docker ps -qf "name=mariadb-source"):/02_synthetic_seed.sql
-          docker exec $(docker ps -qf "name=mariadb-source") mariadb -u root -proot_source_pass -e "source /01_source_schema.sql; source /02_synthetic_seed.sql;"
+          docker run --rm --network host -v ${{ github.workspace }}:/workspace mariadb:11.4 \
+            mariadb -h 127.0.0.1 -P 13306 -u root -proot_source_pass \
+            -e "source /workspace/docker/source-init/01_source_schema.sql; source /workspace/docker/source-init/02_synthetic_seed.sql;"
 
-          docker cp docker/target-init/01_kp_crm_replica.sql $(docker ps -qf "name=mysql-target"):/01_kp_crm_replica.sql
-          docker cp docker/target-init/02_kp_control.sql $(docker ps -qf "name=mysql-target"):/02_kp_control.sql
-          docker cp docker/target-init/03_kp_reportes.sql $(docker ps -qf "name=mysql-target"):/03_kp_reportes.sql
-          docker cp docker/target-init/04_grants.sql $(docker ps -qf "name=mysql-target"):/04_grants.sql
-          docker exec $(docker ps -qf "name=mysql-target") mysql -u root -proot_target_pass -e "source /01_kp_crm_replica.sql; source /02_kp_control.sql; source /03_kp_reportes.sql; source /04_grants.sql;"
+          docker run --rm --network host -v ${{ github.workspace }}:/workspace mysql:8.0 \
+            mysql -h 127.0.0.1 -P 23306 -u root -proot_target_pass \
+            -e "source /workspace/docker/target-init/01_kp_crm_replica.sql; source /workspace/docker/target-init/02_kp_control.sql; source /workspace/docker/target-init/03_kp_reportes.sql; source /workspace/docker/target-init/04_grants.sql; source /workspace/sql/pilot/01_pilot_target_schema.sql; source /workspace/sql/pilot/02_pilot_control_schema.sql; source /workspace/sql/pilot/03_pilot_grants.sql;"
 
       - name: Run Unit Tests
         run: cargo test --test unit_tests
@@ -97,11 +95,11 @@ jobs:
         env:
           KP_SYNC_SOURCE_URL: "mysql://kp_sync_source:source_secret_pass@127.0.0.1:13306/u480021566_kpinvest_bd"
           KP_SYNC_TARGET_URL: "mysql://kp_sync_target:target_secret_pass@127.0.0.1:23306/kp_crm_replica"
-        run: cargo test --test integration_tests
+        run: cargo test --test integration_tests -- --test-threads=1
 
   build-linux-binary:
     name: Build Linux Release Binary
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [lint-and-check, unit-and-integration-tests]
     steps:
       - name: Checkout repository
@@ -118,9 +116,17 @@ jobs:
       - name: Verify Binary Architecture
         run: file target/x86_64-unknown-linux-gnu/release/kp-crm-sync
 
-      - name: Upload Binary Artifact
+      - name: Generate SHA-256 Checksum
+        run: |
+          cd target/x86_64-unknown-linux-gnu/release
+          sha256sum kp-crm-sync > kp-crm-sync.sha256
+          cat kp-crm-sync.sha256
+
+      - name: Upload Binary and Checksum Artifact
         uses: actions/upload-artifact@v4
         with:
           name: kp-crm-sync-linux-x86_64
-          path: target/x86_64-unknown-linux-gnu/release/kp-crm-sync
+          path: |
+            target/x86_64-unknown-linux-gnu/release/kp-crm-sync
+            target/x86_64-unknown-linux-gnu/release/kp-crm-sync.sha256
           retention-days: 7

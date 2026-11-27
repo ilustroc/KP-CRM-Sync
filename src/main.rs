@@ -20,7 +20,7 @@ use domain::table::CrmTable;
 use error::{Result, SyncAppError};
 use reconciliation::ReconciliationEngine;
 use reports::ReportExecutor;
-use sync::SyncEngine;
+use sync::{BootstrapEngine, SyncEngine};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 #[tokio::main]
@@ -63,20 +63,18 @@ async fn main() -> std::process::ExitCode {
 async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
     match cli.command {
         Commands::Doctor => {
-            tracing::info!("=== MODO DIAGNÓSTICO (DOCTOR) - KP CRM SYNC V3 ===");
+            println!("\n=== DIAGNÓSTICO DEL SISTEMA KP CRM SYNC V3 ===");
             let pools = DbPools::init(config).await?;
 
-            let source_ver =
-                DatabaseService::get_db_version(&pools.source, "Origen (MariaDB)").await?;
-            let target_ver =
-                DatabaseService::get_db_version(&pools.target, "Destino (MySQL)").await?;
-
             println!("\n--- 1. CONECTIVIDAD Y VERSIONES ---");
-            println!("  [OK] Origen MariaDB Hostinger: {}", source_ver);
-            println!("  [OK] Destino MySQL VPS:        {}", target_ver);
+            let source_ver = DatabaseService::get_db_version(&pools.source, "Origen").await?;
+            println!("  [OK] Origen (MariaDB Hostinger):   {}", source_ver);
+
+            let target_ver = DatabaseService::get_db_version(&pools.target, "Destino").await?;
+            println!("  [OK] Destino (MySQL 8.0 VPS):       {}", target_ver);
 
             println!(
-                "\n--- 2. VERIFICACIÓN DE TABLAS EN RÉPLICA ({}) ---",
+                "\n--- 2. ESQUEMA RÉPLICA TRANSACCIONAL ({}) ---",
                 config.target_schema
             );
             for table in CrmTable::all_in_dependency_order() {
@@ -118,14 +116,24 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
                 "\n--- 4. REPORTES Y PROCEDIMIENTOS ({}) ---",
                 config.reports_db
             );
-            let has_asignaciones =
-                DatabaseService::table_exists(&pools.target, &config.reports_db, "asignaciones")
-                    .await?;
-            println!(
-                "  {} Tabla reportes: {}.asignaciones",
-                if has_asignaciones { "[OK]" } else { "[FALTA]" },
-                config.reports_db
-            );
+            if config.execute_reports {
+                let has_asignaciones = DatabaseService::table_exists(
+                    &pools.target,
+                    &config.reports_db,
+                    "asignaciones",
+                )
+                .await?;
+                println!(
+                    "  {} Tabla reportes: {}.asignaciones",
+                    if has_asignaciones { "[OK]" } else { "[FALTA]" },
+                    config.reports_db
+                );
+            } else {
+                println!(
+                    "  [OMITIDO] Ejecución de reportes deshabilitada (KP_SYNC_EXECUTE_REPORTS=false). Esquema {} no requerido.",
+                    config.reports_db
+                );
+            }
 
             println!("\n--- 5. ESTADO DE COLA CDC Y ÉPOCA EN ORIGEN ---");
             let dirty_reader = cdc::MariaDbDirtyTableReader::new(pools.source.clone());
@@ -135,9 +143,10 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
                         "  [OK] Estado CDC:       captura activa = {}, época = {}",
                         state.capture_active, state.epoch
                     );
-                    let local_epoch = audit::AuditLogger::get_local_epoch(&pools.target)
-                        .await
-                        .unwrap_or(None);
+                    let local_epoch =
+                        audit::AuditLogger::get_local_epoch(&pools.target, &config.control_db)
+                            .await
+                            .unwrap_or(None);
                     match local_epoch {
                         Some(loc_ep) => {
                             if loc_ep == state.epoch {
@@ -153,7 +162,10 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
                             }
                         }
                         None => {
-                            println!("  [INFO] Época en VPS:   no inicializada aún (se adoptará en el primer ciclo o reconciliación)");
+                            println!(
+                                "  [ALERTA] Época en VPS: no inicializada aún en {}. Ejecute bootstrap.",
+                                config.control_db
+                            );
                         }
                     }
                 }
@@ -174,18 +186,22 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
             let dirty_reader = cdc::MariaDbDirtyTableReader::new(pools.source.clone());
             let pending_cdc = dirty_reader.count_pending().await.unwrap_or(-1);
             let state_opt = dirty_reader.get_state().await.ok();
-            let local_epoch = audit::AuditLogger::get_local_epoch(&pools.target)
-                .await
-                .unwrap_or(None);
+            let local_epoch =
+                audit::AuditLogger::get_local_epoch(&pools.target, &config.control_db)
+                    .await
+                    .unwrap_or(None);
 
-            let pending_reps = reports::ReportQueue::fetch_pending(&pools.target, 100)
-                .await
-                .map(|v| v.len())
-                .unwrap_or(0);
+            let pending_reps =
+                reports::ReportQueue::fetch_pending(&pools.target, &config.control_db, 100)
+                    .await
+                    .map(|v| v.len())
+                    .unwrap_or(0);
 
             println!("\n=== ESTADO DEL SISTEMA KP CRM SYNC V3 ===");
             println!("  Entorno:             {}", config.environment);
+            println!("  Origen autorizado:   {}", config.source_db_name);
             println!("  Esquema réplica:     {}", config.target_schema);
+            println!("  Esquema control:     {}", config.control_db);
             println!("  Periodo activo:      {}", config.periodo_activo);
             if let Some(st) = state_opt {
                 println!(
@@ -297,6 +313,8 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
                 pools.source,
                 pools.target,
                 config.target_schema.clone(),
+                config.control_db.clone(),
+                config.source_db_name.clone(),
                 config.periodo_activo,
             );
 
@@ -323,11 +341,43 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
         }
 
         Commands::Bootstrap(args) => {
-            tracing::info!(
-                dry_run = !args.apply,
-                "Iniciando modo bootstrap para réplica..."
+            if args.apply {
+                config.validate_for_apply()?;
+            }
+
+            let is_dry_run = !args.apply;
+            if is_dry_run {
+                tracing::info!(
+                    "MODO SIMULACIÓN BOOTSTRAP (--dry-run). Se validará el snapshot pero no se publicará el baseline ni la época."
+                );
+            }
+
+            let pools = DbPools::init(config).await?;
+            let batch_size = args.batch_size.unwrap_or(config.batch_size);
+
+            let engine = BootstrapEngine::new(pools.source, pools.target, config.clone());
+            let summary = engine.run_bootstrap(batch_size, is_dry_run).await?;
+
+            println!("\n=== RESUMEN DE BOOTSTRAP DE BASELINE ===");
+            println!("  Run ID:              {}", summary.run_id);
+            println!("  Época validada:      {}", summary.epoch);
+            println!(
+                "  Modo:                {}",
+                if is_dry_run {
+                    "SIMULACIÓN (dry-run)"
+                } else {
+                    "APPLY (baseline publicado)"
+                }
             );
-            println!("Modo Bootstrap preparado para validación de réplica y carga consistente.");
+            println!("  Duración:            {} ms", summary.duration_ms);
+            println!("  Usuarios:            {}", summary.users_count);
+            println!("  Clientes Cuentas:    {}", summary.clientes_cuentas_count);
+            println!("  Asignar Clientes:    {}", summary.asignar_clientes_count);
+            println!("  Total registros:     {}", summary.total_rows);
+            println!("  Esquema réplica:     {}", config.target_schema);
+            println!("  Esquema control:     {}", config.control_db);
+            println!("========================================\n");
+
             Ok(())
         }
     }

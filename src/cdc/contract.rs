@@ -61,6 +61,14 @@ pub enum AckStatus {
     Rejected,  // confirmed = 0 (revisión cambiada, época distinta o inactiva)
 }
 
+/// Diagnóstico detallado para confirmaciones devueltas con confirmed = 0
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AckDiagnosis {
+    EpochMismatchOrInactive,
+    Superseded { current_revision: String },
+    AlreadyAbsent,
+}
+
 /// Lote consistente de captura: estado, claves pendientes y proyecciones leídas en la misma transacción
 #[derive(Debug, Clone)]
 pub struct CdcSnapshotBatch {
@@ -83,4 +91,13 @@ pub trait CdcSourceReader: Send + Sync {
         fila_id: u64,
         revision: &str,
     ) -> Result<AckStatus>;
+
+    /// Diagnostica la causa exacta cuando acknowledge_revision devuelve Rejected
+    async fn diagnose_rejected_ack(
+        &self,
+        expected_epoch: &str,
+        tabla: &str,
+        fila_id: u64,
+        expected_revision: &str,
+    ) -> Result<AckDiagnosis>;
 }

@@ -5,28 +5,58 @@ use serde_json::Value;
 use sqlx::{MySql, MySqlPool, Row, Transaction};
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckResolution {
+    Confirmed,
+    Superseded,
+    AlreadyAbsent,
+    PendingEpochCheck,
+}
+
+impl AckResolution {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::Superseded => "superseded",
+            Self::AlreadyAbsent => "already_absent",
+            Self::PendingEpochCheck => "pending_epoch_check",
+        }
+    }
+
+    pub fn is_confirmed_to_source(&self) -> bool {
+        matches!(
+            self,
+            Self::Confirmed | Self::Superseded | Self::AlreadyAbsent
+        )
+    }
+}
+
 pub struct AuditLogger;
 
 impl AuditLogger {
     /// Inicia el registro de una nueva ejecución en crm_sync_runs
     pub async fn start_run(
         pool: &MySqlPool,
+        control_db: &str,
         run_id: Uuid,
         modo: &str,
         is_dry_run: bool,
     ) -> Result<()> {
-        let insert_sql = "INSERT INTO kp_control.crm_sync_runs \
+        let insert_sql = format!(
+            "INSERT INTO `{}`.`crm_sync_runs` \
              (run_id, modo, estado, is_dry_run, started_at_utc, created_at) \
-             VALUES (?, ?, 'running', ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))";
+             VALUES (?, ?, 'running', ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))",
+            control_db
+        );
 
-        sqlx::query(insert_sql)
+        sqlx::query(&insert_sql)
             .bind(run_id.to_string())
             .bind(modo)
             .bind(is_dry_run)
             .execute(pool)
             .await
             .map_err(|e| DatabaseError::QueryFailed {
-                target: "kp_control.crm_sync_runs".into(),
+                target: format!("{}.crm_sync_runs", control_db),
                 source: e,
             })?;
 
@@ -37,6 +67,7 @@ impl AuditLogger {
     #[allow(clippy::too_many_arguments)]
     pub async fn finish_run(
         pool: &MySqlPool,
+        control_db: &str,
         run_id: Uuid,
         status: &str,
         leidos: u32,
@@ -47,7 +78,8 @@ impl AuditLogger {
         error_msg: Option<&str>,
         detalles: Option<Value>,
     ) -> Result<()> {
-        let update_sql = "UPDATE kp_control.crm_sync_runs \
+        let update_sql = format!(
+            "UPDATE `{}`.`crm_sync_runs` \
              SET estado = ?, \
                  finished_at_utc = UTC_TIMESTAMP(6), \
                  duracion_ms = TIMESTAMPDIFF(MICROSECOND, started_at_utc, UTC_TIMESTAMP(6)) / 1000, \
@@ -58,9 +90,11 @@ impl AuditLogger {
                  cambios_sin_cambio = ?, \
                  error_mensaje = ?, \
                  detalles_json = ? \
-             WHERE run_id = ?";
+             WHERE run_id = ?",
+            control_db
+        );
 
-        sqlx::query(update_sql)
+        sqlx::query(&update_sql)
             .bind(status)
             .bind(leidos)
             .bind(inserts)
@@ -73,7 +107,7 @@ impl AuditLogger {
             .execute(pool)
             .await
             .map_err(|e| DatabaseError::QueryFailed {
-                target: "kp_control.crm_sync_runs".into(),
+                target: format!("{}.crm_sync_runs", control_db),
                 source: e,
             })?;
 
@@ -81,10 +115,10 @@ impl AuditLogger {
     }
 
     /// Registra un cambio detectado en crm_sync_cambios dentro de la transacción activa
-    /// Maneja de forma explícita cambios repetidos de la misma fila dentro de un mismo run
-    /// mediante ON DUPLICATE KEY UPDATE sin violar la restricción UNIQUE(run_id, tabla, fila_id).
+    #[allow(clippy::too_many_arguments)]
     pub async fn log_change<'a>(
         tx: &mut Transaction<'a, MySql>,
+        control_db: &str,
         run_id: Uuid,
         table: &str,
         fila_id: u64,
@@ -92,15 +126,18 @@ impl AuditLogger {
         alcance_ant: Option<&Value>,
         alcance_nue: Option<&Value>,
     ) -> Result<()> {
-        let insert_sql = "INSERT INTO kp_control.crm_sync_cambios \
+        let insert_sql = format!(
+            "INSERT INTO `{}`.`crm_sync_cambios` \
              (run_id, tabla, fila_id, accion, alcance_anterior, alcance_nuevo, fecha_utc) \
              VALUES (?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6)) \
              ON DUPLICATE KEY UPDATE \
                  accion = VALUES(accion), \
                  alcance_nuevo = VALUES(alcance_nuevo), \
-                 fecha_utc = VALUES(fecha_utc)";
+                 fecha_utc = VALUES(fecha_utc)",
+            control_db
+        );
 
-        sqlx::query(insert_sql)
+        sqlx::query(&insert_sql)
             .bind(run_id.to_string())
             .bind(table)
             .bind(fila_id.to_string())
@@ -110,7 +147,7 @@ impl AuditLogger {
             .execute(&mut **tx)
             .await
             .map_err(|e| DatabaseError::QueryFailed {
-                target: "kp_control.crm_sync_cambios".into(),
+                target: format!("{}.crm_sync_cambios", control_db),
                 source: e,
             })?;
 
@@ -118,23 +155,28 @@ impl AuditLogger {
     }
 
     /// Registra la revisión CDC en la tabla de idempotencia dentro de la transacción activa
-    /// La identidad incluye el origen, la época, la tabla y la revisión.
+    /// La identidad incluye origen, epoch, tabla, fila_id y revision.
     pub async fn log_cdc_revision<'a>(
         tx: &mut Transaction<'a, MySql>,
+        control_db: &str,
         origen: &str,
         epoch: &str,
         record: &CdcRecord,
         action: CdcAction,
         run_id: Uuid,
     ) -> Result<()> {
-        let insert_sql = "INSERT INTO kp_control.crm_sync_cdc_revisions \
-             (origen, epoch, tabla, fila_id, revision, accion, applied_run_id, source_ts_utc, applied_at_utc, confirmed_to_source) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6), 0) \
+        let insert_sql = format!(
+            "INSERT INTO `{}`.`crm_sync_cdc_revisions` \
+             (origen, epoch, tabla, fila_id, revision, accion, applied_run_id, source_ts_utc, applied_at_utc, confirmed_to_source, ack_status) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6), 0, 'pending') \
              ON DUPLICATE KEY UPDATE \
                  applied_run_id = VALUES(applied_run_id), \
-                 applied_at_utc = VALUES(applied_at_utc)";
+                 accion = VALUES(accion), \
+                 applied_at_utc = VALUES(applied_at_utc)",
+            control_db
+        );
 
-        sqlx::query(insert_sql)
+        sqlx::query(&insert_sql)
             .bind(origen)
             .bind(epoch)
             .bind(&record.tabla)
@@ -146,7 +188,7 @@ impl AuditLogger {
             .execute(&mut **tx)
             .await
             .map_err(|e| DatabaseError::QueryFailed {
-                target: "kp_control.crm_sync_cdc_revisions".into(),
+                target: format!("{}.crm_sync_cdc_revisions", control_db),
                 source: e,
             })?;
 
@@ -156,19 +198,29 @@ impl AuditLogger {
     /// Verifica si una revisión CDC ya fue aplicada previamente (Idempotencia persistente)
     pub async fn is_revision_applied(
         pool: &MySqlPool,
+        control_db: &str,
+        origen: &str,
+        epoch: &str,
         tabla: &str,
+        fila_id: u64,
         revision: &str,
     ) -> Result<bool> {
-        let query_sql = "SELECT COUNT(*) AS cnt FROM kp_control.crm_sync_cdc_revisions \
-             WHERE tabla = ? AND revision = ?";
+        let query_sql = format!(
+            "SELECT COUNT(*) AS cnt FROM `{}`.`crm_sync_cdc_revisions` \
+             WHERE origen = ? AND epoch = ? AND tabla = ? AND fila_id = ? AND revision = ?",
+            control_db
+        );
 
-        let row = sqlx::query(query_sql)
+        let row = sqlx::query(&query_sql)
+            .bind(origen)
+            .bind(epoch)
             .bind(tabla)
+            .bind(fila_id)
             .bind(revision)
             .fetch_one(pool)
             .await
             .map_err(|e| DatabaseError::QueryFailed {
-                target: "kp_control.crm_sync_cdc_revisions".into(),
+                target: format!("{}.crm_sync_cdc_revisions", control_db),
                 source: e,
             })?;
 
@@ -176,47 +228,96 @@ impl AuditLogger {
         Ok(cnt > 0)
     }
 
-    /// Marca una revisión como confirmada en origen tras el ACK exitoso
-    pub async fn mark_revision_confirmed(
+    /// Actualiza el estado persistente de resolución del ACK
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mark_revision_ack_resolution(
         pool: &MySqlPool,
+        control_db: &str,
+        origen: &str,
+        epoch: &str,
         tabla: &str,
         fila_id: u64,
         revision: &str,
+        resolution: AckResolution,
     ) -> Result<()> {
-        let update_sql = "UPDATE kp_control.crm_sync_cdc_revisions \
-             SET confirmed_to_source = 1, confirmed_at_utc = UTC_TIMESTAMP(6) \
-             WHERE tabla = ? AND fila_id = ? AND revision = ?";
+        let confirmed_val: i8 = if resolution.is_confirmed_to_source() {
+            1
+        } else {
+            0
+        };
+        let update_sql = format!(
+            "UPDATE `{}`.`crm_sync_cdc_revisions` \
+             SET confirmed_to_source = ?, \
+                 ack_status = ?, \
+                 confirmed_at_utc = CASE WHEN ? = 1 THEN UTC_TIMESTAMP(6) ELSE confirmed_at_utc END \
+             WHERE origen = ? AND epoch = ? AND tabla = ? AND fila_id = ? AND revision = ?",
+            control_db
+        );
 
-        sqlx::query(update_sql)
+        sqlx::query(&update_sql)
+            .bind(confirmed_val)
+            .bind(resolution.as_str())
+            .bind(confirmed_val)
+            .bind(origen)
+            .bind(epoch)
             .bind(tabla)
             .bind(fila_id)
             .bind(revision)
             .execute(pool)
             .await
             .map_err(|e| DatabaseError::QueryFailed {
-                target: "kp_control.crm_sync_cdc_revisions".into(),
+                target: format!("{}.crm_sync_cdc_revisions", control_db),
                 source: e,
             })?;
 
         Ok(())
     }
 
+    /// Marca una revisión como confirmada en origen tras el ACK exitoso
+    pub async fn mark_revision_confirmed(
+        pool: &MySqlPool,
+        control_db: &str,
+        origen: &str,
+        epoch: &str,
+        tabla: &str,
+        fila_id: u64,
+        revision: &str,
+    ) -> Result<()> {
+        Self::mark_revision_ack_resolution(
+            pool,
+            control_db,
+            origen,
+            epoch,
+            tabla,
+            fila_id,
+            revision,
+            AckResolution::Confirmed,
+        )
+        .await
+    }
+
     /// Obtiene las revisiones aplicadas en destino pero aún no confirmadas en origen
     pub async fn get_unconfirmed_revisions(
         pool: &MySqlPool,
+        control_db: &str,
+        origen: &str,
         epoch: &str,
     ) -> Result<Vec<CdcRecord>> {
-        let query_sql = "SELECT tabla, fila_id, revision, source_ts_utc \
-             FROM kp_control.crm_sync_cdc_revisions \
-             WHERE confirmed_to_source = 0 AND epoch = ? \
-             ORDER BY id ASC LIMIT 500";
+        let query_sql = format!(
+            "SELECT tabla, fila_id, revision, source_ts_utc \
+             FROM `{}`.`crm_sync_cdc_revisions` \
+             WHERE confirmed_to_source = 0 AND origen = ? AND epoch = ? \
+             ORDER BY id ASC LIMIT 500",
+            control_db
+        );
 
-        let rows = sqlx::query(query_sql)
+        let rows = sqlx::query(&query_sql)
+            .bind(origen)
             .bind(epoch)
             .fetch_all(pool)
             .await
             .map_err(|e| DatabaseError::QueryFailed {
-                target: "kp_control.crm_sync_cdc_revisions".into(),
+                target: format!("{}.crm_sync_cdc_revisions", control_db),
                 source: e,
             })?;
 
@@ -244,18 +345,24 @@ impl AuditLogger {
     }
 
     /// Obtiene la época validada persistentemente en el VPS
-    pub async fn get_local_epoch(pool: &MySqlPool) -> Result<Option<String>> {
-        let query_sql = "SELECT epoch FROM kp_control.crm_sync_state_local WHERE id = 1";
-        let row = sqlx::query(query_sql).fetch_optional(pool).await;
+    pub async fn get_local_epoch(pool: &MySqlPool, control_db: &str) -> Result<Option<String>> {
+        let query_sql = format!(
+            "SELECT epoch FROM `{}`.`crm_sync_state_local` WHERE id = 1",
+            control_db
+        );
+        let row = sqlx::query(&query_sql).fetch_optional(pool).await;
 
         match row {
             Ok(Some(r)) => {
                 let epoch = crate::database::DatabaseService::decode_str_or_bytes(&r, "epoch");
-                Ok(Some(epoch))
+                if epoch.trim().is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(epoch))
+                }
             }
             Ok(None) => Ok(None),
             Err(e) => {
-                // Si la tabla aún no existe, devuelve None para ser creada por migraciones/init
                 tracing::debug!(error = ?e, "No se pudo leer crm_sync_state_local (posiblemente inicialización)");
                 Ok(None)
             }
@@ -265,27 +372,31 @@ impl AuditLogger {
     /// Actualiza la época validada localmente en el VPS
     pub async fn set_local_epoch(
         pool: &MySqlPool,
+        control_db: &str,
         epoch: &str,
         baseline_run_id: Option<&str>,
         notes: Option<&str>,
     ) -> Result<()> {
-        let insert_sql = "INSERT INTO kp_control.crm_sync_state_local \
+        let insert_sql = format!(
+            "INSERT INTO `{}`.`crm_sync_state_local` \
              (id, epoch, baseline_run_id, validated_at_utc, notes) \
              VALUES (1, ?, ?, UTC_TIMESTAMP(6), ?) \
              ON DUPLICATE KEY UPDATE \
                  epoch = VALUES(epoch), \
                  baseline_run_id = VALUES(baseline_run_id), \
                  validated_at_utc = VALUES(validated_at_utc), \
-                 notes = VALUES(notes)";
+                 notes = VALUES(notes)",
+            control_db
+        );
 
-        sqlx::query(insert_sql)
+        sqlx::query(&insert_sql)
             .bind(epoch)
             .bind(baseline_run_id)
             .bind(notes)
             .execute(pool)
             .await
             .map_err(|e| DatabaseError::QueryFailed {
-                target: "kp_control.crm_sync_state_local".into(),
+                target: format!("{}.crm_sync_state_local", control_db),
                 source: e,
             })?;
 

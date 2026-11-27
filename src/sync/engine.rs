@@ -1,6 +1,6 @@
-use crate::audit::AuditLogger;
+use crate::audit::logger::{AckResolution, AuditLogger};
 use crate::cdc::consumer::MariaDbDirtyTableReader;
-use crate::cdc::contract::{AckStatus, CdcSourceReader};
+use crate::cdc::contract::{AckDiagnosis, AckStatus, CdcSourceReader};
 use crate::config::AppConfig;
 use crate::domain::table::CrmTable;
 use crate::error::{CdcError, Result};
@@ -54,20 +54,37 @@ impl SyncEngine {
             mode = "cdc",
             dry_run = is_dry_run,
             target_schema = %self.config.target_schema,
+            control_db = %self.config.control_db,
             batch_size = batch_size,
             budget_secs = max_budget_secs,
             "Iniciando motor de sincronización incremental V3..."
         );
 
-        // 1. Adquirir bloqueo exclusivo de sincronización (conexión dedicada)
-        let mut sync_lock = DistributedSyncLock::new(self.target_pool.clone(), run_id);
+        // 1. Adquirir bloqueo exclusivo de sincronización con conexión dedicada
+        let lock_name = DistributedSyncLock::generate_lock_name(
+            &self.config.source_db_name,
+            &self.config.target_schema,
+        );
+        let mut sync_lock = DistributedSyncLock::new(
+            self.target_pool.clone(),
+            self.config.control_db.clone(),
+            lock_name,
+            run_id,
+        );
         if !is_dry_run {
             sync_lock.acquire(10).await?;
         }
 
-        // 2. Registrar inicio de ejecución en kp_control
+        // 2. Registrar inicio de ejecución en tabla de auditoría crm_sync_runs
         if !is_dry_run {
-            AuditLogger::start_run(&self.target_pool, run_id, "cdc", is_dry_run).await?;
+            AuditLogger::start_run(
+                &self.target_pool,
+                &self.config.control_db,
+                run_id,
+                "cdc",
+                is_dry_run,
+            )
+            .await?;
         }
 
         let reader = MariaDbDirtyTableReader::new(self.source_pool.clone());
@@ -89,7 +106,8 @@ impl SyncEngine {
         }
 
         // Validar contra la época almacenada persistentemente en el VPS
-        let local_epoch_opt = AuditLogger::get_local_epoch(&self.target_pool).await?;
+        let local_epoch_opt =
+            AuditLogger::get_local_epoch(&self.target_pool, &self.config.control_db).await?;
         match local_epoch_opt {
             Some(ref local_epoch) if local_epoch != &source_state.epoch => {
                 tracing::error!(
@@ -107,26 +125,30 @@ impl SyncEngine {
                 .into());
             }
             None => {
-                // Si aún no hay época local guardada, se registra la época inicial
+                tracing::error!(
+                    source_epoch = %source_state.epoch,
+                    control_db = %self.config.control_db,
+                    "No existe un baseline inicial validado en el VPS. Se rechaza la adopción automática de época. Ejecute bootstrap primero."
+                );
                 if !is_dry_run {
-                    AuditLogger::set_local_epoch(
-                        &self.target_pool,
-                        &source_state.epoch,
-                        Some(&run_id.to_string()),
-                        Some("Registro inicial de época"),
-                    )
-                    .await?;
+                    let _ = sync_lock.release().await;
                 }
+                return Err(CdcError::BaselineMissing.into());
             }
             _ => {}
         }
 
         // 4. RECUPERACIÓN DE CONFIRMACIONES PENDIENTES TRAS CAÍDAS
         // Si la ejecución anterior hizo COMMIT en réplica pero cayó antes del ACK en MariaDB,
-        // reintentamos ACK de forma segura sin reprocesar escrituras.
+        // reintentamos ACK de forma segura y diagnosticamos rechazos.
         if !is_dry_run {
-            if let Ok(unconfirmed) =
-                AuditLogger::get_unconfirmed_revisions(&self.target_pool, &source_state.epoch).await
+            if let Ok(unconfirmed) = AuditLogger::get_unconfirmed_revisions(
+                &self.target_pool,
+                &self.config.control_db,
+                &self.config.source_db_name,
+                &source_state.epoch,
+            )
+            .await
             {
                 if !unconfirmed.is_empty() {
                     tracing::info!(
@@ -144,21 +166,73 @@ impl SyncEngine {
                             .await
                         {
                             Ok(AckStatus::Confirmed) => {
-                                let _ = AuditLogger::mark_revision_confirmed(
+                                let _ = AuditLogger::mark_revision_ack_resolution(
                                     &self.target_pool,
+                                    &self.config.control_db,
+                                    &self.config.source_db_name,
+                                    &source_state.epoch,
                                     &rec.tabla,
                                     rec.fila_id,
                                     &rec.revision,
+                                    AckResolution::Confirmed,
                                 )
                                 .await;
                             }
                             Ok(AckStatus::Rejected) => {
-                                tracing::debug!(
-                                    tabla = %rec.tabla,
-                                    fila_id = rec.fila_id,
-                                    revision = %rec.revision,
-                                    "Revisión ya no estaba pendiente en dirty"
-                                );
+                                match reader
+                                    .diagnose_rejected_ack(
+                                        &source_state.epoch,
+                                        &rec.tabla,
+                                        rec.fila_id,
+                                        &rec.revision,
+                                    )
+                                    .await
+                                {
+                                    Ok(AckDiagnosis::EpochMismatchOrInactive) => {
+                                        let _ = AuditLogger::mark_revision_ack_resolution(
+                                            &self.target_pool,
+                                            &self.config.control_db,
+                                            &self.config.source_db_name,
+                                            &source_state.epoch,
+                                            &rec.tabla,
+                                            rec.fila_id,
+                                            &rec.revision,
+                                            AckResolution::PendingEpochCheck,
+                                        )
+                                        .await;
+                                        tracing::warn!("Recuperación de ACK pausada: época cambiada o captura inactiva");
+                                        break;
+                                    }
+                                    Ok(AckDiagnosis::Superseded { .. }) => {
+                                        let _ = AuditLogger::mark_revision_ack_resolution(
+                                            &self.target_pool,
+                                            &self.config.control_db,
+                                            &self.config.source_db_name,
+                                            &source_state.epoch,
+                                            &rec.tabla,
+                                            rec.fila_id,
+                                            &rec.revision,
+                                            AckResolution::Superseded,
+                                        )
+                                        .await;
+                                    }
+                                    Ok(AckDiagnosis::AlreadyAbsent) => {
+                                        let _ = AuditLogger::mark_revision_ack_resolution(
+                                            &self.target_pool,
+                                            &self.config.control_db,
+                                            &self.config.source_db_name,
+                                            &source_state.epoch,
+                                            &rec.tabla,
+                                            rec.fila_id,
+                                            &rec.revision,
+                                            AckResolution::AlreadyAbsent,
+                                        )
+                                        .await;
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "Error diagnosticando ACK rechazado en recuperación");
+                                    }
+                                }
                             }
                             Err(e) => {
                                 tracing::warn!(error = %e, "Error al enviar ACK de recuperación");
@@ -184,8 +258,11 @@ impl SyncEngine {
                 break;
             }
 
-            // Actualizar heartbeat del lock
-            let _ = sync_lock.heartbeat().await;
+            // Actualizar heartbeat del lock y verificar conexión
+            if !is_dry_run {
+                sync_lock.verify_connection().await?;
+                let _ = sync_lock.heartbeat().await;
+            }
 
             // Leer lote consistente: claves, estado y filas de negocio bajo una sola transacción corta
             let snapshot = match reader.fetch_snapshot_batch(batch_size).await {
@@ -226,6 +303,8 @@ impl SyncEngine {
             let batch_res = match BatchProcessor::process_snapshot_batch(
                 &self.target_pool,
                 &self.config.target_schema,
+                &self.config.control_db,
+                &self.config.source_db_name,
                 &snapshot,
                 run_id,
                 self.config.periodo_activo,
@@ -259,11 +338,15 @@ impl SyncEngine {
                         .await
                     {
                         Ok(AckStatus::Confirmed) => {
-                            let _ = AuditLogger::mark_revision_confirmed(
+                            let _ = AuditLogger::mark_revision_ack_resolution(
                                 &self.target_pool,
+                                &self.config.control_db,
+                                &self.config.source_db_name,
+                                &snapshot.state.epoch,
                                 &rec.tabla,
                                 rec.fila_id,
                                 &rec.revision,
+                                AckResolution::Confirmed,
                             )
                             .await;
                         }
@@ -272,8 +355,70 @@ impl SyncEngine {
                                 tabla = %rec.tabla,
                                 fila_id = rec.fila_id,
                                 revision = %rec.revision,
-                                "ACK devuelto con confirmed=0 (revisión modificada o época distinta)"
+                                "ACK devuelto con confirmed=0. Diagnosticando causa en origen..."
                             );
+                            match reader
+                                .diagnose_rejected_ack(
+                                    &snapshot.state.epoch,
+                                    &rec.tabla,
+                                    rec.fila_id,
+                                    &rec.revision,
+                                )
+                                .await
+                            {
+                                Ok(AckDiagnosis::EpochMismatchOrInactive) => {
+                                    let _ = AuditLogger::mark_revision_ack_resolution(
+                                        &self.target_pool,
+                                        &self.config.control_db,
+                                        &self.config.source_db_name,
+                                        &snapshot.state.epoch,
+                                        &rec.tabla,
+                                        rec.fila_id,
+                                        &rec.revision,
+                                        AckResolution::PendingEpochCheck,
+                                    )
+                                    .await;
+                                    let err_msg = "Época modificada o captura desactivada en origen durante ACK";
+                                    tracing::error!(err_msg);
+                                    loop_error = Some(err_msg.into());
+                                    break;
+                                }
+                                Ok(AckDiagnosis::Superseded { .. }) => {
+                                    let _ = AuditLogger::mark_revision_ack_resolution(
+                                        &self.target_pool,
+                                        &self.config.control_db,
+                                        &self.config.source_db_name,
+                                        &snapshot.state.epoch,
+                                        &rec.tabla,
+                                        rec.fila_id,
+                                        &rec.revision,
+                                        AckResolution::Superseded,
+                                    )
+                                    .await;
+                                }
+                                Ok(AckDiagnosis::AlreadyAbsent) => {
+                                    let _ = AuditLogger::mark_revision_ack_resolution(
+                                        &self.target_pool,
+                                        &self.config.control_db,
+                                        &self.config.source_db_name,
+                                        &snapshot.state.epoch,
+                                        &rec.tabla,
+                                        rec.fila_id,
+                                        &rec.revision,
+                                        AckResolution::AlreadyAbsent,
+                                    )
+                                    .await;
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        error = %e,
+                                        tabla = %rec.tabla,
+                                        fila_id = rec.fila_id,
+                                        revision = %rec.revision,
+                                        "Error de red diagnosticando ACK rechazado. Se conserva pendiente."
+                                    );
+                                }
+                            }
                         }
                         Err(e) => {
                             tracing::error!(
@@ -281,11 +426,15 @@ impl SyncEngine {
                                 tabla = %rec.tabla,
                                 fila_id = rec.fila_id,
                                 revision = %rec.revision,
-                                "Fallo al ejecutar ACK en origen (se reintentará en el siguiente ciclo)"
+                                "Fallo de red al ejecutar ACK en origen (se reintentará en el siguiente ciclo)"
                             );
                         }
                     }
                 }
+            }
+
+            if loop_error.is_some() {
+                break;
             }
         }
 
@@ -294,6 +443,8 @@ impl SyncEngine {
             tracing::info!("Verificando cola de reportes pendientes tras replicación...");
             match ReportExecutor::process_pending_reports(
                 &self.target_pool,
+                &self.config.control_db,
+                &self.config.reports_db,
                 &self.config.enabled_periods,
                 self.config.execute_reports,
                 !is_dry_run,
@@ -319,6 +470,7 @@ impl SyncEngine {
 
             let _ = AuditLogger::finish_run(
                 &self.target_pool,
+                &self.config.control_db,
                 run_id,
                 status,
                 summary.total_leidos as u32,
@@ -331,6 +483,7 @@ impl SyncEngine {
                     "duracion_ms": summary.duracion_ms,
                     "reportes_procesados": summary.reportes_procesados,
                     "target_schema": self.config.target_schema,
+                    "control_db": self.config.control_db,
                     "epoch": source_state.epoch,
                     "dry_run": is_dry_run,
                 })),

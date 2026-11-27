@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS kp_control.crm_sync_cdc_revisions (
   source_ts_utc DATETIME(6) NULL,
   applied_at_utc DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   confirmed_to_source TINYINT(1) NOT NULL DEFAULT 0,
+  ack_status VARCHAR(32) NOT NULL DEFAULT 'pending',
   confirmed_at_utc DATETIME(6) NULL,
   UNIQUE KEY unique_origen_epoch_tabla_rev (origen, epoch, tabla, revision),
   KEY idx_unconfirmed (confirmed_to_source, id),

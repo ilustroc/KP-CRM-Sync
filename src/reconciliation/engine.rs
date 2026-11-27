@@ -6,6 +6,7 @@ use crate::reconciliation::comparator::{RowComparator, RowDifference, TableRecon
 use crate::reconciliation::streaming::TableStreamer;
 use crate::reports::ReportQueue;
 use crate::sync::batch::bind_row_value;
+use crate::sync::lock::DistributedSyncLock;
 use sqlx::MySqlPool;
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -15,6 +16,8 @@ pub struct ReconciliationEngine {
     source_pool: MySqlPool,
     target_pool: MySqlPool,
     target_schema: String,
+    control_db: String,
+    source_db: String,
     periodo_activo: u32,
 }
 
@@ -23,12 +26,16 @@ impl ReconciliationEngine {
         source_pool: MySqlPool,
         target_pool: MySqlPool,
         target_schema: String,
+        control_db: String,
+        source_db: String,
         periodo_activo: u32,
     ) -> Self {
         Self {
             source_pool,
             target_pool,
             target_schema,
+            control_db,
+            source_db,
             periodo_activo,
         }
     }
@@ -47,6 +54,7 @@ impl ReconciliationEngine {
         tracing::info!(
             table = table.table_name(),
             target_schema = %self.target_schema,
+            control_db = %self.control_db,
             batch_size = batch_size,
             allow_deletes = allow_deletes,
             dry_run = is_dry_run,
@@ -54,8 +62,25 @@ impl ReconciliationEngine {
             "Iniciando reconciliación exhaustiva por streaming..."
         );
 
+        let lock_name =
+            DistributedSyncLock::generate_lock_name(&self.source_db, &self.target_schema);
+        let mut sync_lock = DistributedSyncLock::new(
+            self.target_pool.clone(),
+            self.control_db.clone(),
+            lock_name,
+            run_id,
+        );
+
         if !is_dry_run {
-            AuditLogger::start_run(&self.target_pool, run_id, "reconcile", is_dry_run).await?;
+            sync_lock.acquire(10).await?;
+            AuditLogger::start_run(
+                &self.target_pool,
+                &self.control_db,
+                run_id,
+                "reconcile",
+                is_dry_run,
+            )
+            .await?;
         }
 
         let mut stats = TableReconciliationStats {
@@ -208,6 +233,7 @@ impl ReconciliationEngine {
         if !is_dry_run {
             let _ = AuditLogger::finish_run(
                 &self.target_pool,
+                &self.control_db,
                 run_id,
                 "success",
                 (stats.inserts + stats.updates + stats.deletes) as u32,
@@ -229,6 +255,8 @@ impl ReconciliationEngine {
                 })),
             )
             .await;
+
+            sync_lock.release().await?;
         }
 
         tracing::info!(
@@ -305,6 +333,7 @@ impl ReconciliationEngine {
 
                 AuditLogger::log_change(
                     &mut tx,
+                    &self.control_db,
                     run_id,
                     table.table_name(),
                     *row_id,
@@ -320,6 +349,7 @@ impl ReconciliationEngine {
                 {
                     ReportQueue::enqueue(
                         &mut tx,
+                        &self.control_db,
                         run_id,
                         "sp_refresh_nuevo_gestor",
                         self.periodo_activo,
@@ -382,6 +412,7 @@ impl ReconciliationEngine {
 
                 AuditLogger::log_change(
                     &mut tx,
+                    &self.control_db,
                     run_id,
                     table.table_name(),
                     *row_id,
@@ -397,6 +428,7 @@ impl ReconciliationEngine {
                 {
                     ReportQueue::enqueue(
                         &mut tx,
+                        &self.control_db,
                         run_id,
                         "sp_refresh_nuevo_gestor",
                         self.periodo_activo,
@@ -439,6 +471,7 @@ impl ReconciliationEngine {
 
                 AuditLogger::log_change(
                     &mut tx,
+                    &self.control_db,
                     run_id,
                     table.table_name(),
                     *row_id,
@@ -454,6 +487,7 @@ impl ReconciliationEngine {
                 {
                     ReportQueue::enqueue(
                         &mut tx,
+                        &self.control_db,
                         run_id,
                         "sp_refresh_nuevo_gestor",
                         self.periodo_activo,

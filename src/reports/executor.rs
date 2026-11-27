@@ -9,6 +9,7 @@ impl ReportExecutor {
     /// Ejecuta el refresco de gestores para el reporte prioritario
     pub async fn refresh_nuevo_gestor(
         pool: &MySqlPool,
+        reports_db: &str,
         periodo: u32,
         enabled_periods: &[u32],
         apply: bool,
@@ -19,21 +20,22 @@ impl ReportExecutor {
         }
 
         let apply_param: i32 = if apply { 1 } else { 0 };
-        let call_sql = "CALL kp_reportes.sp_refresh_nuevo_gestor(?, ?)";
+        let call_sql = format!("CALL `{}`.`sp_refresh_nuevo_gestor`(?, ?)", reports_db);
 
         tracing::info!(
+            reports_db = reports_db,
             periodo = periodo,
             apply = apply,
-            "Ejecutando procedimiento almacenado kp_reportes.sp_refresh_nuevo_gestor..."
+            "Ejecutando procedimiento almacenado sp_refresh_nuevo_gestor..."
         );
 
-        let row = sqlx::query(call_sql)
+        let row = sqlx::query(&call_sql)
             .bind(periodo)
             .bind(apply_param)
             .fetch_one(pool)
             .await
             .map_err(|e| ReportError::ProcedureExecutionFailed {
-                procedure: "kp_reportes.sp_refresh_nuevo_gestor".into(),
+                procedure: format!("{}.sp_refresh_nuevo_gestor", reports_db),
                 source: e,
             })?;
 
@@ -84,11 +86,13 @@ impl ReportExecutor {
     /// por el cron /usr/local/sbin/kp-refresh-reportes sin interferencias.
     pub async fn process_pending_reports(
         pool: &MySqlPool,
+        control_db: &str,
+        reports_db: &str,
         enabled_periods: &[u32],
         execute_reports: bool,
         apply: bool,
     ) -> Result<usize> {
-        let pending = ReportQueue::fetch_pending(pool, 50).await?;
+        let pending = ReportQueue::fetch_pending(pool, control_db, 50).await?;
         if pending.is_empty() {
             tracing::debug!("No hay reportes pendientes en la cola");
             return Ok(0);
@@ -97,7 +101,7 @@ impl ReportExecutor {
         if !execute_reports {
             tracing::info!(
                 total = pending.len(),
-                "Ejecución de reportes deshabilitada en esta instancia (delegada al servicio del VPS). Tareas preservadas en crm_sync_reportes_pendientes."
+                "Ejecución de reportes deshabilitada en esta instancia (KP_SYNC_EXECUTE_REPORTS=false). Tareas preservadas en crm_sync_reportes_pendientes."
             );
             return Ok(0);
         }
@@ -117,6 +121,7 @@ impl ReportExecutor {
                 );
                 let _ = ReportQueue::update_status(
                     pool,
+                    control_db,
                     item.id,
                     "period_not_enabled",
                     Some("Periodo no habilitado en configuración"),
@@ -127,7 +132,14 @@ impl ReportExecutor {
 
             let res = match item.reporte_codigo.as_str() {
                 "sp_refresh_nuevo_gestor" | "asignaciones" => {
-                    Self::refresh_nuevo_gestor(pool, item.periodo, enabled_periods, apply).await
+                    Self::refresh_nuevo_gestor(
+                        pool,
+                        reports_db,
+                        item.periodo,
+                        enabled_periods,
+                        apply,
+                    )
+                    .await
                 }
                 other => {
                     tracing::warn!(codigo = other, "Reporte no implementado todavía, omitiendo");
@@ -138,7 +150,14 @@ impl ReportExecutor {
             match res {
                 Ok(_) => {
                     if apply {
-                        let _ = ReportQueue::update_status(pool, item.id, "completed", None).await;
+                        let _ = ReportQueue::update_status(
+                            pool,
+                            control_db,
+                            item.id,
+                            "completed",
+                            None,
+                        )
+                        .await;
                     }
                     completed += 1;
                 }
@@ -148,9 +167,14 @@ impl ReportExecutor {
                         error = %e,
                         "Fallo al procesar tarea de reporte"
                     );
-                    let _ =
-                        ReportQueue::update_status(pool, item.id, "failed", Some(&e.to_string()))
-                            .await;
+                    let _ = ReportQueue::update_status(
+                        pool,
+                        control_db,
+                        item.id,
+                        "failed",
+                        Some(&e.to_string()),
+                    )
+                    .await;
                 }
             }
         }

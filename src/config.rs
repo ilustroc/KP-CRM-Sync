@@ -26,6 +26,8 @@ pub struct AppConfig {
 
     pub control_db: String,
     pub reports_db: String,
+    pub authorized_source_dbs: Vec<String>,
+    pub source_db_name: String,
 
     pub batch_size: usize,
     pub max_budget_secs: u64,
@@ -106,7 +108,10 @@ impl AppConfig {
             .unwrap_or(30);
 
         let target_url = resolve_credential_or_env("KP_SYNC_TARGET_URL")?;
-        let target_schema = get_env_or_default("KP_SYNC_TARGET_SCHEMA", "kp_crm_replica_v3_test");
+        let target_schema = validate_sql_identifier(&get_env_or_default(
+            "KP_SYNC_TARGET_SCHEMA",
+            "kp_crm_replica_v3_test",
+        ))?;
         // Restricción VPS: destino máximo inicial 3 conexiones (1 reservable para advisory lock)
         let target_max_connections = get_env_or_default("KP_SYNC_TARGET_MAX_CONNECTIONS", "3")
             .parse::<u32>()
@@ -118,8 +123,33 @@ impl AppConfig {
             .parse::<u64>()
             .unwrap_or(30);
 
-        let control_db = get_env_or_default("KP_SYNC_CONTROL_DB", "kp_control");
-        let reports_db = get_env_or_default("KP_SYNC_REPORTS_DB", "kp_reportes");
+        let control_db = validate_sql_identifier(&get_env_or_default(
+            "KP_SYNC_CONTROL_DB",
+            "kp_control_v3_test",
+        ))?;
+        let reports_db =
+            validate_sql_identifier(&get_env_or_default("KP_SYNC_REPORTS_DB", "kp_reportes"))?;
+
+        // Validar base de datos de origen autorizada
+        let authorized_source_dbs_str = get_env_or_default(
+            "KP_SYNC_AUTHORIZED_SOURCE_DBS",
+            "u480021566_prueba,u480021566_kpinvest_bd",
+        );
+        let authorized_source_dbs: Vec<String> = authorized_source_dbs_str
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let source_db_name =
+            extract_db_name_from_url(&source_url).unwrap_or_else(|| "unknown".into());
+        if !authorized_source_dbs.is_empty() && !authorized_source_dbs.contains(&source_db_name) {
+            return Err(ConfigError::UnauthorizedSourceDatabase {
+                db_name: source_db_name,
+                authorized: authorized_source_dbs,
+            }
+            .into());
+        }
 
         let batch_size = get_env_or_default("KP_SYNC_BATCH_SIZE", "500")
             .parse::<usize>()
@@ -163,6 +193,8 @@ impl AppConfig {
             target_timeout_secs,
             control_db,
             reports_db,
+            authorized_source_dbs,
+            source_db_name,
             batch_size,
             max_budget_secs,
             retry_attempts,
@@ -178,6 +210,43 @@ impl AppConfig {
         }
         Ok(())
     }
+}
+
+/// Valida estrictamente identificadores SQL (nombres de esquemas y tablas)
+pub fn validate_sql_identifier(identifier: &str) -> Result<String> {
+    let trimmed = identifier.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(ConfigError::InvalidIdentifier {
+            identifier: identifier.to_string(),
+        }
+        .into());
+    }
+
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(ConfigError::InvalidIdentifier {
+            identifier: identifier.to_string(),
+        }
+        .into());
+    }
+
+    Ok(trimmed.to_string())
+}
+
+/// Extrae el nombre de base de datos desde una URL de conexión MySQL/MariaDB
+pub fn extract_db_name_from_url(url_str: &str) -> Option<String> {
+    if let Ok(parsed) = url::Url::parse(url_str) {
+        let path = parsed.path().trim_start_matches('/');
+        if !path.is_empty() {
+            let db = path.split('?').next().unwrap_or(path);
+            if !db.is_empty() {
+                return Some(db.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn get_env_or_default(key: &str, default: &str) -> String {

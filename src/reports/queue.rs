@@ -20,16 +20,20 @@ impl ReportQueue {
     /// Encola una tarea de refresco de reporte dentro de la transacción activa de la réplica
     pub async fn enqueue<'a>(
         tx: &mut Transaction<'a, MySql>,
+        control_db: &str,
         run_id: Uuid,
         reporte_codigo: &str,
         periodo: u32,
         metadatos_alcance: Option<&Value>,
     ) -> Result<()> {
-        let insert_sql = "INSERT INTO kp_control.crm_sync_reportes_pendientes \
+        let insert_sql = format!(
+            "INSERT INTO `{}`.`crm_sync_reportes_pendientes` \
              (run_id, reporte_codigo, periodo, estado, intentos, metadatos_alcance, created_at_utc, updated_at_utc) \
-             VALUES (?, ?, ?, 'pending', 0, ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))";
+             VALUES (?, ?, ?, 'pending', 0, ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))",
+            control_db
+        );
 
-        sqlx::query(insert_sql)
+        sqlx::query(&insert_sql)
             .bind(run_id.to_string())
             .bind(reporte_codigo)
             .bind(periodo)
@@ -37,7 +41,7 @@ impl ReportQueue {
             .execute(&mut **tx)
             .await
             .map_err(|e| DatabaseError::QueryFailed {
-                target: "kp_control.crm_sync_reportes_pendientes".into(),
+                target: format!("{}.crm_sync_reportes_pendientes", control_db),
                 source: e,
             })?;
 
@@ -45,19 +49,26 @@ impl ReportQueue {
     }
 
     /// Obtiene las tareas pendientes de procesar
-    pub async fn fetch_pending(pool: &MySqlPool, limit: usize) -> Result<Vec<PendingReportItem>> {
-        let select_sql = "SELECT id, run_id, reporte_codigo, periodo, estado, intentos \
-             FROM kp_control.crm_sync_reportes_pendientes \
+    pub async fn fetch_pending(
+        pool: &MySqlPool,
+        control_db: &str,
+        limit: usize,
+    ) -> Result<Vec<PendingReportItem>> {
+        let select_sql = format!(
+            "SELECT id, run_id, reporte_codigo, periodo, estado, intentos \
+             FROM `{}`.`crm_sync_reportes_pendientes` \
              WHERE estado IN ('pending', 'failed') AND intentos < 5 \
              ORDER BY id ASC \
-             LIMIT ?";
+             LIMIT ?",
+            control_db
+        );
 
-        let rows = sqlx::query(select_sql)
+        let rows = sqlx::query(&select_sql)
             .bind(limit as u32)
             .fetch_all(pool)
             .await
             .map_err(|e| DatabaseError::QueryFailed {
-                target: "kp_control.crm_sync_reportes_pendientes".into(),
+                target: format!("{}.crm_sync_reportes_pendientes", control_db),
                 source: e,
             })?;
 
@@ -86,21 +97,28 @@ impl ReportQueue {
     /// Actualiza el estado de la tarea en la cola
     pub async fn update_status(
         pool: &MySqlPool,
+        control_db: &str,
         id: u64,
         nuevo_estado: &str,
         error_msg: Option<&str>,
     ) -> Result<()> {
         let update_sql = if nuevo_estado == "completed" {
-            "UPDATE kp_control.crm_sync_reportes_pendientes \
-             SET estado = 'completed', completed_at_utc = UTC_TIMESTAMP(6), updated_at_utc = UTC_TIMESTAMP(6) \
-             WHERE id = ?"
+            format!(
+                "UPDATE `{}`.`crm_sync_reportes_pendientes` \
+                 SET estado = 'completed', completed_at_utc = UTC_TIMESTAMP(6), updated_at_utc = UTC_TIMESTAMP(6) \
+                 WHERE id = ?",
+                control_db
+            )
         } else {
-            "UPDATE kp_control.crm_sync_reportes_pendientes \
-             SET estado = ?, intentos = intentos + 1, ultimo_error = ?, updated_at_utc = UTC_TIMESTAMP(6) \
-             WHERE id = ?"
+            format!(
+                "UPDATE `{}`.`crm_sync_reportes_pendientes` \
+                 SET estado = ?, intentos = intentos + 1, ultimo_error = ?, updated_at_utc = UTC_TIMESTAMP(6) \
+                 WHERE id = ?",
+                control_db
+            )
         };
 
-        let mut query = sqlx::query(update_sql);
+        let mut query = sqlx::query(&update_sql);
         if nuevo_estado == "completed" {
             query = query.bind(id);
         } else {
@@ -111,7 +129,7 @@ impl ReportQueue {
             .execute(pool)
             .await
             .map_err(|e| DatabaseError::QueryFailed {
-                target: "kp_control.crm_sync_reportes_pendientes".into(),
+                target: format!("{}.crm_sync_reportes_pendientes", control_db),
                 source: e,
             })?;
 

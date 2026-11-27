@@ -42,6 +42,17 @@ pub enum ConfigError {
     #[error("Valor de configuración inválido para '{key}': {message}")]
     InvalidValue { key: String, message: String },
 
+    #[error("Identificador SQL inválido '{identifier}': sólo se permiten letras, números y guión bajo (máximo 64 caracteres)")]
+    InvalidIdentifier { identifier: String },
+
+    #[error(
+        "Base de datos de origen no autorizada '{db_name}'. Bases autorizadas: {authorized:?}"
+    )]
+    UnauthorizedSourceDatabase {
+        db_name: String,
+        authorized: Vec<String>,
+    },
+
     #[error("Operación --apply rechazada: Entorno no autorizado o flag KP_SYNC_ALLOW_APPLY=false")]
     ApplyNotAllowed,
 
@@ -85,6 +96,9 @@ pub enum CdcError {
     #[error("Captura CDC inactiva en origen (capture_active = 0)")]
     CaptureInactive,
 
+    #[error("No existe un baseline ni época válida en el VPS (crm_sync_state_local vacío). Ejecute 'bootstrap' antes de iniciar la sincronización CDC.")]
+    BaselineMissing,
+
     #[error("Discrepancia o rotación de época detectada (origen: {source_epoch}, local: {local_epoch}). Se requiere reconciliación completa")]
     EpochMismatch {
         source_epoch: String,
@@ -123,6 +137,12 @@ pub enum SyncError {
         batch_size: usize,
         reason: String,
     },
+
+    #[error("Error en validación de integridad referencial de baseline: {0}")]
+    IntegrityValidationFailed(String),
+
+    #[error("Error en bootstrap: {0}")]
+    BootstrapFailed(String),
 }
 
 #[allow(dead_code)]
@@ -169,6 +189,12 @@ pub enum LockError {
 
     #[error("Fallo en heartbeat del bloqueo '{lock_name}': {reason}")]
     HeartbeatFailed { lock_name: String, reason: String },
+
+    #[error("La conexión que mantenía el bloqueo exclusivo '{lock_name}' se perdió. Abortando escrituras.")]
+    LockLost { lock_name: String },
+
+    #[error("Error de base de datos operando sobre tabla de bloqueos: {0}")]
+    DatabaseError(String),
 }
 
 pub type Result<T> = std::result::Result<T, SyncAppError>;

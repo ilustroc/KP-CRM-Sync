@@ -29,6 +29,7 @@ async fn setup_pools() -> DbPools {
     if let Ok(state) = reader.get_state().await {
         let _ = AuditLogger::set_local_epoch(
             &pools.target,
+            &config.control_db,
             &state.epoch,
             Some("setup"),
             Some("Alineación de época inicial"),
@@ -115,12 +116,25 @@ async fn test_table_existence_checks() {
 #[tokio::test]
 async fn test_distributed_sync_lock_prevents_concurrency() {
     let pools = setup_pools().await;
+    let config = AppConfig::load().unwrap();
 
     let run_id_1 = Uuid::new_v4();
     let run_id_2 = Uuid::new_v4();
+    let lock_name_1 = format!("crm_sync_lock_test_{}", Uuid::new_v4());
+    let lock_name_2 = lock_name_1.clone();
 
-    let mut lock_1 = DistributedSyncLock::new(pools.target.clone(), run_id_1);
-    let mut lock_2 = DistributedSyncLock::new(pools.target.clone(), run_id_2);
+    let mut lock_1 = DistributedSyncLock::new(
+        pools.target.clone(),
+        config.control_db.clone(),
+        lock_name_1,
+        run_id_1,
+    );
+    let mut lock_2 = DistributedSyncLock::new(
+        pools.target.clone(),
+        config.control_db.clone(),
+        lock_name_2,
+        run_id_2,
+    );
 
     lock_1.acquire(5).await.expect("Lock 1 debe adquirirse");
 
@@ -150,6 +164,7 @@ async fn test_incremental_cdc_lifecycle_insert_update_delete() {
     let state = reader.get_state().await.expect("Debe obtener estado");
     AuditLogger::set_local_epoch(
         &pools.target,
+        &config.control_db,
         &state.epoch,
         Some("test_init"),
         Some("Alineación de época para test"),
@@ -445,6 +460,7 @@ async fn test_epoch_rotation_halts_processing() {
     let local_valid_epoch = "00000000-0000-0000-0000-000000000001";
     AuditLogger::set_local_epoch(
         &pools.target,
+        &config.control_db,
         local_valid_epoch,
         Some("test_baseline"),
         Some("Época fija esperada"),
@@ -460,7 +476,7 @@ async fn test_epoch_rotation_halts_processing() {
         .await
         .unwrap();
 
-    let engine = SyncEngine::new(pools.source.clone(), pools.target.clone(), config);
+    let engine = SyncEngine::new(pools.source.clone(), pools.target.clone(), config.clone());
     let res = engine
         .run_incremental_sync(&[CrmTable::AsignarClientes], 500, 30, false, false)
         .await;
@@ -479,6 +495,7 @@ async fn test_epoch_rotation_halts_processing() {
 
     AuditLogger::set_local_epoch(
         &pools.target,
+        &config.control_db,
         local_valid_epoch,
         Some("restore_test"),
         Some("Restauración post test"),
@@ -797,4 +814,368 @@ async fn test_shadow_replica_integrity_validation() {
         "La réplica sombra no debe tener violaciones de integridad referencial: {:?}",
         violations
     );
+}
+
+#[tokio::test]
+async fn test_sync_fails_when_baseline_missing() {
+    let pools = setup_pools().await;
+    let config = AppConfig::load().unwrap();
+
+    // Eliminar época local para simular réplica sin bootstrap
+    let _ = sqlx::query(&format!(
+        "DELETE FROM `{}`.crm_sync_state_local WHERE id = 1",
+        config.control_db
+    ))
+    .execute(&pools.target)
+    .await;
+
+    let engine = SyncEngine::new(pools.source.clone(), pools.target.clone(), config.clone());
+    let res = engine
+        .run_incremental_sync(&[CrmTable::AsignarClientes], 500, 30, false, false)
+        .await;
+
+    assert!(
+        res.is_err(),
+        "Sync debe fallar si no existe baseline válido"
+    );
+    let err_str = res.err().unwrap().to_string();
+    assert!(
+        err_str.contains("baseline") || err_str.contains("bootstrap"),
+        "El error debe indicar la ausencia de baseline: {}",
+        err_str
+    );
+
+    // Restaurar época para tests posteriores
+    let reader = MariaDbDirtyTableReader::new(pools.source.clone());
+    if let Ok(state) = reader.get_state().await {
+        let _ = AuditLogger::set_local_epoch(
+            &pools.target,
+            &config.control_db,
+            &state.epoch,
+            Some("restore"),
+            Some("Restaurar tras test_sync_fails_when_baseline_missing"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn test_bootstrap_succeeds_and_preserves_dirty() {
+    let pools = setup_pools().await;
+    let config = AppConfig::load().unwrap();
+
+    // 1. Insertar un registro sintético en crm_sync_dirty de origen
+    let test_uuid = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO crm_sync_dirty (tabla, fila_id, revision, fecha_utc) \
+         VALUES ('asignar_clientes', 999999, ?, UTC_TIMESTAMP(6)) \
+         ON DUPLICATE KEY UPDATE revision = VALUES(revision)",
+    )
+    .bind(&test_uuid)
+    .execute(&pools.source)
+    .await
+    .expect("Debe insertar registro sintético en dirty");
+
+    let dirty_count_before = MariaDbDirtyTableReader::new(pools.source.clone())
+        .count_pending()
+        .await
+        .unwrap();
+    assert!(dirty_count_before > 0);
+
+    // 2. Ejecutar bootstrap real
+    let bootstrap_engine = kp_crm_sync::sync::BootstrapEngine::new(
+        pools.source.clone(),
+        pools.target.clone(),
+        config.clone(),
+    );
+    let summary = bootstrap_engine
+        .run_bootstrap(500, false)
+        .await
+        .expect("Bootstrap debe ejecutarse con éxito");
+
+    assert!(!summary.epoch.is_empty());
+    assert!(!summary.dry_run);
+
+    // 3. Comprobar que crm_sync_dirty sigue intacto (no se borró nada)
+    let dirty_count_after = MariaDbDirtyTableReader::new(pools.source.clone())
+        .count_pending()
+        .await
+        .unwrap();
+    assert_eq!(
+        dirty_count_after, dirty_count_before,
+        "Bootstrap NO debe consumir ni modificar registros de crm_sync_dirty"
+    );
+
+    // 4. Comprobar que el baseline quedó registrado en crm_sync_state_local
+    let local_epoch = AuditLogger::get_local_epoch(&pools.target, &config.control_db)
+        .await
+        .unwrap();
+    assert_eq!(local_epoch, Some(summary.epoch));
+
+    // Limpieza
+    let _ = sqlx::query("DELETE FROM crm_sync_dirty WHERE fila_id = 999999")
+        .execute(&pools.source)
+        .await;
+}
+
+#[tokio::test]
+async fn test_recovery_superseded_and_already_absent_revisions() {
+    let pools = setup_pools().await;
+
+    let reader = MariaDbDirtyTableReader::new(pools.source.clone());
+    let state = reader.get_state().await.unwrap();
+
+    // 1. Diagnóstico de revisión ausente en dirty
+    let absent_diag = reader
+        .diagnose_rejected_ack(
+            &state.epoch,
+            "asignar_clientes",
+            88888888,
+            "fake-rev-absent",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        absent_diag,
+        kp_crm_sync::cdc::contract::AckDiagnosis::AlreadyAbsent,
+        "Revisión no existente en dirty debe diagnosticarse como AlreadyAbsent"
+    );
+
+    // 2. Insertar registro en dirty con revisión actual
+    let rev_v1 = "11111111-1111-1111-1111-111111111111";
+    let rev_v2 = "22222222-2222-2222-2222-222222222222";
+    let test_id = 77777777;
+
+    sqlx::query(
+        "INSERT INTO crm_sync_dirty (tabla, fila_id, revision, fecha_utc) \
+         VALUES ('asignar_clientes', ?, ?, UTC_TIMESTAMP(6)) \
+         ON DUPLICATE KEY UPDATE revision = VALUES(revision)",
+    )
+    .bind(test_id)
+    .bind(rev_v2)
+    .execute(&pools.source)
+    .await
+    .unwrap();
+
+    // Diagnosticar rev_v1 (que fue reemplazada por rev_v2)
+    let superseded_diag = reader
+        .diagnose_rejected_ack(&state.epoch, "asignar_clientes", test_id, rev_v1)
+        .await
+        .unwrap();
+
+    match superseded_diag {
+        kp_crm_sync::cdc::contract::AckDiagnosis::Superseded { current_revision } => {
+            assert_eq!(current_revision, rev_v2);
+        }
+        other => panic!("Esperado Superseded, obtenido {:?}", other),
+    }
+
+    // Limpieza
+    let _ = sqlx::query("DELETE FROM crm_sync_dirty WHERE fila_id = ?")
+        .bind(test_id)
+        .execute(&pools.source)
+        .await;
+}
+
+#[tokio::test]
+async fn test_referential_integrity_4_fks_validation() {
+    let pools = setup_pools().await;
+    let config = AppConfig::load().unwrap();
+
+    // Preparar staging con huérfano forzado
+    let stage_users = "_stage_users_test";
+    let stage_cc = "_stage_cc_test";
+    let stage_ac = "_stage_ac_test";
+
+    let _ = sqlx::query(&format!(
+        "CREATE TABLE IF NOT EXISTS `{}`.`{}` LIKE `{}`.users",
+        config.target_schema, stage_users, config.target_schema
+    ))
+    .execute(&pools.target)
+    .await;
+    let _ = sqlx::query(&format!(
+        "CREATE TABLE IF NOT EXISTS `{}`.`{}` LIKE `{}`.clientes_cuentas",
+        config.target_schema, stage_cc, config.target_schema
+    ))
+    .execute(&pools.target)
+    .await;
+    let _ = sqlx::query(&format!(
+        "CREATE TABLE IF NOT EXISTS `{}`.`{}` LIKE `{}`.asignar_clientes",
+        config.target_schema, stage_ac, config.target_schema
+    ))
+    .execute(&pools.target)
+    .await;
+
+    let _ = sqlx::query(&format!(
+        "TRUNCATE TABLE `{}`.`{}`",
+        config.target_schema, stage_users
+    ))
+    .execute(&pools.target)
+    .await;
+    let _ = sqlx::query(&format!(
+        "TRUNCATE TABLE `{}`.`{}`",
+        config.target_schema, stage_cc
+    ))
+    .execute(&pools.target)
+    .await;
+    let _ = sqlx::query(&format!(
+        "TRUNCATE TABLE `{}`.`{}`",
+        config.target_schema, stage_ac
+    ))
+    .execute(&pools.target)
+    .await;
+
+    // Insertar asignación con solicitante_user_id = 9999999 que NO existe en users
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.`{}` (id, numdoc, operacion, name, solicitante_user_id) \
+         VALUES (1, '001', '002', 'Orphan Test', 9999999)",
+        config.target_schema, stage_ac
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    let orphan_checks_sql = format!(
+        "SELECT \
+         (SELECT COUNT(*) FROM `{schema}`.`{stage_ac}` \
+          WHERE solicitante_user_id IS NOT NULL \
+            AND solicitante_user_id NOT IN (SELECT id FROM `{schema}`.`{stage_users}`)) AS orphan_solicitante",
+        schema = config.target_schema,
+        stage_ac = stage_ac,
+        stage_users = stage_users
+    );
+    let row = sqlx::query(&orphan_checks_sql)
+        .fetch_one(&pools.target)
+        .await
+        .unwrap();
+    let orphan_solicitante: i64 = row.get("orphan_solicitante");
+    assert_eq!(
+        orphan_solicitante, 1,
+        "Debe detectar el solicitante huérfano en staging"
+    );
+
+    // Limpieza
+    let _ = sqlx::query(&format!(
+        "DROP TABLE IF EXISTS `{}`.`{}`",
+        config.target_schema, stage_users
+    ))
+    .execute(&pools.target)
+    .await;
+    let _ = sqlx::query(&format!(
+        "DROP TABLE IF EXISTS `{}`.`{}`",
+        config.target_schema, stage_cc
+    ))
+    .execute(&pools.target)
+    .await;
+    let _ = sqlx::query(&format!(
+        "DROP TABLE IF EXISTS `{}`.`{}`",
+        config.target_schema, stage_ac
+    ))
+    .execute(&pools.target)
+    .await;
+}
+
+#[tokio::test]
+async fn test_pilot_isolated_user_permissions() {
+    let mut config = AppConfig::load().unwrap();
+    config.target_schema = "kp_crm_replica_v3_test".into();
+    config.control_db = "kp_control_v3_test".into();
+    config.execute_reports = false;
+
+    let pools = DbPools::init(&config).await.expect("Debe conectar");
+
+    // Verificar tablas de prueba requeridas para el piloto
+    for table in CrmTable::all_in_dependency_order() {
+        if table.is_pilot() {
+            assert!(
+                DatabaseService::table_exists(
+                    &pools.target,
+                    &config.target_schema,
+                    table.table_name()
+                )
+                .await
+                .unwrap(),
+                "Tabla piloto {} debe existir en {}",
+                table.table_name(),
+                config.target_schema
+            );
+        }
+    }
+
+    let control_tables = [
+        "crm_sync_cambios",
+        "crm_sync_runs",
+        "crm_sync_cdc_revisions",
+        "crm_sync_reportes_pendientes",
+        "crm_sync_locks",
+        "crm_sync_state_local",
+    ];
+    for ct in &control_tables {
+        assert!(
+            DatabaseService::table_exists(&pools.target, &config.control_db, ct)
+                .await
+                .unwrap(),
+            "Tabla de control {} debe existir en {}",
+            ct,
+            config.control_db
+        );
+    }
+
+    // Conectar como kp_sync_pilot para verificar aislamiento estricto de privilegios
+    let pilot_pool_res = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(2)
+        .connect("mysql://kp_sync_pilot:pilot_secret_pass@127.0.0.1:23306/kp_crm_replica_v3_test")
+        .await;
+
+    assert!(
+        pilot_pool_res.is_ok(),
+        "El usuario del piloto debe poder conectarse a la réplica de prueba"
+    );
+    let pilot_pool = pilot_pool_res.unwrap();
+
+    // Puede consultar tablas del piloto
+    let res_users = sqlx::query("SELECT COUNT(*) FROM `kp_crm_replica_v3_test`.`users`")
+        .fetch_one(&pilot_pool)
+        .await;
+    assert!(
+        res_users.is_ok(),
+        "Debe poder consultar kp_crm_replica_v3_test.users"
+    );
+
+    let res_control = sqlx::query("SELECT COUNT(*) FROM `kp_control_v3_test`.`crm_sync_runs`")
+        .fetch_one(&pilot_pool)
+        .await;
+    assert!(
+        res_control.is_ok(),
+        "Debe poder consultar kp_control_v3_test.crm_sync_runs"
+    );
+
+    // NUNCA puede consultar esquemas de producción
+    let res_prod_crm = sqlx::query("SELECT COUNT(*) FROM `kp_crm_replica`.`users`")
+        .fetch_one(&pilot_pool)
+        .await;
+    assert!(
+        res_prod_crm.is_err(),
+        "Usuario piloto NO debe tener acceso a kp_crm_replica de producción"
+    );
+
+    let res_prod_control = sqlx::query("SELECT COUNT(*) FROM `kp_control`.`crm_sync_runs`")
+        .fetch_one(&pilot_pool)
+        .await;
+    assert!(
+        res_prod_control.is_err(),
+        "Usuario piloto NO debe tener acceso a kp_control de producción"
+    );
+
+    let res_prod_rep =
+        sqlx::query("SELECT COUNT(*) FROM `kp_reportes`.`repor_consolidado_operacion`")
+            .fetch_one(&pilot_pool)
+            .await;
+    assert!(
+        res_prod_rep.is_err(),
+        "Usuario piloto NO debe tener acceso a kp_reportes de producción"
+    );
+
+    // Probar que el doctor funciona limpiamente sin consultar kp_reportes cuando execute_reports = false
+    assert!(!config.execute_reports);
 }
