@@ -1,0 +1,126 @@
+name: KP CRM Sync V3 - CI Pipeline
+
+on:
+  push:
+    branches:
+      - feature/**
+      - bugfix/**
+      - develop
+  pull_request:
+    branches:
+      - main
+      - develop
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  lint-and-check:
+    name: Code Formatting & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Check code format
+        run: cargo fmt --check
+
+      - name: Run Clippy linter
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+  unit-and-integration-tests:
+    name: Test Suite with Docker Services
+    runs-on: ubuntu-latest
+    services:
+      mariadb-source:
+        image: mariadb:11.4
+        env:
+          MARIADB_ROOT_PASSWORD: root_source_pass
+          MARIADB_DATABASE: u480021566_kpinvest_bd
+          MARIADB_USER: kp_sync_source
+          MARIADB_PASSWORD: source_secret_pass
+        ports:
+          - 13306:3306
+        options: --health-cmd="healthcheck.sh --connect --innodb_initialized" --health-interval=5s --health-timeout=5s --health-retries=10
+
+      mysql-target:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root_target_pass
+          MYSQL_DATABASE: kp_crm_replica
+          MYSQL_USER: kp_sync_target
+          MYSQL_PASSWORD: target_secret_pass
+        ports:
+          - 23306:3306
+        options: --health-cmd="mysqladmin ping -h localhost -u root -proot_target_pass" --health-interval=5s --health-timeout=5s --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Initialize Database Schemas
+        run: |
+          docker cp docker/source-init/01_source_schema.sql $(docker ps -qf "name=mariadb-source"):/01_source_schema.sql
+          docker cp docker/source-init/02_synthetic_seed.sql $(docker ps -qf "name=mariadb-source"):/02_synthetic_seed.sql
+          docker exec $(docker ps -qf "name=mariadb-source") mariadb -u root -proot_source_pass -e "source /01_source_schema.sql; source /02_synthetic_seed.sql;"
+
+          docker cp docker/target-init/01_kp_crm_replica.sql $(docker ps -qf "name=mysql-target"):/01_kp_crm_replica.sql
+          docker cp docker/target-init/02_kp_control.sql $(docker ps -qf "name=mysql-target"):/02_kp_control.sql
+          docker cp docker/target-init/03_kp_reportes.sql $(docker ps -qf "name=mysql-target"):/03_kp_reportes.sql
+          docker cp docker/target-init/04_grants.sql $(docker ps -qf "name=mysql-target"):/04_grants.sql
+          docker exec $(docker ps -qf "name=mysql-target") mysql -u root -proot_target_pass -e "source /01_kp_crm_replica.sql; source /02_kp_control.sql; source /03_kp_reportes.sql; source /04_grants.sql;"
+
+      - name: Run Unit Tests
+        run: cargo test --test unit_tests
+
+      - name: Run Integration Tests
+        env:
+          KP_SYNC_SOURCE_URL: "mysql://kp_sync_source:source_secret_pass@127.0.0.1:13306/u480021566_kpinvest_bd"
+          KP_SYNC_TARGET_URL: "mysql://kp_sync_target:target_secret_pass@127.0.0.1:23306/kp_crm_replica"
+        run: cargo test --test integration_tests
+
+  build-linux-binary:
+    name: Build Linux Release Binary
+    runs-on: ubuntu-latest
+    needs: [lint-and-check, unit-and-integration-tests]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Build Optimized Release Binary
+        run: cargo build --release --target x86_64-unknown-linux-gnu
+
+      - name: Verify Binary Architecture
+        run: file target/x86_64-unknown-linux-gnu/release/kp-crm-sync
+
+      - name: Upload Binary Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kp-crm-sync-linux-x86_64
+          path: target/x86_64-unknown-linux-gnu/release/kp-crm-sync
+          retention-days: 7

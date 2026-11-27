@@ -1,0 +1,41 @@
+[Unit]
+Description=KP CRM Sync V3 - Motor de Sincronizacion Incremental en Rust
+Documentation=https://github.com/ilustroc/KP-CRM-Sync
+After=network.target kp-hostinger-tunnel.service
+Wants=kp-hostinger-tunnel.service
+
+[Service]
+Type=oneshot
+User=kp-sync
+Group=kp-sync
+WorkingDirectory=/opt/kp-crm-sync-v3
+
+# Carga de credenciales seguras mediante systemd LoadCredential
+# LoadCredential=kp_sync_source_url:/etc/kp-crm-sync/source_url.credential
+# LoadCredential=kp_sync_target_url:/etc/kp-crm-sync/target_url.credential
+
+EnvironmentFile=-/etc/kp-crm-sync/kp-crm-sync.env
+Environment=RUST_LOG=info
+Environment=KP_SYNC_ENVIRONMENT=production
+
+# Ejecución del binario compilado en Rust
+ExecStart=/usr/local/bin/kp-crm-sync sync --apply
+
+# Orquestador existente de reportes conservado para evitar doble ejecución
+ExecStartPost=-/usr/local/sbin/kp-refresh-reportes
+
+# Límites de seguridad y presupuesto de ejecución
+TimeoutStartSec=1200
+MemoryMax=512M
+CPUQuota=85%
+Restart=no
+
+# Endurecimiento del servicio Linux (Hardening)
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+ReadWritePaths=/var/log/kp-crm-sync
+
+[Install]
+WantedBy=multi-user.target

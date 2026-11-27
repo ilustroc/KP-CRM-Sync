@@ -1,0 +1,12 @@
+[Unit]
+Description=KP CRM Sync V3 - Temporizador cada 15 minutos
+Documentation=https://github.com/ilustroc/KP-CRM-Sync
+
+[Timer]
+OnCalendar=*:0/15
+RandomizedDelaySec=30
+Persistent=true
+Unit=kp-crm-sync-v3.service
+
+[Install]
+WantedBy=timers.target
