@@ -1,0 +1,120 @@
+use crate::error::{DatabaseError, Result};
+use serde_json::Value;
+use sqlx::{MySql, MySqlPool, Row, Transaction};
+use uuid::Uuid;
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct PendingReportItem {
+    pub id: u64,
+    pub run_id: String,
+    pub reporte_codigo: String,
+    pub periodo: u32,
+    pub estado: String,
+    pub intentos: u32,
+}
+
+pub struct ReportQueue;
+
+impl ReportQueue {
+    /// Encola una tarea de refresco de reporte dentro de la transacción activa de la réplica
+    pub async fn enqueue<'a>(
+        tx: &mut Transaction<'a, MySql>,
+        run_id: Uuid,
+        reporte_codigo: &str,
+        periodo: u32,
+        metadatos_alcance: Option<&Value>,
+    ) -> Result<()> {
+        let insert_sql = "INSERT INTO kp_control.crm_sync_reportes_pendientes \
+             (run_id, reporte_codigo, periodo, estado, intentos, metadatos_alcance, created_at_utc, updated_at_utc) \
+             VALUES (?, ?, ?, 'pending', 0, ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))";
+
+        sqlx::query(insert_sql)
+            .bind(run_id.to_string())
+            .bind(reporte_codigo)
+            .bind(periodo)
+            .bind(metadatos_alcance)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: "kp_control.crm_sync_reportes_pendientes".into(),
+                source: e,
+            })?;
+
+        Ok(())
+    }
+
+    /// Obtiene las tareas pendientes de procesar
+    pub async fn fetch_pending(pool: &MySqlPool, limit: usize) -> Result<Vec<PendingReportItem>> {
+        let select_sql = "SELECT id, run_id, reporte_codigo, periodo, estado, intentos \
+             FROM kp_control.crm_sync_reportes_pendientes \
+             WHERE estado IN ('pending', 'failed') AND intentos < 5 \
+             ORDER BY id ASC \
+             LIMIT ?";
+
+        let rows = sqlx::query(select_sql)
+            .bind(limit as u32)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: "kp_control.crm_sync_reportes_pendientes".into(),
+                source: e,
+            })?;
+
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: u64 = row.try_get("id").unwrap_or(0);
+            let run_id: String = row.try_get("run_id").unwrap_or_default();
+            let reporte_codigo: String = row.try_get("reporte_codigo").unwrap_or_default();
+            let periodo: u32 = row.try_get("periodo").unwrap_or(202611);
+            let estado: String = row.try_get("estado").unwrap_or_default();
+            let intentos: u32 = row.try_get("intentos").unwrap_or(0);
+
+            items.push(PendingReportItem {
+                id,
+                run_id,
+                reporte_codigo,
+                periodo,
+                estado,
+                intentos,
+            });
+        }
+
+        Ok(items)
+    }
+
+    /// Actualiza el estado de la tarea en la cola
+    pub async fn update_status(
+        pool: &MySqlPool,
+        id: u64,
+        nuevo_estado: &str,
+        error_msg: Option<&str>,
+    ) -> Result<()> {
+        let update_sql = if nuevo_estado == "completed" {
+            "UPDATE kp_control.crm_sync_reportes_pendientes \
+             SET estado = 'completed', completed_at_utc = UTC_TIMESTAMP(6), updated_at_utc = UTC_TIMESTAMP(6) \
+             WHERE id = ?"
+        } else {
+            "UPDATE kp_control.crm_sync_reportes_pendientes \
+             SET estado = ?, intentos = intentos + 1, ultimo_error = ?, updated_at_utc = UTC_TIMESTAMP(6) \
+             WHERE id = ?"
+        };
+
+        let mut query = sqlx::query(update_sql);
+        if nuevo_estado == "completed" {
+            query = query.bind(id);
+        } else {
+            query = query.bind(nuevo_estado).bind(error_msg).bind(id);
+        }
+
+        query
+            .execute(pool)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: "kp_control.crm_sync_reportes_pendientes".into(),
+                source: e,
+            })?;
+
+        Ok(())
+    }
+}
