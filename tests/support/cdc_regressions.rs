@@ -311,6 +311,35 @@ mod faults {
         (c, p)
     }
     #[tokio::test]
+    async fn seg02_rejects_production_schemas_reports_and_broad_grants() {
+        let (c, p) = lab().await;
+        assert!(
+            kp_crm_sync::sync::fault::authorize_lab(&c, &p.source, &p.target)
+                .await
+                .unwrap()
+        );
+        for field in 0..4 {
+            let mut invalid = c.clone();
+            match field {
+                0 => invalid.source_db_name = "u480021566_kpinvest_bd".into(),
+                1 => invalid.target_schema = "kp_crm_replica".into(),
+                2 => invalid.control_db = "kp_control".into(),
+                _ => invalid.execute_reports = true,
+            }
+            assert!(
+                kp_crm_sync::sync::fault::authorize_lab(&invalid, &p.source, &p.target)
+                    .await
+                    .is_err()
+            );
+        }
+        let broad = setup_pools().await;
+        assert!(
+            kp_crm_sync::sync::fault::authorize_lab(&c, &broad.source, &broad.target)
+                .await
+                .is_err()
+        );
+    }
+    #[tokio::test]
     async fn fault_child_process() {
         if std::env::var("KP_LAB_CHILD").is_err() {
             return;
@@ -323,6 +352,12 @@ mod faults {
     }
     async fn exercise(point: &str, abrupt: bool) {
         let (c, p) = lab().await;
+        for table in ["asignar_clientes", "clientes_cuentas", "users"] {
+            sqlx::query(&format!("DELETE FROM kp_crm_replica_v3_test.{table}"))
+                .execute(&p.target)
+                .await
+                .unwrap();
+        }
         sqlx::query("DELETE FROM crm_sync_dirty")
             .execute(&p.source)
             .await
@@ -364,6 +399,24 @@ mod faults {
             .await
             .unwrap();
         assert_eq!(status.success(), !abrupt);
+        let run_row=sqlx::query(&format!("SELECT run_id,estado,finished_at_utc IS NOT NULL AS finished,error_mensaje FROM {}.crm_sync_runs ORDER BY started_at_utc DESC LIMIT 1",c.control_db)).fetch_one(&p.target).await.unwrap();
+        assert_eq!(
+            run_row.get::<String, _>("estado"),
+            if abrupt { "running" } else { "failed" }
+        );
+        assert_eq!(
+            run_row.get::<i32, _>("finished"),
+            if abrupt { 0 } else { 1 }
+        );
+        if !abrupt {
+            assert!(run_row
+                .get::<String, _>("error_mensaje")
+                .contains("test fault"));
+        }
+        let failed_run: String = run_row.get("run_id");
+        if abrupt {
+            sqlx::query(&format!("UPDATE {}.crm_sync_runs SET started_at_utc=UTC_TIMESTAMP(6)-INTERVAL 31 MINUTE WHERE run_id=?",c.control_db)).bind(&failed_run).execute(&p.target).await.unwrap();
+        }
         let persisted = point != "before_target_commit";
         assert_eq!(
             DatabaseService::fetch_target_row_by_pk(
@@ -400,12 +453,39 @@ mod faults {
             .run_incremental_sync(&[], 1, 30, false, false)
             .await
             .unwrap();
+        let closed: String = sqlx::query(&format!(
+            "SELECT estado FROM {}.crm_sync_runs WHERE run_id=?",
+            c.control_db
+        ))
+        .bind(&failed_run)
+        .fetch_one(&p.target)
+        .await
+        .unwrap()
+        .get(0);
+        assert_eq!(closed, "failed");
         let restored = sqlx::query(&sql)
             .bind(&rev)
             .fetch_one(&p.target)
             .await
             .unwrap();
         assert_eq!(restored.get::<String, _>(0), "INSERT");
+        let ack = sqlx::query(&format!(
+            "SELECT confirmed_to_source,ack_status FROM {}.crm_sync_cdc_revisions WHERE revision=?",
+            c.control_db
+        ))
+        .bind(&rev)
+        .fetch_one(&p.target)
+        .await
+        .unwrap();
+        assert_eq!(ack.get::<i8, _>(0), 1);
+        assert_eq!(
+            ack.get::<String, _>(1),
+            if point == "after_ack_before_local_resolution" {
+                "already_absent"
+            } else {
+                "confirmed"
+            }
+        );
         if let Some(original) = original {
             for i in 0..3 {
                 assert_eq!(original.get::<String, _>(i), restored.get::<String, _>(i));

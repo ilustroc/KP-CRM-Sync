@@ -19,7 +19,9 @@ pub async fn authorize_lab(
     source: &sqlx::MySqlPool,
     target: &sqlx::MySqlPool,
 ) -> crate::error::Result<bool> {
-    if !cfg!(feature = "test-fault-injection") || std::env::var("KP_SYNC_TEST_FAULT_POINT").is_err()
+    if !cfg!(feature = "test-fault-injection")
+        || (config.environment != "integration_test"
+            && std::env::var("KP_SYNC_TEST_FAULT_POINT").is_err())
     {
         return Ok(false);
     }

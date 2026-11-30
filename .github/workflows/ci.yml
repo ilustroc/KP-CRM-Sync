@@ -106,10 +106,10 @@ jobs:
 
       - name: Run fault-injection integration tests
         env:
-          KP_SYNC_ENVIRONMENT: "integration_test"
+          KP_SYNC_ENVIRONMENT: "local"
           KP_SYNC_SOURCE_URL: "mysql://kp_sync_source:source_secret_pass@127.0.0.1:13306/u480021566_kpinvest_bd"
           KP_SYNC_TARGET_URL: "mysql://kp_sync_target:target_secret_pass@127.0.0.1:23306/kp_crm_replica"
-        run: cargo test --features test-fault-injection --test integration_tests -- --test-threads=1
+        run: cargo test --features test-fault-injection --test integration_tests -- --test-threads=1 --nocapture
 
   build-linux-binary:
     name: Build Linux Release Binary
