@@ -196,6 +196,11 @@ async fn isolated_incremental_benchmark() {
     .await
     .unwrap()
     .get(0);
+    assert_eq!(
+        details.get("stages").is_some(),
+        std::env::var("KP_BENCH_VARIANT").as_deref() == Ok("optimized"),
+        "benchmark compiled the wrong variant"
+    );
     println!(
         "BENCH_JSON {}",
         serde_json::json!({"variant":std::env::var("KP_BENCH_VARIANT").unwrap(),

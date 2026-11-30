@@ -24,9 +24,11 @@ curl -fsS -X POST http://127.0.0.1:8474/proxies -H 'Content-Type: application/js
 baseline_dir="$(mktemp -d)"
 git archive 2f0876a3d1c994d95d4394ca27529eae4ff6bf92 | tar -x -C "$baseline_dir"
 cp tests/opt_benchmark.rs "$baseline_dir/tests/opt_benchmark.rs"
-export CARGO_TARGET_DIR="$PWD/target/opt01-build"
 for variant in baseline optimized; do
   export KP_BENCH_VARIANT="$variant"
+  # Cargo fingerprints for copied source trees can collide when a target dir
+  # is shared. Each variant must compile its own executable and dependencies.
+  export CARGO_TARGET_DIR="$PWD/target/opt01-build-$variant"
   manifest="$PWD/Cargo.toml"
   if [[ "$variant" == baseline ]]; then manifest="$baseline_dir/Cargo.toml"; fi
   for latency in 0 20; do
@@ -59,6 +61,8 @@ for path in sorted(glob.glob('target/opt01-results/*.log')):
         if 'BENCH_JSON ' in line:
             data.append(json.loads(line.split('BENCH_JSON ',1)[1]))
 assert len(data)==24,len(data)
+for row in data:
+    assert (row['stages'] is not None)==(row['variant']=='optimized'),row
 with open('target/opt01-results/results.json','w') as f:
     json.dump(data,f,indent=2)
 for row in data:
