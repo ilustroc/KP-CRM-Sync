@@ -36,6 +36,100 @@ impl AckResolution {
 pub struct AuditLogger;
 
 impl AuditLogger {
+    /// Read exact persisted identities in bounded sets before planning mutations.
+    pub async fn applied_revisions(
+        pool: &MySqlPool,
+        control_db: &str,
+        origen: &str,
+        epoch: &str,
+        records: &[CdcRecord],
+    ) -> Result<std::collections::HashSet<(String, u64, String)>> {
+        let mut applied = std::collections::HashSet::new();
+        for chunk in records.chunks(500) {
+            let _timing = crate::metrics::collector::StageTimer::start("records_dependencies", 1);
+            let json = serde_json::Value::Array(chunk.iter().map(|r|
+                serde_json::json!({"tabla":r.tabla,"fila_id":r.fila_id.to_string(),"revision":r.revision})
+            ).collect()).to_string();
+            let sql = format!(
+                "SELECT r.tabla,r.fila_id,r.revision FROM `{control_db}`.crm_sync_cdc_revisions r
+                JOIN JSON_TABLE(?, '$[*]' COLUMNS(tabla VARCHAR(64) PATH '$.tabla',
+                fila_id BIGINT UNSIGNED PATH '$.fila_id',revision CHAR(36) PATH '$.revision')) j
+                ON r.tabla=j.tabla AND r.fila_id=j.fila_id AND BINARY r.revision=BINARY j.revision
+                WHERE r.origen=? AND BINARY r.epoch=BINARY ?"
+            );
+            for r in sqlx::query(&sql)
+                .bind(json)
+                .bind(origen)
+                .bind(epoch)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: "applied revision batch".into(),
+                    source: e,
+                })?
+            {
+                let id: u64 = r
+                    .try_get("fila_id")
+                    .map_err(|e| DatabaseError::QueryFailed {
+                        target: "applied revision ID".into(),
+                        source: e,
+                    })?;
+                applied.insert((
+                    crate::database::DatabaseService::decode_str_or_bytes(&r, "tabla"),
+                    id,
+                    crate::database::DatabaseService::decode_str_or_bytes(&r, "revision"),
+                ));
+            }
+        }
+        Ok(applied)
+    }
+
+    /// One atomic local update per bounded ACK response. Application identity,
+    /// action and timestamp are immutable; an already resolved ACK is unchanged.
+    pub async fn mark_batch_ack_resolution(
+        pool: &MySqlPool,
+        control_db: &str,
+        origen: &str,
+        epoch: &str,
+        records: &[CdcRecord],
+        resolutions: &[AckResolution],
+    ) -> Result<()> {
+        if records.len() != resolutions.len() || records.len() > 500 {
+            return Err(crate::error::SyncAppError::Internal(
+                "Invalid local ACK batch".into(),
+            ));
+        }
+        if records.is_empty() {
+            return Ok(());
+        }
+        let payload = serde_json::Value::Array(records.iter().zip(resolutions).map(|(r,s)|
+            serde_json::json!({"tabla":r.tabla,"fila_id":r.fila_id.to_string(),"revision":r.revision,
+                "status":s.as_str(),"resolved":s.is_confirmed_to_source() as u8})
+        ).collect()).to_string();
+        let sql = format!(
+            "UPDATE `{control_db}`.crm_sync_cdc_revisions r JOIN JSON_TABLE(?, '$[*]' COLUMNS (
+            tabla VARCHAR(64) PATH '$.tabla', fila_id BIGINT UNSIGNED PATH '$.fila_id',
+            revision CHAR(36) PATH '$.revision', status VARCHAR(32) PATH '$.status',
+            resolved INT PATH '$.resolved')) j
+            ON r.tabla=j.tabla AND r.fila_id=j.fila_id AND BINARY r.revision=BINARY j.revision
+            SET r.confirmed_to_source=j.resolved,r.ack_status=j.status,
+                r.confirmed_at_utc=IF(j.resolved=1,UTC_TIMESTAMP(6),r.confirmed_at_utc)
+            WHERE r.origen=? AND BINARY r.epoch=BINARY ? AND r.confirmed_to_source=0"
+        );
+        let _timing = crate::metrics::collector::StageTimer::start("local_ack_resolution", 1);
+        sqlx::query(&sql)
+            .bind(payload)
+            .bind(origen)
+            .bind(epoch)
+            .execute(pool)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: "batch ACK local resolution".into(),
+                source: e,
+            })?;
+        Ok(())
+    }
+
     /// Close records left in `running` only after a conservative grace period.
     /// A process killed by OOM/SIGKILL cannot execute finish_run; this turns the
     /// next scheduled execution into the recovery point without touching a
@@ -45,6 +139,7 @@ impl AuditLogger {
         control_db: &str,
         source: &str,
     ) -> Result<u64> {
+        let _timing = crate::metrics::collector::StageTimer::start("control", 1);
         let sql = format!(
             "UPDATE `{}`.`crm_sync_runs` SET estado='failed', finished_at_utc=UTC_TIMESTAMP(6), duracion_ms=TIMESTAMPDIFF(MICROSECOND, started_at_utc, UTC_TIMESTAMP(6))/1000, error_mensaje=COALESCE(error_mensaje, 'abandoned: stale running run recovered') WHERE estado='running' AND modo='cdc' AND JSON_UNQUOTE(JSON_EXTRACT(detalles_json,'$.source')) = ? AND started_at_utc < UTC_TIMESTAMP(6) - INTERVAL 30 MINUTE",
             control_db
@@ -67,6 +162,7 @@ impl AuditLogger {
         modo: &str,
         is_dry_run: bool,
     ) -> Result<()> {
+        let _timing = crate::metrics::collector::StageTimer::start("control", 1);
         let insert_sql = format!(
             "INSERT INTO `{}`.`crm_sync_runs` \
              (run_id, modo, estado, is_dry_run, started_at_utc, created_at) \
@@ -103,6 +199,7 @@ impl AuditLogger {
         error_msg: Option<&str>,
         detalles: Option<Value>,
     ) -> Result<()> {
+        let _timing = crate::metrics::collector::StageTimer::start("control", 1);
         let update_sql = format!(
             "UPDATE `{}`.`crm_sync_runs` \
              SET estado = ?, \
@@ -151,6 +248,7 @@ impl AuditLogger {
         alcance_ant: Option<&Value>,
         alcance_nue: Option<&Value>,
     ) -> Result<()> {
+        let _timing = crate::metrics::collector::StageTimer::start("audit", 1);
         let insert_sql = format!(
             "INSERT INTO `{}`.`crm_sync_cambios` \
              (run_id, tabla, fila_id, accion, alcance_anterior, alcance_nuevo, fecha_utc) \
@@ -190,6 +288,7 @@ impl AuditLogger {
         action: CdcAction,
         run_id: Uuid,
     ) -> Result<()> {
+        let _timing = crate::metrics::collector::StageTimer::start("audit", 1);
         let insert_sql = format!(
             "INSERT INTO `{}`.`crm_sync_cdc_revisions` \
              (origen, epoch, tabla, fila_id, revision, accion, applied_run_id, source_ts_utc, applied_at_utc, confirmed_to_source, ack_status) \
@@ -228,6 +327,7 @@ impl AuditLogger {
         fila_id: u64,
         revision: &str,
     ) -> Result<bool> {
+        let _timing = crate::metrics::collector::StageTimer::start("records_dependencies", 1);
         let query_sql = format!(
             "SELECT COUNT(*) AS cnt FROM `{}`.`crm_sync_cdc_revisions` \
              WHERE origen = ? AND epoch = ? AND tabla = ? AND fila_id = ? AND revision = ?",
@@ -326,6 +426,7 @@ impl AuditLogger {
         origen: &str,
         epoch: &str,
     ) -> Result<Vec<CdcRecord>> {
+        let _timing = crate::metrics::collector::StageTimer::start("control", 1);
         let query_sql = format!(
             "SELECT tabla, fila_id, revision, source_ts_utc \
              FROM `{}`.`crm_sync_cdc_revisions` \
@@ -369,6 +470,7 @@ impl AuditLogger {
 
     /// Obtiene la época validada persistentemente en el VPS
     pub async fn get_local_epoch(pool: &MySqlPool, control_db: &str) -> Result<Option<String>> {
+        let _timing = crate::metrics::collector::StageTimer::start("control", 1);
         let query_sql = format!(
             "SELECT epoch FROM `{}`.`crm_sync_state_local` WHERE id = 1",
             control_db

@@ -1,5 +1,7 @@
 #![allow(unused_imports)]
 
+#[path = "support/ack_batch_regressions.rs"]
+mod ack_batch_regressions;
 #[path = "support/cdc_regressions.rs"]
 mod cdc_regressions;
 

@@ -1,6 +1,6 @@
 services:
   source-db:
-    image: mariadb:11.4
+    image: mariadb:11.8.9
     container_name: kp-sync-mariadb-source
     restart: unless-stopped
     environment:
@@ -12,6 +12,7 @@ services:
       - "13306:3306"
     volumes:
       - ./source-init:/docker-entrypoint-initdb.d
+      - ../sql/contracts:/contracts:ro
     healthcheck:
       test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
       interval: 5s

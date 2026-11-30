@@ -1,4 +1,69 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct StageMetric {
+    pub elapsed_us: u64,
+    /// Submitted SQL commands/round trips, not statements inside a procedure.
+    pub queries: u64,
+    pub calls: u64,
+}
+
+pub type StageMetrics = BTreeMap<String, StageMetric>;
+pub type SharedMetrics = Arc<Mutex<StageMetrics>>;
+tokio::task_local! { pub static STAGES: SharedMetrics; }
+
+pub fn new_stage_metrics() -> SharedMetrics {
+    Arc::new(Mutex::new(
+        [
+            "dirty_read",
+            "records_dependencies",
+            "hash_compare",
+            "target_write",
+            "audit",
+            "referential_validation",
+            "commit",
+            "remote_ack",
+            "local_ack_resolution",
+            "source_snapshot",
+            "control",
+        ]
+        .into_iter()
+        .map(|s| (s.to_string(), StageMetric::default()))
+        .collect(),
+    ))
+}
+
+/// Drop records failures too; inactive outside the explicitly scoped CDC run.
+pub struct StageTimer {
+    start: Instant,
+    stage: &'static str,
+    queries: u64,
+    metrics: Option<SharedMetrics>,
+}
+impl StageTimer {
+    pub fn start(stage: &'static str, queries: u64) -> Self {
+        Self {
+            start: Instant::now(),
+            stage,
+            queries,
+            metrics: STAGES.try_with(Arc::clone).ok(),
+        }
+    }
+}
+impl Drop for StageTimer {
+    fn drop(&mut self) {
+        if let Some(metrics) = &self.metrics {
+            if let Ok(mut metrics) = metrics.lock() {
+                let value = metrics.entry(self.stage.into()).or_default();
+                value.elapsed_us += self.start.elapsed().as_micros() as u64;
+                value.queries += self.queries;
+                value.calls += 1;
+            }
+        }
+    }
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default)]

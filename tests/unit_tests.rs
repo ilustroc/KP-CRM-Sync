@@ -6,6 +6,73 @@ use rust_decimal::Decimal;
 use std::str::FromStr;
 
 #[test]
+fn ack_batch_rejects_partial_duplicate_and_mismatched_responses() {
+    use kp_crm_sync::cdc::ack_batch::{validate_response, AckBatchItem};
+    use kp_crm_sync::cdc::contract::CdcRecord;
+    let r = CdcRecord {
+        tabla: "users".into(),
+        fila_id: u64::MAX,
+        revision: uuid::Uuid::new_v4().to_string(),
+        fecha_utc: chrono::Utc::now(),
+    };
+    let epoch = uuid::Uuid::new_v4().to_string();
+    let item = AckBatchItem {
+        contract_version: 2,
+        idx: 1,
+        epoch: epoch.clone(),
+        tabla: r.tabla.clone(),
+        fila_id: r.fila_id.to_string(),
+        revision: r.revision.clone(),
+        status: "confirmed".into(),
+        current_revision: Some(r.revision.clone()),
+    };
+    assert!(validate_response(
+        &epoch,
+        std::slice::from_ref(&r),
+        std::slice::from_ref(&item)
+    )
+    .is_ok());
+    assert!(validate_response(&epoch, std::slice::from_ref(&r), &[]).is_err());
+    for field in 0..8 {
+        let mut wrong = item.clone();
+        match field {
+            0 => wrong.epoch = "different".into(),
+            1 => wrong.tabla = "clientes_cuentas".into(),
+            2 => wrong.fila_id = "18446744073709551614".into(),
+            3 => wrong.revision = "different".into(),
+            4 => wrong.idx = 0,
+            5 => wrong.contract_version = 1,
+            6 => wrong.status = "unknown".into(),
+            _ => wrong.current_revision = None,
+        }
+        assert!(validate_response(&epoch, std::slice::from_ref(&r), &[wrong]).is_err());
+    }
+    assert!(validate_response(&epoch, &[r.clone(), r], &[item.clone(), item]).is_err());
+}
+
+#[tokio::test]
+async fn opt_metrics_count_failed_operations_and_isolate_tasks() {
+    use kp_crm_sync::metrics::collector::{new_stage_metrics, StageTimer, STAGES};
+    let metrics = new_stage_metrics();
+    STAGES
+        .scope(metrics.clone(), async {
+            let result: Result<(), ()> = async {
+                let _timer = StageTimer::start("remote_ack", 1);
+                Err(())
+            }
+            .await;
+            assert!(result.is_err());
+            tokio::spawn(async {
+                let _timer = StageTimer::start("remote_ack", 100);
+            })
+            .await
+            .unwrap();
+        })
+        .await;
+    assert_eq!(metrics.lock().unwrap()["remote_ack"].queries, 1);
+}
+
+#[test]
 fn test_table_metadata_users_security() {
     let users_table = CrmTable::Users;
     let columns = users_table.replicated_columns();

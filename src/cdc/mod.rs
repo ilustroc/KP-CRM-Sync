@@ -1,3 +1,4 @@
+pub mod ack_batch;
 pub mod consumer;
 pub mod contract;
 

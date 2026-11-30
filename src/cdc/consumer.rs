@@ -16,6 +16,52 @@ pub struct MariaDbDirtyTableReader {
 }
 
 impl MariaDbDirtyTableReader {
+    /// One remote round trip; v1 remains available for older consumers.
+    /// Missing v2 is a deployment error, never a silent per-row fallback.
+    pub async fn acknowledge_batch(
+        &self,
+        epoch: &str,
+        records: &[CdcRecord],
+    ) -> Result<Vec<crate::audit::logger::AckResolution>> {
+        use crate::cdc::ack_batch::{validate_response, AckBatchItem, ACK_BATCH_LIMIT};
+        if records.is_empty() || records.len() > ACK_BATCH_LIMIT {
+            return Err(CdcError::AckFailed("ACK v2 requires 1..500 records".into()).into());
+        }
+        let payload = serde_json::Value::Array(
+            records
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "tabla":r.tabla, "fila_id":r.fila_id.to_string(), "revision":r.revision
+                    })
+                })
+                .collect(),
+        )
+        .to_string();
+        let _timing = crate::metrics::collector::StageTimer::start("remote_ack", 1);
+        let rows = sqlx::query("CALL crm_sync_ack_batch_v2(?, ?)")
+            .bind(epoch)
+            .bind(payload)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| CdcError::AckFailed(format!("crm_sync_ack_batch_v2: {e}")))?;
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let decode = |e: sqlx::Error| CdcError::AckFailed(format!("ACK v2 decode: {e}"));
+            items.push(AckBatchItem {
+                contract_version: row.try_get::<i32, _>("contract_version").map_err(decode)? as u32,
+                idx: row.try_get::<i32, _>("idx").map_err(decode)? as usize,
+                epoch: row.try_get("epoch").map_err(decode)?,
+                tabla: row.try_get("tabla").map_err(decode)?,
+                fila_id: row.try_get("fila_id").map_err(decode)?,
+                revision: row.try_get("revision").map_err(decode)?,
+                status: row.try_get("status").map_err(decode)?,
+                current_revision: row.try_get("current_revision").map_err(decode)?,
+            });
+        }
+        validate_response(epoch, records, &items)
+    }
+
     pub fn new(pool: MySqlPool) -> Self {
         Self {
             pool,
@@ -83,6 +129,7 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
                 source: e,
             })?;
 
+        let setup_timing = crate::metrics::collector::StageTimer::start("source_snapshot", 3);
         // 1. Configurar snapshot consistente de solo lectura
         sqlx::query("SET SESSION time_zone = '+00:00'")
             .execute(&mut *conn)
@@ -103,6 +150,8 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
                 CdcError::ReadFailed(format!("Error iniciando consistent snapshot: {}", e))
             })?;
 
+        drop(setup_timing);
+        let state_timing = crate::metrics::collector::StageTimer::start("source_snapshot", 1);
         // 2. Leer estado de captura en la misma transacción
         let state_query = format!(
             "SELECT epoch, capture_active FROM `{}` WHERE id = 1",
@@ -130,6 +179,8 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
             }
         };
 
+        drop(state_timing);
+        let dirty_timing = crate::metrics::collector::StageTimer::start("dirty_read", 1);
         // 3. Consultar claves pendientes utilizando FORCE INDEX (crm_sync_poll)
         let dirty_query = format!(
             "SELECT tabla, fila_id, revision, fecha_utc \
@@ -146,6 +197,7 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
                 CdcError::ReadFailed(format!("Error consultando crm_sync_dirty: {}", e))
             })?;
 
+        drop(dirty_timing);
         let mut records = Vec::with_capacity(dirty_rows.len());
         let mut ids_by_table: HashMap<String, Vec<u64>> = HashMap::new();
 
@@ -202,6 +254,8 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
 
             // Paginamos por lotes de 200 IDs para no exceder los límites de parámetros SQL
             for chunk in ids.chunks(200) {
+                let _timing =
+                    crate::metrics::collector::StageTimer::start("records_dependencies", 1);
                 let placeholders = vec!["?"; chunk.len()].join(", ");
                 let query_sql = format!(
                     "SELECT {} FROM `{}` WHERE `{}` IN ({})",
@@ -269,6 +323,8 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
             ids.sort_unstable();
             ids.dedup();
             for chunk in ids.chunks(200) {
+                let _timing =
+                    crate::metrics::collector::StageTimer::start("records_dependencies", 1);
                 let placeholders = vec!["?"; chunk.len()].join(", ");
                 let cols = table
                     .pilot_columns()
@@ -299,37 +355,47 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
             }
         }
 
-        // Bring the current dirty revision for those parents into the atomic
-        // unit.  This is bounded by the page's distinct references.
-        for (table_name, ids) in &parent_ids {
-            for id in ids {
-                let sql = format!("SELECT tabla, fila_id, revision, fecha_utc FROM `{}` WHERE tabla = ? AND fila_id = ?", self.dirty_table_name);
-                if let Some(row) = sqlx::query(&sql)
-                    .bind(*table_name)
-                    .bind(*id)
-                    .fetch_optional(&mut *conn)
+        let mut seen: std::collections::HashSet<_> = records
+            .iter()
+            .map(|r| (r.tabla.clone(), r.fila_id, r.revision.clone()))
+            .collect();
+        for (table_name, mut ids) in parent_ids {
+            ids.sort_unstable();
+            ids.dedup();
+            for chunk in ids.chunks(200) {
+                let _timing =
+                    crate::metrics::collector::StageTimer::start("records_dependencies", 1);
+                let sql = format!("SELECT tabla,fila_id,revision,fecha_utc FROM `{}` WHERE tabla=? AND fila_id IN ({})",
+                    self.dirty_table_name, vec!["?";chunk.len()].join(","));
+                let mut query = sqlx::query(&sql).bind(table_name);
+                for id in chunk {
+                    query = query.bind(*id);
+                }
+                for row in query
+                    .fetch_all(&mut *conn)
                     .await
                     .map_err(|e| CdcError::ReadFailed(e.to_string()))?
                 {
                     let revision = DatabaseService::decode_str_or_bytes(&row, "revision");
-                    if !records.iter().any(|r| {
-                        r.tabla == *table_name && r.fila_id == *id && r.revision == revision
-                    }) {
-                        let fecha_utc = row
-                            .try_get::<NaiveDateTime, _>("fecha_utc")
-                            .map(|v| DateTime::<Utc>::from_naive_utc_and_offset(v, Utc))
-                            .unwrap_or_else(|_| Utc::now());
+                    let fila_id: u64 = row
+                        .try_get("fila_id")
+                        .map_err(|e| CdcError::ReadFailed(e.to_string()))?;
+                    if seen.insert((table_name.to_string(), fila_id, revision.clone())) {
+                        let date: NaiveDateTime = row
+                            .try_get("fecha_utc")
+                            .map_err(|e| CdcError::ReadFailed(e.to_string()))?;
                         records.push(CdcRecord {
-                            tabla: (*table_name).to_string(),
-                            fila_id: *id,
+                            tabla: table_name.to_string(),
+                            fila_id,
                             revision,
-                            fecha_utc,
+                            fecha_utc: DateTime::<Utc>::from_naive_utc_and_offset(date, Utc),
                         });
                     }
                 }
             }
         }
 
+        let _commit_timing = crate::metrics::collector::StageTimer::start("source_snapshot", 1);
         // 5. Cerrar la transacción corta de origen
         sqlx::query("COMMIT")
             .execute(&mut *conn)

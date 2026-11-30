@@ -66,39 +66,58 @@ impl BatchProcessor {
         // deterministic dependency order.  Inserts/updates flow parent ->
         // child, deletes flow child -> parent.  HashMap iteration used here in
         // the past made commits non-deterministic.
+        let identities: Vec<_> = latest_records_by_row.values().cloned().collect();
+        let applied = AuditLogger::applied_revisions(
+            target_pool,
+            control_db,
+            origen,
+            &snapshot.state.epoch,
+            &identities,
+        )
+        .await?;
+        let mut targets = HashMap::new();
+        for table in [
+            CrmTable::Users,
+            CrmTable::ClientesCuentas,
+            CrmTable::AsignarClientes,
+        ] {
+            let ids: Vec<_> = identities
+                .iter()
+                .filter(|r| {
+                    r.tabla == table.table_name()
+                        && !applied.contains(&(r.tabla.clone(), r.fila_id, r.revision.clone()))
+                })
+                .map(|r| r.fila_id)
+                .collect();
+            for (id, row) in
+                DatabaseService::fetch_target_rows_by_pks(target_pool, target_schema, table, &ids)
+                    .await?
+            {
+                targets.insert((table.table_name().to_string(), id), row);
+            }
+        }
         let mut planned = Vec::with_capacity(latest_records_by_row.len());
         for record in latest_records_by_row.values() {
             let table = match CrmTable::from_name(&record.tabla) {
                 Some(t) if t.is_pilot() => t,
                 _ => continue,
             };
-            if AuditLogger::is_revision_applied(
-                target_pool,
-                control_db,
-                origen,
-                &snapshot.state.epoch,
-                &record.tabla,
+            if applied.contains(&(
+                record.tabla.clone(),
                 record.fila_id,
-                &record.revision,
-            )
-            .await?
-            {
+                record.revision.clone(),
+            )) {
                 // This revision was persisted in a previous committed run.
                 // It is an ACK recovery, not a new NoOp: never overwrite the
                 // original action/run/timestamp in crm_sync_cdc_revisions.
                 planned.push((record.clone(), table, CdcAction::NoOp, None, true));
                 continue;
             }
-            let target = DatabaseService::fetch_target_row_by_pk(
-                target_pool,
-                target_schema,
-                table,
-                record.fila_id,
-            )
-            .await?;
+            let target = targets.remove(&(record.tabla.clone(), record.fila_id));
             let source = snapshot
                 .source_rows
                 .get(&(record.tabla.clone(), record.fila_id));
+            let hash_timing = crate::metrics::collector::StageTimer::start("hash_compare", 0);
             let action = match (source, &target) {
                 (Some(_), None) => CdcAction::Insert,
                 (Some(src), Some(tgt))
@@ -110,6 +129,7 @@ impl BatchProcessor {
                 (Some(_), Some(_)) | (None, None) => CdcAction::NoOp,
                 (None, Some(_)) => CdcAction::Delete,
             };
+            drop(hash_timing);
             planned.push((record.clone(), table, action, target, false));
         }
         planned.sort_by_key(|(_, table, action, _, _)| {
@@ -288,6 +308,7 @@ impl BatchProcessor {
             crate::sync::fault::interrupt_if_requested(
                 crate::sync::fault::FaultPoint::BeforeTargetCommit,
             )?;
+            let commit_timing = crate::metrics::collector::StageTimer::start("commit", 1);
             transaction
                 .commit()
                 .await
@@ -295,6 +316,7 @@ impl BatchProcessor {
                     target: "Destino COMMIT réplica".into(),
                     source: e,
                 })?;
+            drop(commit_timing);
             tracing::info!(
                 run_id = %run_id,
                 inserts = result.inserts,
@@ -318,6 +340,7 @@ impl BatchProcessor {
         tx: &mut Transaction<'a, MySql>,
         schema: &str,
     ) -> Result<()> {
+        let _timing = crate::metrics::collector::StageTimer::start("referential_validation", 1);
         let sql = format!(
             "SELECT (SELECT COUNT(*) FROM `{s}`.asignar_clientes a LEFT JOIN `{s}`.clientes_cuentas c ON c.id=a.cliente_cuenta_id WHERE a.cliente_cuenta_id IS NOT NULL AND c.id IS NULL) + (SELECT COUNT(*) FROM `{s}`.asignar_clientes a LEFT JOIN `{s}`.users u ON u.id=a.solicitante_user_id WHERE a.solicitante_user_id IS NOT NULL AND u.id IS NULL) + (SELECT COUNT(*) FROM `{s}`.asignar_clientes a LEFT JOIN `{s}`.users u ON u.id=a.asesor_destino_user_id WHERE a.asesor_destino_user_id IS NOT NULL AND u.id IS NULL) + (SELECT COUNT(*) FROM `{s}`.asignar_clientes a LEFT JOIN `{s}`.users u ON u.id=a.aprobado_por_user_id WHERE a.aprobado_por_user_id IS NOT NULL AND u.id IS NULL) AS violations", s=schema);
         let row = sqlx::query(&sql).fetch_one(&mut **tx).await.map_err(|e| {
@@ -416,6 +439,7 @@ impl BatchProcessor {
         for _ in columns {
             audit = audit.bind(parent_id);
         }
+        let audit_timing = crate::metrics::collector::StageTimer::start("audit", 1);
         audit
             .execute(&mut **tx)
             .await
@@ -423,6 +447,8 @@ impl BatchProcessor {
                 target: format!("{}.crm_sync_cambios referential effect", control_db),
                 source: e,
             })?;
+        drop(audit_timing);
+        let _write_timing = crate::metrics::collector::StageTimer::start("target_write", 1);
         let sql = format!(
             "UPDATE `{schema}`.`asignar_clientes` SET {assignments}, `updated_at` = `updated_at` WHERE {predicate}",
             schema = schema, assignments = assignments, predicate = predicate
@@ -449,6 +475,7 @@ impl BatchProcessor {
         table: CrmTable,
         row: &DatabaseRow,
     ) -> Result<()> {
+        let _timing = crate::metrics::collector::StageTimer::start("target_write", 1);
         let cols = table.pilot_columns();
         let pk = table.primary_key();
         let col_names = cols
@@ -501,6 +528,7 @@ impl BatchProcessor {
         table: CrmTable,
         fila_id: u64,
     ) -> Result<()> {
+        let _timing = crate::metrics::collector::StageTimer::start("target_write", 1);
         let delete_sql = format!(
             "DELETE FROM `{}`.`{}` WHERE `{}` = ?",
             target_schema,

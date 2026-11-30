@@ -26,6 +26,7 @@ impl ReportQueue {
         periodo: u32,
         metadatos_alcance: Option<&Value>,
     ) -> Result<()> {
+        let _timing = crate::metrics::collector::StageTimer::start("audit", 1);
         let insert_sql = format!(
             "INSERT INTO `{}`.`crm_sync_reportes_pendientes` \
              (run_id, reporte_codigo, periodo, estado, intentos, metadatos_alcance, created_at_utc, updated_at_utc) \

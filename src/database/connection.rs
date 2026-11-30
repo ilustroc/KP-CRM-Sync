@@ -164,12 +164,55 @@ impl DatabaseService {
     }
 
     /// Lee una fila por clave primaria desde el destino (MySQL)
+    pub async fn fetch_target_rows_by_pks(
+        pool: &MySqlPool,
+        schema: &str,
+        table: CrmTable,
+        ids: &[u64],
+    ) -> Result<std::collections::HashMap<u64, DatabaseRow>> {
+        let mut result = std::collections::HashMap::new();
+        for chunk in ids.chunks(200) {
+            let _timing = crate::metrics::collector::StageTimer::start("records_dependencies", 1);
+            let cols = table
+                .pilot_columns()
+                .iter()
+                .map(|c| format!("`{c}`"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT {cols} FROM `{schema}`.`{}` WHERE id IN ({})",
+                table.table_name(),
+                vec!["?"; chunk.len()].join(",")
+            );
+            let mut q = sqlx::query(&sql);
+            for id in chunk {
+                q = q.bind(*id);
+            }
+            for r in q
+                .fetch_all(pool)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("{schema}.{} batch", table.table_name()),
+                    source: e,
+                })?
+            {
+                let row = Self::row_to_database_row(&r, table.pilot_columns());
+                let id = row.get("id").and_then(|v| v.as_u64()).ok_or_else(|| {
+                    crate::error::SyncAppError::Internal("Invalid destination primary key".into())
+                })?;
+                result.insert(id, row);
+            }
+        }
+        Ok(result)
+    }
+
     pub async fn fetch_target_row_by_pk(
         pool: &MySqlPool,
         schema: &str,
         table: CrmTable,
         pk_value: u64,
     ) -> Result<Option<DatabaseRow>> {
+        let _timing = crate::metrics::collector::StageTimer::start("records_dependencies", 1);
         let cols_vec = table.replicated_columns();
         let cols = cols_vec
             .iter()

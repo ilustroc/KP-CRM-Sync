@@ -50,9 +50,10 @@ jobs:
   unit-and-integration-tests:
     name: Test Suite with Docker Services
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     services:
       mariadb-source:
-        image: mariadb:11.4
+        image: mariadb:11.8.9
         env:
           MARIADB_ROOT_PASSWORD: root_source_pass
           MARIADB_DATABASE: u480021566_kpinvest_bd
@@ -76,15 +77,17 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Initialize Database Schemas
         run: |
-          docker run --rm --network host -v ${{ github.workspace }}:/workspace mariadb:11.4 \
+          docker run --rm --network host -v ${{ github.workspace }}:/workspace mariadb:11.8.9 \
             mariadb -h 127.0.0.1 -P 13306 -u root -proot_source_pass \
-            -e "source /workspace/docker/source-init/01_source_schema.sql; source /workspace/docker/source-init/02_synthetic_seed.sql;"
+            -e "source /workspace/docker/source-init/01_source_schema.sql; source /workspace/docker/source-init/02_synthetic_seed.sql; source /workspace/sql/contracts/crm_sync_ack_batch_v2.sql;"
 
           docker run --rm --network host -v ${{ github.workspace }}:/workspace mysql:8.0 \
             mysql -h 127.0.0.1 -P 23306 -u root -proot_target_pass \
@@ -96,7 +99,7 @@ jobs:
       - name: Initialize isolated fault laboratory
         run: |
           sed 's/USE `u480021566_kpinvest_bd`;/USE `u480021566_prueba`;/' docker/source-init/01_source_schema.sql > /tmp/lab.sql
-          docker run --rm --network host -v /tmp:/lab mariadb:11.4 mariadb -h 127.0.0.1 -P 13306 -u root -proot_source_pass -e "source /lab/lab.sql; CREATE USER 'kp_lab'@'%' IDENTIFIED BY 'lab_fixture_only'; GRANT SELECT, INSERT, UPDATE, DELETE, EXECUTE ON u480021566_prueba.* TO 'kp_lab'@'%';"
+          docker run --rm --network host -v /tmp:/lab -v ${{ github.workspace }}:/workspace mariadb:11.8.9 mariadb -h 127.0.0.1 -P 13306 -u root -proot_source_pass -e "source /lab/lab.sql; source /workspace/sql/contracts/crm_sync_ack_batch_v2.sql; CREATE USER 'kp_lab'@'%' IDENTIFIED BY 'lab_fixture_only'; GRANT SELECT, INSERT, UPDATE, DELETE, EXECUTE ON u480021566_prueba.* TO 'kp_lab'@'%';"
 
       - name: Run Integration Tests
         env:
@@ -110,6 +113,17 @@ jobs:
           KP_SYNC_SOURCE_URL: "mysql://kp_sync_source:source_secret_pass@127.0.0.1:13306/u480021566_kpinvest_bd"
           KP_SYNC_TARGET_URL: "mysql://kp_sync_target:target_secret_pass@127.0.0.1:23306/kp_crm_replica"
         run: cargo test --features test-fault-injection --test integration_tests -- --test-threads=1 --nocapture
+
+      - name: Benchmark baseline and optimized release with network latency
+        run: bash scripts/benchmark_opt01.sh
+
+      - name: Upload reproducible benchmark measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-opt-01-benchmark-results
+          path: target/opt01-results/
+          retention-days: 30
 
   build-linux-binary:
     name: Build Linux Release Binary

@@ -305,9 +305,9 @@ async fn bug01_controlled_error_closes_run_and_releases_lock() {
 }
 
 #[cfg(feature = "test-fault-injection")]
-mod faults {
+pub(crate) mod faults {
     use super::*;
-    async fn lab() -> (AppConfig, DbPools) {
+    pub(crate) async fn lab() -> (AppConfig, DbPools) {
         let mut c = AppConfig::load().unwrap();
         c.environment = "integration_test".into();
         c.source_url = "mysql://kp_lab:lab_fixture_only@127.0.0.1:13306/u480021566_prueba".into();
@@ -354,7 +354,7 @@ mod faults {
         }
         let (c, p) = lab().await;
         let result = SyncEngine::new(p.source, p.target, c)
-            .run_incremental_sync(&[], 1, 30, false, false)
+            .run_incremental_sync(&[], 500, 30, false, false)
             .await;
         assert!(result.is_err());
     }
