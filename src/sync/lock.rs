@@ -239,12 +239,10 @@ impl DistributedSyncLock {
 
 impl Drop for DistributedSyncLock {
     fn drop(&mut self) {
-        if self.is_acquired {
-            if let Some(conn) = self.conn.take() {
-                // Desconectar del pool para cerrar el socket TCP de inmediato, garantizando
-                // que el servidor MySQL libere automáticamente el advisory lock adquirido.
-                conn.detach();
-            }
+        if let Some(conn) = self.conn.take() {
+            // Verification errors can clear is_acquired without proving that
+            // the server released the lock. Never recycle this connection.
+            conn.detach();
         }
     }
 }
