@@ -327,7 +327,7 @@ impl BatchProcessor {
         let violations: i64 =
             sqlx::Row::try_get(&row, "violations").map_err(|e| DatabaseError::QueryFailed {
                 target: format!("{}.referential_validation.decode", schema),
-                source: e.into(),
+                source: e,
             })?;
         if violations != 0 {
             return Err(crate::error::SyncError::IntegrityValidationFailed(format!(
