@@ -60,6 +60,10 @@ impl SyncEngine {
             "Iniciando motor de sincronización incremental V3..."
         );
 
+        // Lab authorization must precede even lock/audit writes.
+        let authorized =
+            crate::sync::fault::authorize_lab(&self.config, &self.source_pool, &self.target_pool)
+                .await?;
         // 1. Adquirir bloqueo exclusivo de sincronización con conexión dedicada
         let lock_name = DistributedSyncLock::generate_lock_name(
             &self.config.source_db_name,
@@ -80,12 +84,8 @@ impl SyncEngine {
             ..Default::default()
         };
         let mut run_started = false;
-        let authorized =
-            crate::sync::fault::authorize_lab(&self.config, &self.source_pool, &self.target_pool)
-                .await;
         let outcome: Result<()> = crate::sync::fault::LAB_AUTHORIZED.scope(
-            authorized.as_ref().copied().unwrap_or(false), async {
-        authorized?;
+            authorized, async {
         // 2. Registrar inicio de ejecución en tabla de auditoría crm_sync_runs
         if !is_dry_run {
             AuditLogger::recover_abandoned_runs(&self.target_pool, &self.config.control_db, &self.config.source_db_name).await?;
