@@ -83,7 +83,10 @@ impl BatchProcessor {
             )
             .await?
             {
-                planned.push((record.clone(), table, CdcAction::NoOp, None));
+                // This revision was persisted in a previous committed run.
+                // It is an ACK recovery, not a new NoOp: never overwrite the
+                // original action/run/timestamp in crm_sync_cdc_revisions.
+                planned.push((record.clone(), table, CdcAction::NoOp, None, true));
                 continue;
             }
             let target = DatabaseService::fetch_target_row_by_pk(
@@ -107,9 +110,9 @@ impl BatchProcessor {
                 (Some(_), Some(_)) | (None, None) => CdcAction::NoOp,
                 (None, Some(_)) => CdcAction::Delete,
             };
-            planned.push((record.clone(), table, action, target));
+            planned.push((record.clone(), table, action, target, false));
         }
-        planned.sort_by_key(|(_, table, action, _)| {
+        planned.sort_by_key(|(_, table, action, _, _)| {
             let order = table.dependency_order();
             match action {
                 CdcAction::Delete => 100 - order,
@@ -117,7 +120,7 @@ impl BatchProcessor {
             }
         });
 
-        for (record, table, action, target_row_opt) in planned {
+        for (record, table, action, target_row_opt, already_applied) in planned {
             // Fila correspondiente leída en el snapshot consistente de origen
             let source_row_opt = snapshot
                 .source_rows
@@ -129,16 +132,18 @@ impl BatchProcessor {
                         // NoOp is a real consumed revision: persist it so ACK
                         // recovery remains auditable and idempotent.  It never
                         // writes crm_sync_cambios nor enqueues a report.
-                        AuditLogger::log_cdc_revision(
-                            transaction,
-                            control_db,
-                            origen,
-                            &snapshot.state.epoch,
-                            &record,
-                            CdcAction::NoOp,
-                            run_id,
-                        )
-                        .await?;
+                        if !already_applied {
+                            AuditLogger::log_cdc_revision(
+                                transaction,
+                                control_db,
+                                origen,
+                                &snapshot.state.epoch,
+                                &record,
+                                CdcAction::NoOp,
+                                run_id,
+                            )
+                            .await?;
+                        }
                     }
                     result.no_ops += 1;
                     result.confirmed_revisions.push(record.clone());
@@ -148,6 +153,18 @@ impl BatchProcessor {
                     let alcance_ant = target_row_opt.as_ref().map(|r| r.extract_scope());
 
                     if let Some(ref mut transaction) = tx {
+                        // MariaDB's FK action has already made the current
+                        // source assignment NULL.  Use the destination's
+                        // pre-delete references to propagate exactly that
+                        // state in SQL, without collecting an arbitrary
+                        // number of child IDs or ACKing their dirty records.
+                        Self::propagate_parent_delete(
+                            transaction,
+                            target_schema,
+                            table,
+                            record.fila_id,
+                        )
+                        .await?;
                         // Ejecutar DELETE en réplica
                         Self::apply_delete(transaction, target_schema, table, record.fila_id)
                             .await?;
@@ -307,13 +324,55 @@ impl BatchProcessor {
                 source: e,
             }
         })?;
-        let violations: i64 = sqlx::Row::try_get(&row, "violations").unwrap_or(0);
+        let violations: i64 =
+            sqlx::Row::try_get(&row, "violations").map_err(|e| DatabaseError::QueryFailed {
+                target: format!("{}.referential_validation.decode", schema),
+                source: e.into(),
+            })?;
         if violations != 0 {
             return Err(crate::error::SyncError::IntegrityValidationFailed(format!(
                 "{} referencias huérfanas antes de COMMIT",
                 violations
             ))
             .into());
+        }
+        Ok(())
+    }
+
+    /// Applies the source `ON DELETE SET NULL` semantics to precisely the
+    /// assignments that still reference a parent in the replica. SQL performs
+    /// this in-place, so a parent with millions of dependents has bounded Rust
+    /// memory use and cannot starve behind a 2,000-row page cap.  Child CDC
+    /// revisions remain queued and are ACKed only when their own revision is
+    /// durably audited later.
+    async fn propagate_parent_delete<'a>(
+        tx: &mut Transaction<'a, MySql>,
+        schema: &str,
+        parent: CrmTable,
+        parent_id: u64,
+    ) -> Result<()> {
+        let columns: &[&str] = match parent {
+            CrmTable::ClientesCuentas => &["cliente_cuenta_id"],
+            CrmTable::Users => &[
+                "solicitante_user_id",
+                "asesor_destino_user_id",
+                "aprobado_por_user_id",
+            ],
+            _ => return Ok(()),
+        };
+        for column in columns {
+            let sql = format!(
+                "UPDATE `{}`.`asignar_clientes` SET `{}` = NULL WHERE `{}` = ?",
+                schema, column, column
+            );
+            sqlx::query(&sql)
+                .bind(parent_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("{}.asignar_clientes ON DELETE SET NULL", schema),
+                    source: e,
+                })?;
         }
         Ok(())
     }

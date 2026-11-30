@@ -9,10 +9,6 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use sqlx::{MySqlPool, Row};
 use std::collections::HashMap;
 
-/// A dependency expansion is deliberately bounded.  A full dirty queue is never
-/// read into memory just because a parent was deleted.
-const MAX_DELETE_DEPENDENCY_RECORDS: usize = 2_000;
-
 pub struct MariaDbDirtyTableReader {
     pool: MySqlPool,
     dirty_table_name: String,
@@ -330,63 +326,6 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
                             fecha_utc,
                         });
                     }
-                }
-            }
-        }
-
-        // ON DELETE SET NULL has lost the old parent value by the time it is
-        // observed.  The source triggers enqueue the affected assignments, so
-        // include a bounded slice of those real revisions whenever a parent in
-        // the page no longer exists.  They are applied before the delete.
-        let has_parent_delete = records.iter().any(|r| {
-            matches!(r.tabla.as_str(), "users" | "clientes_cuentas")
-                && !source_rows.contains_key(&(r.tabla.clone(), r.fila_id))
-        });
-        if has_parent_delete {
-            let sql = format!("SELECT tabla, fila_id, revision, fecha_utc FROM `{}` WHERE tabla = 'asignar_clientes' ORDER BY fecha_utc, fila_id LIMIT {}", self.dirty_table_name, MAX_DELETE_DEPENDENCY_RECORDS);
-            for row in sqlx::query(&sql)
-                .fetch_all(&mut *conn)
-                .await
-                .map_err(|e| CdcError::ReadFailed(e.to_string()))?
-            {
-                let fila_id: u64 = row.try_get("fila_id").unwrap_or(0);
-                let revision = DatabaseService::decode_str_or_bytes(&row, "revision");
-                if records
-                    .iter()
-                    .any(|r| r.tabla == "asignar_clientes" && r.fila_id == fila_id)
-                {
-                    continue;
-                }
-                let fecha_utc = row
-                    .try_get::<NaiveDateTime, _>("fecha_utc")
-                    .map(|v| DateTime::<Utc>::from_naive_utc_and_offset(v, Utc))
-                    .unwrap_or_else(|_| Utc::now());
-                records.push(CdcRecord {
-                    tabla: "asignar_clientes".into(),
-                    fila_id,
-                    revision,
-                    fecha_utc,
-                });
-                let cols = CrmTable::AsignarClientes
-                    .pilot_columns()
-                    .iter()
-                    .map(|c| format!("`{}`", c))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let sql = format!("SELECT {} FROM `asignar_clientes` WHERE id = ?", cols);
-                if let Some(source) = sqlx::query(&sql)
-                    .bind(fila_id)
-                    .fetch_optional(&mut *conn)
-                    .await
-                    .map_err(|e| CdcError::ReadFailed(e.to_string()))?
-                {
-                    source_rows.insert(
-                        ("asignar_clientes".into(), fila_id),
-                        DatabaseService::row_to_database_row(
-                            &source,
-                            CrmTable::AsignarClientes.pilot_columns(),
-                        ),
-                    );
                 }
             }
         }

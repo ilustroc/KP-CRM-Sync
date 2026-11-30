@@ -190,9 +190,7 @@ impl AuditLogger {
              (origen, epoch, tabla, fila_id, revision, accion, applied_run_id, source_ts_utc, applied_at_utc, confirmed_to_source, ack_status) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6), 0, 'pending') \
              ON DUPLICATE KEY UPDATE \
-                 applied_run_id = VALUES(applied_run_id), \
-                 accion = VALUES(accion), \
-                 applied_at_utc = VALUES(applied_at_utc)",
+                 revision = revision",
             control_db
         );
 

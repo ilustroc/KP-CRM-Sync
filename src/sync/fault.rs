@@ -11,6 +11,12 @@ pub enum FaultPoint {
 pub fn interrupt_if_requested(point: FaultPoint) -> crate::error::Result<()> {
     #[cfg(feature = "test-fault-injection")]
     {
+        // A lab binary still refuses activation unless the process explicitly
+        // declares the isolated integration-test environment.  Pilot and
+        // production deployments cannot enable a fault point accidentally.
+        if std::env::var("KP_SYNC_ENVIRONMENT").ok().as_deref() != Some("integration_test") {
+            return Ok(());
+        }
         let wanted = match point {
             FaultPoint::BeforeTargetCommit => "before_target_commit",
             FaultPoint::AfterTargetCommitBeforeAck => "after_target_commit_before_ack",

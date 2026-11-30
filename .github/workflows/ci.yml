@@ -99,6 +99,13 @@ jobs:
           KP_SYNC_TARGET_URL: "mysql://kp_sync_target:target_secret_pass@127.0.0.1:23306/kp_crm_replica"
         run: cargo test --test integration_tests -- --test-threads=1
 
+      - name: Run fault-injection integration tests
+        env:
+          KP_SYNC_ENVIRONMENT: "integration_test"
+          KP_SYNC_SOURCE_URL: "mysql://kp_sync_source:source_secret_pass@127.0.0.1:13306/u480021566_kpinvest_bd"
+          KP_SYNC_TARGET_URL: "mysql://kp_sync_target:target_secret_pass@127.0.0.1:23306/kp_crm_replica"
+        run: cargo test --features test-fault-injection --test integration_tests -- --test-threads=1
+
   build-linux-binary:
     name: Build Linux Release Binary
     runs-on: ubuntu-24.04
@@ -131,4 +138,21 @@ jobs:
           path: |
             target/x86_64-unknown-linux-gnu/release/kp-crm-sync
             target/x86_64-unknown-linux-gnu/release/kp-crm-sync.sha256
+          retention-days: 7
+
+      - name: Build fault-test laboratory binary
+        run: cargo build --release --features test-fault-injection --target x86_64-unknown-linux-gnu
+
+      - name: Generate fault-test checksum
+        run: |
+          cd target/x86_64-unknown-linux-gnu/release
+          sha256sum kp-crm-sync > kp-crm-sync-fault-test.sha256
+
+      - name: Upload fault-test laboratory artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kp-crm-sync-linux-x86_64-fault-test
+          path: |
+            target/x86_64-unknown-linux-gnu/release/kp-crm-sync
+            target/x86_64-unknown-linux-gnu/release/kp-crm-sync-fault-test.sha256
           retention-days: 7

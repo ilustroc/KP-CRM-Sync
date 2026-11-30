@@ -1443,3 +1443,118 @@ async fn test_distributed_sync_lock_source_isolation_different_targets() {
         .expect("Lock 2 debe verificar propiedad activa");
     lock2.release().await.expect("Lock 2 debe liberar");
 }
+
+#[tokio::test]
+async fn test_hostinger_contract_preserves_null_name_and_wide_text_fields() {
+    let pools = setup_pools().await;
+    let config = AppConfig::load().unwrap();
+    let numdoc = "123456789012345678901234567890";
+    let motivo = "m".repeat(512);
+
+    let inserted = sqlx::query(
+        "INSERT INTO asignar_clientes (numdoc, operacion, name, motivo, estado, origen) VALUES (?, 'OP-CONTRACT', NULL, ?, 'aprobada', 'carga_masiva')",
+    )
+    .bind(numdoc)
+    .bind(&motivo)
+    .execute(&pools.source)
+    .await
+    .unwrap();
+    let id = inserted.last_insert_id();
+
+    SyncEngine::new(pools.source.clone(), pools.target.clone(), config)
+        .run_incremental_sync(&[CrmTable::AsignarClientes], 1, 30, false, false)
+        .await
+        .unwrap();
+
+    let row = sqlx::query("SELECT numdoc, name, motivo, estado, origen FROM kp_crm_replica_v3_test.asignar_clientes WHERE id = ?")
+        .bind(id)
+        .fetch_one(&pools.target)
+        .await
+        .unwrap();
+    assert_eq!(row.get::<String, _>("numdoc"), numdoc);
+    assert_eq!(row.get::<Option<String>, _>("name"), None);
+    assert_eq!(row.get::<Option<String>, _>("motivo"), Some(motivo));
+    assert_eq!(row.get::<String, _>("estado"), "aprobada");
+    assert_eq!(row.get::<String, _>("origen"), "carga_masiva");
+
+    let _ = sqlx::query("DELETE FROM asignar_clientes WHERE id = ?")
+        .bind(id)
+        .execute(&pools.source)
+        .await;
+    let _ = sqlx::query("DELETE FROM kp_crm_replica_v3_test.asignar_clientes WHERE id = ?")
+        .bind(id)
+        .execute(&pools.target)
+        .await;
+}
+
+#[tokio::test]
+async fn test_parent_delete_nullifies_all_destination_dependents_without_page_cap() {
+    let pools = setup_pools().await;
+    let config = AppConfig::load().unwrap();
+    let account = sqlx::query(
+        "INSERT INTO clientes_cuentas (numdoc, operacion) VALUES ('DEP-PARENT', 'DEP-PARENT')",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap()
+    .last_insert_id();
+    let assignment = sqlx::query("INSERT INTO asignar_clientes (numdoc, operacion, cliente_cuenta_id, name) VALUES ('DEP-CHILD', 'DEP-CHILD', ?, NULL)")
+        .bind(account).execute(&pools.source).await.unwrap().last_insert_id();
+    let engine = SyncEngine::new(pools.source.clone(), pools.target.clone(), config);
+    engine
+        .run_incremental_sync(
+            &[CrmTable::ClientesCuentas, CrmTable::AsignarClientes],
+            1,
+            30,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+    // Extra target-only dependents model a parent whose dirty child revisions
+    // lie beyond any CDC page. The SQL propagation must handle all of them
+    // without ACKing fabricated child records.
+    for id in 9_000_000_u64..9_002_005_u64 {
+        sqlx::query("INSERT INTO kp_crm_replica_v3_test.asignar_clientes (id, numdoc, operacion, cliente_cuenta_id, name, estado, origen) VALUES (?, ?, ?, ?, NULL, 'aprobada', 'carga_masiva')")
+            .bind(id).bind(format!("N{id}")).bind(format!("O{id}")).bind(account).execute(&pools.target).await.unwrap();
+    }
+    sqlx::query("DELETE FROM clientes_cuentas WHERE id = ?")
+        .bind(account)
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    engine
+        .run_incremental_sync(
+            &[CrmTable::ClientesCuentas, CrmTable::AsignarClientes],
+            1,
+            30,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let orphan_count: i64 = sqlx::query("SELECT COUNT(*) AS cnt FROM kp_crm_replica_v3_test.asignar_clientes WHERE cliente_cuenta_id = ?")
+        .bind(account).fetch_one(&pools.target).await.unwrap().get("cnt");
+    assert_eq!(
+        orphan_count, 0,
+        "cada commit debe eliminar referencias al padre borrado"
+    );
+    let child_ref: Option<u64> = sqlx::query(
+        "SELECT cliente_cuenta_id FROM kp_crm_replica_v3_test.asignar_clientes WHERE id = ?",
+    )
+    .bind(assignment)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get("cliente_cuenta_id");
+    assert_eq!(child_ref, None);
+    let _ = sqlx::query("DELETE FROM asignar_clientes WHERE id = ?")
+        .bind(assignment)
+        .execute(&pools.source)
+        .await;
+    let _ = sqlx::query("DELETE FROM kp_crm_replica_v3_test.asignar_clientes WHERE id >= 9000000")
+        .execute(&pools.target)
+        .await;
+}
