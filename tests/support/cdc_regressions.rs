@@ -375,7 +375,7 @@ mod faults {
             .unwrap()
             .last_insert_id();
         let rev: String = sqlx::query(
-            "SELECT revision FROM crm_sync_dirty WHERE tabla='clientes_cuentas' AND fila_id=?",
+            "SELECT CONVERT(revision USING utf8mb4) FROM crm_sync_dirty WHERE tabla='clientes_cuentas' AND fila_id=?",
         )
         .bind(id)
         .fetch_one(&p.source)

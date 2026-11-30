@@ -145,13 +145,13 @@ impl SyncEngine {
         // Si la ejecución anterior hizo COMMIT en réplica pero cayó antes del ACK en MariaDB,
         // reintentamos ACK de forma segura y diagnosticamos rechazos.
         if !is_dry_run {
-            if let Ok(unconfirmed) = AuditLogger::get_unconfirmed_revisions(
+            let unconfirmed = AuditLogger::get_unconfirmed_revisions(
                 &self.target_pool,
                 &self.config.control_db,
                 &self.config.source_db_name,
                 &source_state.epoch,
             )
-            .await
+            .await?;
             {
                 if !unconfirmed.is_empty() {
                     tracing::info!(
@@ -562,6 +562,14 @@ impl SyncEngine {
         summary.duracion_ms = start_time.elapsed().as_millis();
         // Every controlled exit, including ?, passes through this finalizer.
         let mut outcome = outcome;
+        if !is_dry_run {
+            if let Err(e) = sync_lock.release().await {
+                tracing::error!(run_id = %run_id, error = %e, "Lock release failed");
+                if outcome.is_ok() {
+                    outcome = Err(e);
+                }
+            }
+        }
         if run_started {
             let error = outcome.as_ref().err().map(ToString::to_string);
             if let Err(e) = AuditLogger::finish_run(
@@ -580,14 +588,6 @@ impl SyncEngine {
             .await
             {
                 tracing::error!(run_id = %run_id, error = %e, original_error = ?error, "Run finalization failed");
-                if outcome.is_ok() {
-                    outcome = Err(e);
-                }
-            }
-        }
-        if !is_dry_run {
-            if let Err(e) = sync_lock.release().await {
-                tracing::error!(run_id = %run_id, error = %e, "Lock release failed");
                 if outcome.is_ok() {
                     outcome = Err(e);
                 }
