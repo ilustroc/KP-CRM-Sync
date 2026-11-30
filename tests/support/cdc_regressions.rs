@@ -80,16 +80,24 @@ async fn apply(
 async fn int01_child_revision_precedes_parent_batch_one_observer() {
     let p = setup_pools().await;
     let c = AppConfig::load().unwrap();
+    let id = sqlx::query("INSERT INTO asignar_clientes (numdoc,operacion,cliente_cuenta_id) VALUES ('INT01','INT01',NULL)")
+        .execute(&p.source).await.unwrap().last_insert_id();
+    apply(&p, &c, Uuid::new_v4(), 1).await;
     let account = sqlx::query("INSERT INTO clientes_cuentas (numdoc) VALUES ('INT01')")
         .execute(&p.source)
         .await
         .unwrap()
         .last_insert_id();
-    let id = sqlx::query("INSERT INTO asignar_clientes (numdoc, operacion, cliente_cuenta_id) VALUES ('INT01','INT01',?)")
-        .bind(account).execute(&p.source).await.unwrap().last_insert_id();
+    sqlx::query("UPDATE asignar_clientes SET cliente_cuenta_id=? WHERE id=?")
+        .bind(account)
+        .bind(id)
+        .execute(&p.source)
+        .await
+        .unwrap();
     sqlx::query("UPDATE crm_sync_dirty SET fecha_utc='2000-01-01' WHERE tabla='asignar_clientes' AND fila_id=?").bind(id).execute(&p.source).await.unwrap();
     let result = apply(&p, &c, Uuid::new_v4(), 1).await;
-    assert_eq!(result.inserts, 2);
+    assert_eq!(result.inserts, 1);
+    assert_eq!(result.updates, 1);
     let row = sqlx::query(
         "SELECT cliente_cuenta_id FROM kp_crm_replica_v3_test.asignar_clientes WHERE id=?",
     )
