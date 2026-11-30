@@ -135,11 +135,20 @@ async fn isolated_incremental_benchmark() {
         .find(|s| s.starts_with("VmHWM:"))
         .unwrap_or("unavailable")
         .to_string();
+    let details: serde_json::Value = sqlx::query(&format!(
+        "SELECT detalles_json FROM {}.crm_sync_runs WHERE run_id=?",
+        c.control_db
+    ))
+    .bind(summary.run_id.to_string())
+    .fetch_one(&fixture.target)
+    .await
+    .unwrap()
+    .get(0);
     println!(
         "BENCH_JSON {}",
         serde_json::json!({"variant":std::env::var("KP_BENCH_VARIANT").unwrap(),
         "changes":n,"latency_ms":std::env::var("KP_BENCH_LATENCY_MS").unwrap(),
-        "elapsed_us":elapsed,"probe_us":probe_us,"peak_process_rss":rss,
+        "elapsed_us":elapsed,"probe_us":probe_us,"peak_process_rss":rss,"stages":details.get("stages"),
         "batch_size":500,"workload":"insert_clientes_cuentas","run_id":summary.run_id.to_string()})
     );
 }

@@ -16,7 +16,7 @@ main: BEGIN
     DECLARE v_active TINYINT;
     DECLARE v_status VARCHAR(32);
     DECLARE items CURSOR FOR SELECT idx, tabla, fila_id, revision
-        FROM _kp_ack_v2 ORDER BY tabla, fila_id;
+        FROM _kp_ack_v2 ORDER BY tabla, fila_id, revision;
     DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_done = TRUE;
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
@@ -41,10 +41,12 @@ main: BEGIN
     -- never truncate an identity into a different valid dirty key.
     IF EXISTS (
         SELECT 1 FROM JSON_TABLE(p_items, '$[*]' COLUMNS (
+            idx FOR ORDINALITY,
             tabla LONGTEXT PATH '$.tabla' ERROR ON EMPTY ERROR ON ERROR,
             fila_id LONGTEXT PATH '$.fila_id' ERROR ON EMPTY ERROR ON ERROR,
             revision LONGTEXT PATH '$.revision' ERROR ON EMPTY ERROR ON ERROR
         )) j WHERE tabla IS NULL OR BINARY tabla NOT IN ('users','clientes_cuentas','asignar_clientes')
+           OR JSON_TYPE(JSON_EXTRACT(p_items,CONCAT('$[',idx-1,'].fila_id'))) <> 'STRING'
            OR fila_id IS NULL OR fila_id NOT REGEXP '^[1-9][0-9]{0,19}$'
            OR (CHAR_LENGTH(fila_id)=20 AND BINARY fila_id > BINARY '18446744073709551615')
            OR revision IS NULL OR CHAR_LENGTH(revision) <> 36
@@ -86,14 +88,14 @@ main: BEGIN
             BEGIN
                 DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_current=NULL;
                 SELECT revision INTO v_current FROM crm_sync_dirty
-                  WHERE tabla=v_table AND fila_id=v_id FOR UPDATE;
+                  WHERE tabla=v_table AND BINARY tabla=BINARY v_table AND fila_id=v_id FOR UPDATE;
             END;
             IF v_current IS NULL THEN
                 SET v_status='already_absent';
             ELSEIF BINARY v_current <> BINARY v_revision THEN
                 SET v_status='superseded';
             ELSE
-                DELETE FROM crm_sync_dirty WHERE tabla=v_table AND fila_id=v_id
+                DELETE FROM crm_sync_dirty WHERE tabla=v_table AND BINARY tabla=BINARY v_table AND fila_id=v_id
                     AND BINARY revision=BINARY v_revision;
                 IF ROW_COUNT() <> 1 THEN
                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'ACK v2 exact delete failed';

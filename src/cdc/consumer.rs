@@ -48,15 +48,30 @@ impl MariaDbDirtyTableReader {
         let mut items = Vec::with_capacity(rows.len());
         for row in rows {
             let decode = |e: sqlx::Error| CdcError::AckFailed(format!("ACK v2 decode: {e}"));
+            // SQLx 0.8/MariaDB prepared CALL has no name map at PREPARE time.
+            // Validate actual EXECUTE column metadata, then decode by ordinal.
+            let expected = [
+                "contract_version",
+                "idx",
+                "epoch",
+                "tabla",
+                "fila_id",
+                "revision",
+                "status",
+                "current_revision",
+            ];
+            if !row.columns().iter().map(sqlx::Column::name).eq(expected) {
+                return Err(CdcError::AckFailed("Unexpected ACK v2 result schema".into()).into());
+            }
             items.push(AckBatchItem {
-                contract_version: row.try_get::<i32, _>("contract_version").map_err(decode)? as u32,
-                idx: row.try_get::<i32, _>("idx").map_err(decode)? as usize,
-                epoch: row.try_get("epoch").map_err(decode)?,
-                tabla: row.try_get("tabla").map_err(decode)?,
-                fila_id: row.try_get("fila_id").map_err(decode)?,
-                revision: row.try_get("revision").map_err(decode)?,
-                status: row.try_get("status").map_err(decode)?,
-                current_revision: row.try_get("current_revision").map_err(decode)?,
+                contract_version: row.try_get::<i32, _>(0).map_err(decode)? as u32,
+                idx: row.try_get::<i32, _>(1).map_err(decode)? as usize,
+                epoch: row.try_get(2).map_err(decode)?,
+                tabla: row.try_get(3).map_err(decode)?,
+                fila_id: row.try_get(4).map_err(decode)?,
+                revision: row.try_get(5).map_err(decode)?,
+                status: row.try_get(6).map_err(decode)?,
+                current_revision: row.try_get(7).map_err(decode)?,
             });
         }
         validate_response(epoch, records, &items)
@@ -129,13 +144,15 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
                 source: e,
             })?;
 
-        let setup_timing = crate::metrics::collector::StageTimer::start("source_snapshot", 3);
+        let setup_timing = crate::metrics::collector::StageTimer::start("source_snapshot", 1);
         // 1. Configurar snapshot consistente de solo lectura
         sqlx::query("SET SESSION time_zone = '+00:00'")
             .execute(&mut *conn)
             .await
             .map_err(|e| CdcError::ReadFailed(format!("Error estableciendo time_zone: {}", e)))?;
 
+        drop(setup_timing);
+        let isolation_timing = crate::metrics::collector::StageTimer::start("source_snapshot", 1);
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             .execute(&mut *conn)
             .await
@@ -143,12 +160,16 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
                 CdcError::ReadFailed(format!("Error configurando nivel de aislamiento: {}", e))
             })?;
 
-        sqlx::query("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-            .execute(&mut *conn)
-            .await
-            .map_err(|e| {
-                CdcError::ReadFailed(format!("Error iniciando consistent snapshot: {}", e))
-            })?;
+        drop(isolation_timing);
+        let setup_timing = crate::metrics::collector::StageTimer::start("source_snapshot", 1);
+        // SQLx owns rollback on every early error; never return an open raw
+        // snapshot transaction to the connection pool.
+        let mut snapshot_tx = sqlx::Connection::begin_with(
+            &mut *conn,
+            "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
+        )
+        .await
+        .map_err(|e| CdcError::ReadFailed(format!("Error iniciando consistent snapshot: {}", e)))?;
 
         drop(setup_timing);
         let state_timing = crate::metrics::collector::StageTimer::start("source_snapshot", 1);
@@ -158,7 +179,7 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
             self.state_table_name
         );
         let state_row = sqlx::query(&state_query)
-            .fetch_optional(&mut *conn)
+            .fetch_optional(&mut *snapshot_tx)
             .await
             .map_err(|e| {
                 CdcError::ReadFailed(format!("Error consultando crm_sync_state: {}", e))
@@ -174,7 +195,6 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
                 }
             }
             None => {
-                let _ = sqlx::query("COMMIT").execute(&mut *conn).await;
                 return Err(CdcError::StateMissing.into());
             }
         };
@@ -191,7 +211,7 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
         );
 
         let dirty_rows = sqlx::query(&dirty_query)
-            .fetch_all(&mut *conn)
+            .fetch_all(&mut *snapshot_tx)
             .await
             .map_err(|e| {
                 CdcError::ReadFailed(format!("Error consultando crm_sync_dirty: {}", e))
@@ -270,7 +290,7 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
                     query = query.bind(*id);
                 }
 
-                let bus_rows = query.fetch_all(&mut *conn).await.map_err(|e| {
+                let bus_rows = query.fetch_all(&mut *snapshot_tx).await.map_err(|e| {
                     CdcError::ReadFailed(format!(
                         "Error leyendo proyección de '{}' en snapshot: {}",
                         table_name, e
@@ -343,7 +363,7 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
                     q = q.bind(*id);
                 }
                 for row in q
-                    .fetch_all(&mut *conn)
+                    .fetch_all(&mut *snapshot_tx)
                     .await
                     .map_err(|e| CdcError::ReadFailed(e.to_string()))?
                 {
@@ -372,7 +392,7 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
                     query = query.bind(*id);
                 }
                 for row in query
-                    .fetch_all(&mut *conn)
+                    .fetch_all(&mut *snapshot_tx)
                     .await
                     .map_err(|e| CdcError::ReadFailed(e.to_string()))?
                 {
@@ -397,8 +417,8 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
 
         let _commit_timing = crate::metrics::collector::StageTimer::start("source_snapshot", 1);
         // 5. Cerrar la transacción corta de origen
-        sqlx::query("COMMIT")
-            .execute(&mut *conn)
+        snapshot_tx
+            .commit()
             .await
             .map_err(|e| CdcError::ReadFailed(format!("Error cerrando snapshot COMMIT: {}", e)))?;
 
