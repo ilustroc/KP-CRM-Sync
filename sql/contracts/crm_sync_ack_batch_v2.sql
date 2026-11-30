@@ -70,6 +70,9 @@ main: BEGIN
         revision LONGTEXT PATH '$.revision'
     )) j;
 
+    -- ACK compares current locked identities, not the business-read snapshot.
+    -- State stays locked across the whole batch even at READ COMMITTED.
+    SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
     START TRANSACTION;
     SET v_owns_tx=TRUE;
     SET v_epoch=NULL, v_active=0;

@@ -95,11 +95,15 @@ Returned row set, sent only after the source transaction COMMIT:
 | status | confirmed / superseded / already_absent / pending_epoch_check |
 | current_revision | matching revision for confirmed, observed different revision for superseded, NULL otherwise |
 
-The procedure holds a shared lock on the state row until COMMIT and locks dirty keys
-in table/row order. Epoch/inactive mismatch deletes nothing. An exact matching row
+The procedure uses READ COMMITTED, holds a shared lock on the state row until COMMIT
+and locks current dirty keys in table/row/revision order. Business snapshot reads
+continue to use REPEATABLE READ. Epoch/inactive mismatch deletes nothing. An exact matching row
 is deleted by the **procedure**, never by the consumer. A different current revision
 is retained and reported as superseded. Missing keys are already_absent. SQL errors
-roll back the entire source transaction and are retriable, including deadlocks.
+roll back the entire source transaction. The consumer retries server errors 1020
+(concurrently replaced record), 1205 (lock wait) and 1213 (deadlock) at most three
+calls with 25/50 ms backoff; each attempt is counted. Other errors and ambiguous
+network loss close the run and leave persistent recovery for the next execution.
 This is not a distributed transaction: lost replies remain ambiguous and are resolved
 by exact idempotent retry. Temporary state is connection-local and bounded to 500.
 

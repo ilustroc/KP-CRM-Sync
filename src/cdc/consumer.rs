@@ -38,13 +38,36 @@ impl MariaDbDirtyTableReader {
                 .collect(),
         )
         .to_string();
-        let _timing = crate::metrics::collector::StageTimer::start("remote_ack", 1);
-        let rows = sqlx::query("CALL crm_sync_ack_batch_v2(?, ?)")
-            .bind(epoch)
-            .bind(payload)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| CdcError::AckFailed(format!("crm_sync_ack_batch_v2: {e}")))?;
+        let mut attempt = 0;
+        let rows = loop {
+            attempt += 1;
+            let timing = crate::metrics::collector::StageTimer::start("remote_ack", 1);
+            let result = sqlx::query("CALL crm_sync_ack_batch_v2(?, ?)")
+                .bind(epoch)
+                .bind(&payload)
+                .fetch_all(&self.pool)
+                .await;
+            drop(timing);
+            match result {
+                Ok(rows) => break rows,
+                Err(e) => {
+                    // The procedure rolls back the entire batch on SQL errors.
+                    // MariaDB can report 1020 when a locking read waits for a
+                    // concurrent REPLACE of dirty. Bound retries to three calls.
+                    let transient = e
+                        .as_database_error()
+                        .and_then(|d| d.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
+                        .is_some_and(|d| matches!(d.number(), 1020 | 1205 | 1213));
+                    if !transient || attempt >= 3 {
+                        return Err(
+                            CdcError::AckFailed(format!("crm_sync_ack_batch_v2: {e}")).into()
+                        );
+                    }
+                    tracing::warn!(attempt,error=%e,"Retrying rolled-back ACK batch");
+                    tokio::time::sleep(std::time::Duration::from_millis(25 * attempt)).await;
+                }
+            }
+        };
         let mut items = Vec::with_capacity(rows.len());
         for row in rows {
             let decode = |e: sqlx::Error| CdcError::AckFailed(format!("ACK v2 decode: {e}"));
