@@ -13,19 +13,19 @@ que la cuenta 5 se insertara en la réplica.
 La lectura continúa siendo paginada y usa un único snapshot `REPEATABLE READ`
 del origen. Dentro de ese snapshot el consumidor amplía la página con las
 revisiones pendientes reales de padres referidos por `asignar_clientes`.
-Para una eliminación de `users` o `clientes_cuentas`, incorpora de forma
-acotada (2.000 registros) las revisiones reales de `asignar_clientes` que los
-triggers de `ON DELETE SET NULL` dejaron pendientes. Las operaciones se
-ordenan padre→hijo para insert/update e hijo→padre para delete. Antes de cada
-commit se validan las cuatro referencias (`cliente_cuenta_id`, solicitante,
-asesor y aprobador); una violación revierte toda la transacción y no emite ACK.
+Para una eliminación de `users` o `clientes_cuentas`, usa las referencias
+existentes en destino para ejecutar el mismo `ON DELETE SET NULL` en SQL antes
+de borrar el padre. Esto cubre todas las referencias reales sin cargar IDs
+hijos en memoria ni confirmar sus revisiones; las revisiones CDC hijas siguen
+pendientes y se auditan/ACKean individualmente. Las operaciones se ordenan
+padre→hijo para insert/update e hijo→padre para delete. Antes de cada commit se
+validan las cuatro referencias (`cliente_cuenta_id`, solicitante, asesor y
+aprobador); una violación revierte toda la transacción y no emite ACK.
 
-El límite evita cargar una cola completa. Si una instalación necesita exceder
-el límite, el lote se detiene de forma segura, conserva las revisiones en
-origen y debe ejecutarse de nuevo después de drenar/reducir la cola; no existe
-un ACK parcial que pueda provocar un bucle de pérdida. El presupuesto temporal
-se evalúa entre commits, por lo que cada commit previo es válido y las páginas
-pendientes se conservan para la siguiente ejecución.
+La expansión de padres sigue limitada a las referencias de la página; la
+propagación de borrados se resuelve dentro de MySQL, con memoria Rust constante.
+El presupuesto temporal se evalúa entre commits, por lo que cada commit previo
+es válido y las páginas pendientes se conservan para la siguiente ejecución.
 
 ## ACK, NoOp y recuperación
 
