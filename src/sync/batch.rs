@@ -161,6 +161,8 @@ impl BatchProcessor {
                         Self::propagate_parent_delete(
                             transaction,
                             target_schema,
+                            control_db,
+                            run_id,
                             table,
                             record.fila_id,
                         )
@@ -348,6 +350,8 @@ impl BatchProcessor {
     async fn propagate_parent_delete<'a>(
         tx: &mut Transaction<'a, MySql>,
         schema: &str,
+        control_db: &str,
+        run_id: Uuid,
         parent: CrmTable,
         parent_id: u64,
     ) -> Result<()> {
@@ -361,8 +365,32 @@ impl BatchProcessor {
             _ => return Ok(()),
         };
         for column in columns {
+            // Audit from MySQL itself instead of materialising dependent IDs in
+            // Rust. `updated_at` is preserved explicitly: an FK SET NULL in
+            // the origin is not a business edit by the child and must not gain
+            // a synthetic timestamp in the replica.
+            let audit_sql = format!(
+                "INSERT INTO `{control}`.`crm_sync_cambios` (run_id, tabla, fila_id, accion, alcance_anterior, alcance_nuevo, fecha_utc) \
+                 SELECT ?, 'asignar_clientes', CAST(id AS CHAR), 'UPDATE', \
+                   JSON_OBJECT('id', id, 'numdoc', numdoc, 'operacion', operacion, '{column}', `{column}`), \
+                   JSON_OBJECT('id', id, 'numdoc', numdoc, 'operacion', operacion, '{column}', NULL), UTC_TIMESTAMP(6) \
+                 FROM `{schema}`.`asignar_clientes` WHERE `{column}` = ? \
+                 ON DUPLICATE KEY UPDATE alcance_nuevo = VALUES(alcance_nuevo), fecha_utc = VALUES(fecha_utc)",
+                control = control_db,
+                schema = schema,
+                column = column
+            );
+            sqlx::query(&audit_sql)
+                .bind(run_id.to_string())
+                .bind(parent_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("{}.crm_sync_cambios referential effect", control_db),
+                    source: e,
+                })?;
             let sql = format!(
-                "UPDATE `{}`.`asignar_clientes` SET `{}` = NULL WHERE `{}` = ?",
+                "UPDATE `{}`.`asignar_clientes` SET `{}` = NULL, `updated_at` = `updated_at` WHERE `{}` = ?",
                 schema, column, column
             );
             sqlx::query(&sql)
