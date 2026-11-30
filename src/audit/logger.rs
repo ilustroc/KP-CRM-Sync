@@ -40,12 +40,17 @@ impl AuditLogger {
     /// A process killed by OOM/SIGKILL cannot execute finish_run; this turns the
     /// next scheduled execution into the recovery point without touching a
     /// healthy overlapping run (the advisory lock still prevents overlap).
-    pub async fn recover_abandoned_runs(pool: &MySqlPool, control_db: &str) -> Result<u64> {
+    pub async fn recover_abandoned_runs(
+        pool: &MySqlPool,
+        control_db: &str,
+        source: &str,
+    ) -> Result<u64> {
         let sql = format!(
-            "UPDATE `{}`.`crm_sync_runs` SET estado='failed', finished_at_utc=UTC_TIMESTAMP(6), duracion_ms=TIMESTAMPDIFF(MICROSECOND, started_at_utc, UTC_TIMESTAMP(6))/1000, error_mensaje=COALESCE(error_mensaje, 'abandoned: stale running run recovered') WHERE estado='running' AND started_at_utc < UTC_TIMESTAMP(6) - INTERVAL 30 MINUTE",
+            "UPDATE `{}`.`crm_sync_runs` SET estado='failed', finished_at_utc=UTC_TIMESTAMP(6), duracion_ms=TIMESTAMPDIFF(MICROSECOND, started_at_utc, UTC_TIMESTAMP(6))/1000, error_mensaje=COALESCE(error_mensaje, 'abandoned: stale running run recovered') WHERE estado='running' AND modo='cdc' AND JSON_UNQUOTE(JSON_EXTRACT(detalles_json,'$.source')) = ? AND started_at_utc < UTC_TIMESTAMP(6) - INTERVAL 30 MINUTE",
             control_db
         );
         Ok(sqlx::query(&sql)
+            .bind(source)
             .execute(pool)
             .await
             .map_err(|e| DatabaseError::QueryFailed {

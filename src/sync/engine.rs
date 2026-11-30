@@ -88,7 +88,7 @@ impl SyncEngine {
         authorized?;
         // 2. Registrar inicio de ejecución en tabla de auditoría crm_sync_runs
         if !is_dry_run {
-            AuditLogger::recover_abandoned_runs(&self.target_pool, &self.config.control_db).await?;
+            AuditLogger::recover_abandoned_runs(&self.target_pool, &self.config.control_db, &self.config.source_db_name).await?;
             AuditLogger::start_run(
                 &self.target_pool,
                 &self.config.control_db,
@@ -98,6 +98,9 @@ impl SyncEngine {
             )
             .await?;
             run_started = true;
+            sqlx::query(&format!("UPDATE `{}`.crm_sync_runs SET detalles_json=JSON_OBJECT('source',?) WHERE run_id=?", self.config.control_db))
+                .bind(&self.config.source_db_name).bind(run_id.to_string())
+                .execute(&self.target_pool).await.map_err(|e| crate::error::SyncAppError::Internal(format!("Run scope audit: {e}")))?;
         }
 
         let reader = MariaDbDirtyTableReader::new(self.source_pool.clone());

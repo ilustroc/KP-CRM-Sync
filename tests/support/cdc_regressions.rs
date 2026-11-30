@@ -1,6 +1,45 @@
 use super::*;
 use kp_crm_sync::sync::BatchProcessor;
 
+#[tokio::test]
+async fn perf01_full_validation_100k_assignments() {
+    let p = setup_pools().await;
+    let c = AppConfig::load().unwrap();
+    // Server-side generation, constant Rust memory. 100k indexed, non-null
+    // references exercise the joins, rather than measuring an empty baseline.
+    sqlx::query("INSERT INTO kp_crm_replica_v3_test.users (id,name,role,active) VALUES (999999,'perf','asesor',1)").execute(&p.target).await.unwrap();
+    let digits="(SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9)";
+    let insert=format!("INSERT INTO kp_crm_replica_v3_test.asignar_clientes (id,numdoc,operacion,solicitante_user_id,asesor_destino_user_id,aprobado_por_user_id) SELECT 10000000+a.n+10*b.n+100*c.n+1000*d.n+10000*e.n,'perf','perf',999999,999999,999999 FROM {digits} a CROSS JOIN {digits} b CROSS JOIN {digits} c CROSS JOIN {digits} d CROSS JOIN {digits} e");
+    sqlx::query(&insert).execute(&p.target).await.unwrap();
+    let reader = MariaDbDirtyTableReader::new(p.source.clone());
+    sqlx::query(
+        "INSERT INTO crm_sync_dirty VALUES ('clientes_cuentas',99999999,UUID(),UTC_TIMESTAMP(6))",
+    )
+    .execute(&p.source)
+    .await
+    .unwrap();
+    let snap = reader.fetch_snapshot_batch(1).await.unwrap();
+    for sample in 0..5 {
+        let start = std::time::Instant::now();
+        BatchProcessor::process_snapshot_batch(
+            &p.target,
+            &c.target_schema,
+            &c.control_db,
+            &c.source_db_name,
+            &snap,
+            Uuid::new_v4(),
+            202611,
+            false,
+        )
+        .await
+        .unwrap();
+        println!(
+            "PERF01 rows=100000 sample={sample} full_validation_commit_ms={}",
+            start.elapsed().as_millis()
+        );
+    }
+}
+
 async fn apply(
     p: &DbPools,
     c: &AppConfig,

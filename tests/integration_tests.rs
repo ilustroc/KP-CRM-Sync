@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 
-#[path = "cdc_regressions.rs"]
+#[path = "support/cdc_regressions.rs"]
 mod cdc_regressions;
 
 use kp_crm_sync::audit::AuditLogger;
