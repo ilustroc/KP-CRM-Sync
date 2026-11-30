@@ -372,30 +372,39 @@ impl BatchProcessor {
             .map(|column| format!("`{column}` = ?"))
             .collect::<Vec<_>>()
             .join(" OR ");
-        let old_pairs = columns
+        // Full projection snapshots use the same key set for direct and
+        // indirect edits. Explicit JSON nulls are retained.
+        let old_pairs = CrmTable::AsignarClientes
+            .pilot_columns()
             .iter()
-            .map(|column| format!("'{column}', `{column}`"))
+            .map(|c| format!("'{c}', `{c}`"))
             .collect::<Vec<_>>()
             .join(", ");
-        let new_pairs = columns
+        let new_pairs = CrmTable::AsignarClientes
+            .pilot_columns()
             .iter()
-            .map(|column| format!("'{column}', NULL"))
+            .map(|c| {
+                if columns.contains(c) {
+                    format!("'{c}', IF(`{c}` = {parent_id}, NULL, `{c}`)")
+                } else {
+                    format!("'{c}', `{c}`")
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let assignments = columns
             .iter()
-            .map(|column| format!("`{column}` = NULL"))
+            .map(|c| format!("`{c}` = IF(`{c}` = {parent_id}, NULL, `{c}`)"))
             .collect::<Vec<_>>()
             .join(", ");
         let audit_sql = format!(
             "INSERT INTO `{control}`.`crm_sync_cambios` (run_id, tabla, fila_id, accion, alcance_anterior, alcance_nuevo, fecha_utc) \
              SELECT ?, 'asignar_clientes', CAST(id AS CHAR), 'UPDATE', \
-               JSON_OBJECT('id', id, 'numdoc', numdoc, 'operacion', operacion, {old_pairs}), \
-               JSON_OBJECT('id', id, 'numdoc', numdoc, 'operacion', operacion, {new_pairs}), UTC_TIMESTAMP(6) \
+               JSON_OBJECT({old_pairs}), \
+               JSON_OBJECT({new_pairs}), UTC_TIMESTAMP(6) \
              FROM `{schema}`.`asignar_clientes` WHERE {predicate} \
              ON DUPLICATE KEY UPDATE \
-               alcance_anterior = JSON_MERGE_PATCH(alcance_anterior, VALUES(alcance_anterior)), \
-               alcance_nuevo = JSON_MERGE_PATCH(alcance_nuevo, VALUES(alcance_nuevo)), \
+               alcance_nuevo = VALUES(alcance_nuevo), \
                fecha_utc = VALUES(fecha_utc)",
             control = control_db,
             schema = schema,

@@ -101,6 +101,13 @@ impl DatabaseRow {
         let mut scope = serde_json::Map::new();
 
         let candidate_keys = [
+            "id",
+            "created_at",
+            "updated_at",
+            "origen",
+            "fecha_solicitud",
+            "fecha_aprobacion",
+            "observacion_resolucion",
             "numdoc",
             "dni",
             "operacion",
@@ -125,12 +132,10 @@ impl DatabaseRow {
 
         for key in &candidate_keys {
             if let Some(val) = self.values.get(*key) {
-                if !val.is_null() {
-                    scope.insert(
-                        (*key).to_string(),
-                        serde_json::to_value(val).unwrap_or_default(),
-                    );
-                }
+                scope.insert(
+                    (*key).to_string(),
+                    serde_json::to_value(val).unwrap_or_default(),
+                );
             }
         }
 

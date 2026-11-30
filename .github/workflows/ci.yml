@@ -93,6 +93,11 @@ jobs:
       - name: Run Unit Tests
         run: cargo test --test unit_tests
 
+      - name: Initialize isolated fault laboratory
+        run: |
+          sed 's/USE `u480021566_kpinvest_bd`;/USE `u480021566_prueba`;/' docker/source-init/01_source_schema.sql > /tmp/lab.sql
+          docker run --rm --network host -v /tmp:/lab mariadb:11.4 mariadb -h 127.0.0.1 -P 13306 -u root -proot_source_pass -e "source /lab/lab.sql; CREATE USER 'kp_lab'@'%' IDENTIFIED BY 'lab_fixture_only'; GRANT SELECT, INSERT, UPDATE, DELETE, EXECUTE ON u480021566_prueba.* TO 'kp_lab'@'%';"
+
       - name: Run Integration Tests
         env:
           KP_SYNC_SOURCE_URL: "mysql://kp_sync_source:source_secret_pass@127.0.0.1:13306/u480021566_kpinvest_bd"

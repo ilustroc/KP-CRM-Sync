@@ -75,6 +75,17 @@ impl SyncEngine {
             sync_lock.acquire(10).await?;
         }
 
+        let mut summary = SyncEngineSummary {
+            run_id,
+            ..Default::default()
+        };
+        let mut run_started = false;
+        let authorized =
+            crate::sync::fault::authorize_lab(&self.config, &self.source_pool, &self.target_pool)
+                .await;
+        let outcome: Result<()> = crate::sync::fault::LAB_AUTHORIZED.scope(
+            authorized.as_ref().copied().unwrap_or(false), async {
+        authorized?;
         // 2. Registrar inicio de ejecución en tabla de auditoría crm_sync_runs
         if !is_dry_run {
             AuditLogger::recover_abandoned_runs(&self.target_pool, &self.config.control_db).await?;
@@ -86,39 +97,17 @@ impl SyncEngine {
                 is_dry_run,
             )
             .await?;
+            run_started = true;
         }
 
         let reader = MariaDbDirtyTableReader::new(self.source_pool.clone());
-        let mut summary = SyncEngineSummary {
-            run_id,
-            ..Default::default()
-        };
 
         // 3. Control estricto de época y estado CDC en origen
-        let source_state = match reader.get_state().await {
-            Ok(state) => state,
-            Err(e) => {
-                if !is_dry_run {
-                    self.finish_controlled_failure(run_id, start_time, &e.to_string())
-                        .await;
-                    let _ = sync_lock.release().await;
-                }
-                return Err(e);
-            }
-        };
+        let source_state = reader.get_state().await?;
         if !source_state.capture_active {
             tracing::error!(
                 "Captura CDC inactiva en origen (capture_active = 0). Deteniendo sincronización."
             );
-            if !is_dry_run {
-                self.finish_controlled_failure(
-                    run_id,
-                    start_time,
-                    "Captura CDC inactiva en origen",
-                )
-                .await;
-                let _ = sync_lock.release().await;
-            }
             return Err(CdcError::CaptureInactive.into());
         }
 
@@ -132,15 +121,6 @@ impl SyncEngine {
                     local_epoch = %local_epoch,
                     "Rotación o discrepancia de época detectada. Deteniendo procesamiento y confirmaciones hasta reconciliación validada."
                 );
-                if !is_dry_run {
-                    self.finish_controlled_failure(
-                        run_id,
-                        start_time,
-                        "Discrepancia o rotación de época detectada",
-                    )
-                    .await;
-                    let _ = sync_lock.release().await;
-                }
                 return Err(CdcError::EpochMismatch {
                     source_epoch: source_state.epoch,
                     local_epoch: local_epoch.clone(),
@@ -153,15 +133,6 @@ impl SyncEngine {
                     control_db = %self.config.control_db,
                     "No existe un baseline inicial validado en el VPS. Se rechaza la adopción automática de época. Ejecute bootstrap primero."
                 );
-                if !is_dry_run {
-                    self.finish_controlled_failure(
-                        run_id,
-                        start_time,
-                        "No existe baseline inicial validado",
-                    )
-                    .await;
-                    let _ = sync_lock.release().await;
-                }
                 return Err(CdcError::BaselineMissing.into());
             }
             _ => {}
@@ -578,62 +549,48 @@ impl SyncEngine {
 
         summary.duracion_ms = start_time.elapsed().as_millis();
 
-        // 7. Registrar resultado final y liberar bloqueo
-        if !is_dry_run {
-            let status = if loop_error.is_some() {
-                "failed"
-            } else {
-                "success"
-            };
 
-            let _ = AuditLogger::finish_run(
+        if let Some(err) = loop_error {
+            return Err(crate::error::SyncAppError::Internal(err));
+        }
+        Ok(())
+        }).await;
+
+        summary.duracion_ms = start_time.elapsed().as_millis();
+        // Every controlled exit, including ?, passes through this finalizer.
+        let mut outcome = outcome;
+        if run_started {
+            let error = outcome.as_ref().err().map(ToString::to_string);
+            if let Err(e) = AuditLogger::finish_run(
                 &self.target_pool,
                 &self.config.control_db,
                 run_id,
-                status,
+                if outcome.is_ok() { "success" } else { "failed" },
                 summary.total_leidos as u32,
                 summary.inserts as u32,
                 summary.updates as u32,
                 summary.deletes as u32,
                 summary.no_ops as u32,
-                loop_error.as_deref(),
-                Some(serde_json::json!({
-                    "duracion_ms": summary.duracion_ms,
-                    "reportes_procesados": summary.reportes_procesados,
-                    "target_schema": self.config.target_schema,
-                    "control_db": self.config.control_db,
-                    "epoch": source_state.epoch,
-                    "dry_run": is_dry_run,
-                })),
+                error.as_deref(),
+                Some(serde_json::json!({"duracion_ms": summary.duracion_ms})),
             )
-            .await;
-
-            sync_lock.release().await?;
+            .await
+            {
+                tracing::error!(run_id = %run_id, error = %e, original_error = ?error, "Run finalization failed");
+                if outcome.is_ok() {
+                    outcome = Err(e);
+                }
+            }
         }
-
-        if let Some(err) = loop_error {
-            return Err(crate::error::SyncAppError::Internal(err));
+        if !is_dry_run {
+            if let Err(e) = sync_lock.release().await {
+                tracing::error!(run_id = %run_id, error = %e, "Lock release failed");
+                if outcome.is_ok() {
+                    outcome = Err(e);
+                }
+            }
         }
-
-        tracing::info!(
-            run_id = %run_id,
-            duracion_ms = summary.duracion_ms,
-            leidos = summary.total_leidos,
-            inserts = summary.inserts,
-            updates = summary.updates,
-            deletes = summary.deletes,
-            no_ops = summary.no_ops,
-            reportes = summary.reportes_procesados,
-            "Sincronización incremental finalizada con éxito"
-        );
-
+        outcome?;
         Ok(summary)
-    }
-
-    async fn finish_controlled_failure(&self, run_id: Uuid, start: Instant, error: &str) {
-        let _ = AuditLogger::finish_run(
-            &self.target_pool, &self.config.control_db, run_id, "failed", 0, 0, 0, 0, 0,
-            Some(error), Some(serde_json::json!({"duracion_ms": start.elapsed().as_millis(), "controlled_failure": true})),
-        ).await;
     }
 }

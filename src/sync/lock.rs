@@ -68,12 +68,16 @@ impl DistributedSyncLock {
             self.control_db
         );
 
+        // Retain ownership immediately so all later failures close the socket.
+        self.is_acquired = true;
+        self.conn = Some(conn);
+        let conn = self.conn.as_mut().expect("lock connection");
         sqlx::query(&insert_lock_sql)
             .bind(&self.lock_name)
             .bind(self.run_id.to_string())
             .bind(hostname)
             .bind(pid)
-            .execute(&mut *conn)
+            .execute(&mut **conn)
             .await
             .map_err(|e| {
                 LockError::DatabaseError(format!(
@@ -82,8 +86,6 @@ impl DistributedSyncLock {
                 ))
             })?;
 
-        self.conn = Some(conn);
-        self.is_acquired = true;
         tracing::info!(
             lock = self.lock_name,
             control_db = self.control_db,
@@ -204,22 +206,24 @@ impl DistributedSyncLock {
             return Ok(());
         }
 
-        if let Some(mut conn) = self.conn.take() {
-            let delete_sql = format!(
+        if let Some(conn) = self.conn.take() {
+            // Never return an advisory-lock-owning connection to the pool.
+            let mut conn = conn.detach();
+            let sql = format!(
                 "DELETE FROM `{}`.`crm_sync_locks` WHERE lock_name = ? AND owner_run_id = ?",
                 self.control_db
             );
-            let _ = sqlx::query(&delete_sql)
+            let result = sqlx::query(&sql)
                 .bind(&self.lock_name)
                 .bind(self.run_id.to_string())
-                .execute(&mut *conn)
+                .execute(&mut conn)
                 .await;
-
-            let release_sql = "SELECT RELEASE_LOCK(?) AS lock_released";
-            let _ = sqlx::query(release_sql)
-                .bind(&self.lock_name)
-                .fetch_optional(&mut *conn)
-                .await;
+            drop(conn);
+            self.is_acquired = false;
+            result.map_err(|e| LockError::ReleaseFailed {
+                lock_name: self.lock_name.clone(),
+                reason: e.to_string(),
+            })?;
         }
 
         self.is_acquired = false;

@@ -1,5 +1,8 @@
 #![allow(unused_imports)]
 
+#[path = "cdc_regressions.rs"]
+mod cdc_regressions;
+
 use kp_crm_sync::audit::AuditLogger;
 use kp_crm_sync::cdc::consumer::MariaDbDirtyTableReader;
 use kp_crm_sync::cdc::contract::{AckDiagnosis, AckStatus, CdcAction, CdcRecord, CdcSourceReader};
