@@ -125,16 +125,19 @@ fixtures and Git history containing the baseline commit. The script never connec
 to Hostinger or a VPS. It uses the same `tests/opt_benchmark.rs` harness for baseline
 and optimized release code, separate from normal functional tests.
 
-Matrix: 100, 500, 1000, 10000 inserts into clientes_cuentas; batch-size=500; reports
+Matrix: 100, 500, 1000, 10000 inserts into clientes_cuentas, plus 100 and 500
+updates to asignar_clientes with all four references populated; batch-size=500; reports
 queued but disabled; Toxiproxy with 0 or 20 ms downstream latency and zero jitter.
 The measured SELECT probe reports actual delay observed through the proxy. This is
 real TCP delay, not a sleep substituted for a SQL operation. Each sample runs the
 full engine and asserts row counts, resolved revisions, audit/report counts and
 preserved leading zeros. Fixture seeding and verification are outside the timer.
+The assignment workload establishes identical rows first, then changes `name`,
+exercising hash comparison, shared dependencies and nonempty integrity joins.
 The baseline and optimized variants use the same schemas and servers. Each matrix
 cell is one sample: results are evidence for this workload, not a p95 SLA or a
-prediction of VPS behavior. Account inserts do not stress nonempty relationship
-joins; existing PERF-01 100k-assignment tests retain that separate coverage.
+prediction of VPS behavior. Existing PERF-01 100k-assignment tests retain the
+separate large-table validation coverage.
 
 CI uploads raw per-case logs and JSON, including process peak RSS (`VmHWM`, which
 also includes fixture/client work and differs from systemd service accounting).
@@ -152,4 +155,6 @@ controlled-error and abort modes with three revisions in the same committed batc
 They verify persistent data/dirty state, run finalization, original audit identity
 and timestamps, ACK resolution, and one report/change per actual operation.
 
-Experimental results and the final Actions run are recorded after execution.
+Experimental results are published as `rust-opt-01-benchmark-results` by the
+Actions run for each tested commit. Raw measurements and the generated comparison
+are the authority; this source document does not predict performance numbers.

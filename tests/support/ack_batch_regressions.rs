@@ -3,6 +3,60 @@ use kp_crm_sync::audit::logger::AckResolution;
 use kp_crm_sync::cdc::ack_batch::{validate_response, AckBatchItem};
 use kp_crm_sync::sync::BatchProcessor;
 
+#[tokio::test]
+async fn ack_v2_consumer_execute_permission_does_not_require_delete() {
+    let p = setup_pools().await;
+    seed_accounts(&p, 1).await;
+    let source = sqlx::MySqlPool::connect(
+        "mysql://kp_ack_consumer:ack_fixture_only@127.0.0.1:13306/u480021566_kpinvest_bd",
+    )
+    .await
+    .unwrap();
+    assert!(sqlx::query("DELETE FROM crm_sync_dirty WHERE 1=0")
+        .execute(&source)
+        .await
+        .is_err());
+    let reader = MariaDbDirtyTableReader::new(p.source.clone());
+    let snap = reader.fetch_snapshot_batch(1).await.unwrap();
+    let restricted = MariaDbDirtyTableReader::new(source);
+    assert_eq!(
+        restricted
+            .acknowledge_batch(&snap.state.epoch, &snap.records)
+            .await
+            .unwrap(),
+        vec![AckResolution::Confirmed]
+    );
+    assert_eq!(reader.count_pending().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn ack_v2_waits_for_concurrent_replacement_and_retains_new_revision() {
+    let p = setup_pools().await;
+    seed_accounts(&p, 1).await;
+    let reader = MariaDbDirtyTableReader::new(p.source.clone());
+    let snap = reader.fetch_snapshot_batch(1).await.unwrap();
+    let mut writer = p.source.begin().await.unwrap();
+    sqlx::query("UPDATE clientes_cuentas SET numdoc='concurrent' WHERE id=?")
+        .bind(snap.records[0].fila_id)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let epoch = snap.state.epoch.clone();
+    let records = snap.records.clone();
+    let mut ack = tokio::spawn(async move { reader.acknowledge_batch(&epoch, &records).await });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut ack)
+            .await
+            .is_err()
+    );
+    writer.commit().await.unwrap();
+    assert_eq!(ack.await.unwrap().unwrap(), vec![AckResolution::Superseded]);
+    let reader = MariaDbDirtyTableReader::new(p.source);
+    assert_eq!(reader.count_pending().await.unwrap(), 1);
+    let latest = reader.fetch_snapshot_batch(1).await.unwrap();
+    assert_ne!(latest.records[0].revision, snap.records[0].revision);
+}
+
 #[cfg(feature = "test-fault-injection")]
 async fn exercise_batch_fault(point: &str, abrupt: bool) {
     let (c, p) = crate::cdc_regressions::faults::lab().await;

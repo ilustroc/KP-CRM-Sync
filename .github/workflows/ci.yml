@@ -87,7 +87,7 @@ jobs:
         run: |
           docker run --rm --network host -v ${{ github.workspace }}:/workspace mariadb:11.8.9 \
             mariadb -h 127.0.0.1 -P 13306 -u root -proot_source_pass \
-            -e "source /workspace/docker/source-init/01_source_schema.sql; source /workspace/docker/source-init/02_synthetic_seed.sql; source /workspace/sql/contracts/crm_sync_ack_batch_v2.sql;"
+            -e "source /workspace/docker/source-init/01_source_schema.sql; source /workspace/docker/source-init/02_synthetic_seed.sql; source /workspace/sql/contracts/crm_sync_ack_batch_v2.sql; source /workspace/docker/source-init/04_ack_consumer_grants.sql;"
 
           docker run --rm --network host -v ${{ github.workspace }}:/workspace mysql:8.0 \
             mysql -h 127.0.0.1 -P 23306 -u root -proot_target_pass \
