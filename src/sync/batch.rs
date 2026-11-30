@@ -364,44 +364,71 @@ impl BatchProcessor {
             ],
             _ => return Ok(()),
         };
-        for column in columns {
-            // Audit from MySQL itself instead of materialising dependent IDs in
-            // Rust. `updated_at` is preserved explicitly: an FK SET NULL in
-            // the origin is not a business edit by the child and must not gain
-            // a synthetic timestamp in the replica.
-            let audit_sql = format!(
-                "INSERT INTO `{control}`.`crm_sync_cambios` (run_id, tabla, fila_id, accion, alcance_anterior, alcance_nuevo, fecha_utc) \
-                 SELECT ?, 'asignar_clientes', CAST(id AS CHAR), 'UPDATE', \
-                   JSON_OBJECT('id', id, 'numdoc', numdoc, 'operacion', operacion, '{column}', `{column}`), \
-                   JSON_OBJECT('id', id, 'numdoc', numdoc, 'operacion', operacion, '{column}', NULL), UTC_TIMESTAMP(6) \
-                 FROM `{schema}`.`asignar_clientes` WHERE `{column}` = ? \
-                 ON DUPLICATE KEY UPDATE alcance_nuevo = VALUES(alcance_nuevo), fecha_utc = VALUES(fecha_utc)",
-                control = control_db,
-                schema = schema,
-                column = column
-            );
-            sqlx::query(&audit_sql)
-                .bind(run_id.to_string())
-                .bind(parent_id)
-                .execute(&mut **tx)
-                .await
-                .map_err(|e| DatabaseError::QueryFailed {
-                    target: format!("{}.crm_sync_cambios referential effect", control_db),
-                    source: e,
-                })?;
-            let sql = format!(
-                "UPDATE `{}`.`asignar_clientes` SET `{}` = NULL, `updated_at` = `updated_at` WHERE `{}` = ?",
-                schema, column, column
-            );
-            sqlx::query(&sql)
-                .bind(parent_id)
-                .execute(&mut **tx)
-                .await
-                .map_err(|e| DatabaseError::QueryFailed {
-                    target: format!("{}.asignar_clientes ON DELETE SET NULL", schema),
-                    source: e,
-                })?;
+        // One SELECT/UPDATE per deleted parent, not per FK column. This is
+        // essential because crm_sync_cambios is unique by (run, table, row): a
+        // single assignment can refer to the same user in all three roles.
+        let predicate = columns
+            .iter()
+            .map(|column| format!("`{column}` = ?"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let old_pairs = columns
+            .iter()
+            .map(|column| format!("'{column}', `{column}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let new_pairs = columns
+            .iter()
+            .map(|column| format!("'{column}', NULL"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let assignments = columns
+            .iter()
+            .map(|column| format!("`{column}` = NULL"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let audit_sql = format!(
+            "INSERT INTO `{control}`.`crm_sync_cambios` (run_id, tabla, fila_id, accion, alcance_anterior, alcance_nuevo, fecha_utc) \
+             SELECT ?, 'asignar_clientes', CAST(id AS CHAR), 'UPDATE', \
+               JSON_OBJECT('id', id, 'numdoc', numdoc, 'operacion', operacion, {old_pairs}), \
+               JSON_OBJECT('id', id, 'numdoc', numdoc, 'operacion', operacion, {new_pairs}), UTC_TIMESTAMP(6) \
+             FROM `{schema}`.`asignar_clientes` WHERE {predicate} \
+             ON DUPLICATE KEY UPDATE \
+               alcance_anterior = JSON_MERGE_PATCH(alcance_anterior, VALUES(alcance_anterior)), \
+               alcance_nuevo = JSON_MERGE_PATCH(alcance_nuevo, VALUES(alcance_nuevo)), \
+               fecha_utc = VALUES(fecha_utc)",
+            control = control_db,
+            schema = schema,
+            old_pairs = old_pairs,
+            new_pairs = new_pairs,
+            predicate = predicate,
+        );
+        let mut audit = sqlx::query(&audit_sql).bind(run_id.to_string());
+        for _ in columns {
+            audit = audit.bind(parent_id);
         }
+        audit
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: format!("{}.crm_sync_cambios referential effect", control_db),
+                source: e,
+            })?;
+        let sql = format!(
+            "UPDATE `{schema}`.`asignar_clientes` SET {assignments}, `updated_at` = `updated_at` WHERE {predicate}",
+            schema = schema, assignments = assignments, predicate = predicate
+        );
+        let mut update = sqlx::query(&sql);
+        for _ in columns {
+            update = update.bind(parent_id);
+        }
+        update
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: format!("{}.asignar_clientes ON DELETE SET NULL", schema),
+                source: e,
+            })?;
         Ok(())
     }
 

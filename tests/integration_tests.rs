@@ -1558,3 +1558,51 @@ async fn test_parent_delete_nullifies_all_destination_dependents_without_page_ca
         .execute(&pools.target)
         .await;
 }
+
+#[tokio::test]
+async fn test_parent_delete_audits_all_three_user_roles_as_one_transition() {
+    let pools = setup_pools().await;
+    let config = AppConfig::load().unwrap();
+    let user = sqlx::query("INSERT INTO users (name, email, role, password) VALUES ('Triple', 'triple@example.test', 'asesor', 'x')")
+        .execute(&pools.source).await.unwrap().last_insert_id();
+    let assignment = sqlx::query("INSERT INTO asignar_clientes (numdoc, operacion, name, solicitante_user_id, asesor_destino_user_id, aprobado_por_user_id) VALUES ('TRIPLE', 'TRIPLE', NULL, ?, ?, ?)")
+        .bind(user).bind(user).bind(user).execute(&pools.source).await.unwrap().last_insert_id();
+    let engine = SyncEngine::new(pools.source.clone(), pools.target.clone(), config.clone());
+    engine
+        .run_incremental_sync(
+            &[CrmTable::Users, CrmTable::AsignarClientes],
+            1,
+            30,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM users WHERE id = ?")
+        .bind(user)
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    let summary = engine
+        .run_incremental_sync(
+            &[CrmTable::Users, CrmTable::AsignarClientes],
+            1,
+            30,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let audit = sqlx::query(&format!("SELECT alcance_anterior, alcance_nuevo FROM `{}`.crm_sync_cambios WHERE run_id = ? AND tabla='asignar_clientes' AND fila_id = ?", config.control_db))
+        .bind(summary.run_id.to_string()).bind(assignment.to_string()).fetch_one(&pools.target).await.unwrap();
+    let before: serde_json::Value = audit.get("alcance_anterior");
+    let after: serde_json::Value = audit.get("alcance_nuevo");
+    for key in [
+        "solicitante_user_id",
+        "asesor_destino_user_id",
+        "aprobado_por_user_id",
+    ] {
+        assert_eq!(before[key], serde_json::json!(user));
+        assert!(after[key].is_null());
+    }
+}
