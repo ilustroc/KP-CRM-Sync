@@ -36,6 +36,24 @@ impl AckResolution {
 pub struct AuditLogger;
 
 impl AuditLogger {
+    /// Close records left in `running` only after a conservative grace period.
+    /// A process killed by OOM/SIGKILL cannot execute finish_run; this turns the
+    /// next scheduled execution into the recovery point without touching a
+    /// healthy overlapping run (the advisory lock still prevents overlap).
+    pub async fn recover_abandoned_runs(pool: &MySqlPool, control_db: &str) -> Result<u64> {
+        let sql = format!(
+            "UPDATE `{}`.`crm_sync_runs` SET estado='failed', finished_at_utc=UTC_TIMESTAMP(6), duracion_ms=TIMESTAMPDIFF(MICROSECOND, started_at_utc, UTC_TIMESTAMP(6))/1000, error_mensaje=COALESCE(error_mensaje, 'abandoned: stale running run recovered') WHERE estado='running' AND started_at_utc < UTC_TIMESTAMP(6) - INTERVAL 30 MINUTE",
+            control_db
+        );
+        Ok(sqlx::query(&sql)
+            .execute(pool)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: format!("{}.crm_sync_runs", control_db),
+                source: e,
+            })?
+            .rows_affected())
+    }
     /// Inicia el registro de una nueva ejecución en crm_sync_runs
     pub async fn start_run(
         pool: &MySqlPool,

@@ -9,6 +9,10 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use sqlx::{MySqlPool, Row};
 use std::collections::HashMap;
 
+/// A dependency expansion is deliberately bounded.  A full dirty queue is never
+/// read into memory just because a parent was deleted.
+const MAX_DELETE_DEPENDENCY_RECORDS: usize = 2_000;
+
 pub struct MariaDbDirtyTableReader {
     pool: MySqlPool,
     dirty_table_name: String,
@@ -228,6 +232,161 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
                     if let Some(id_val) = db_row.get("id").and_then(|v| v.as_u64()) {
                         source_rows.insert((table_name.clone(), id_val), db_row);
                     }
+                }
+            }
+        }
+
+        // A dirty page is a transport page, not a consistency boundary.  Expand
+        // parent records needed by assignments in this page while we still hold
+        // the same MariaDB snapshot.  If the parent itself is dirty, its real
+        // revision is brought into this transaction and will be ACKed normally.
+        // This fixes child-before-parent pages (including batch-size=1) without
+        // inventing a revision or acknowledging a record we did not persist.
+        let mut parent_ids: HashMap<&str, Vec<u64>> = HashMap::new();
+        for ((table, _), row) in &source_rows {
+            if table != "asignar_clientes" {
+                continue;
+            }
+            if let Some(id) = row.get("cliente_cuenta_id").and_then(|v| v.as_u64()) {
+                parent_ids.entry("clientes_cuentas").or_default().push(id);
+            }
+            for col in [
+                "solicitante_user_id",
+                "asesor_destino_user_id",
+                "aprobado_por_user_id",
+            ] {
+                if let Some(id) = row.get(col).and_then(|v| v.as_u64()) {
+                    parent_ids.entry("users").or_default().push(id);
+                }
+            }
+        }
+
+        // Parent rows are loaded even when they are clean; BatchProcessor only
+        // uses them to satisfy a missing parent whose dirty revision was also
+        // expanded below.  A clean missing parent therefore fails validation
+        // instead of silently repairing a broken baseline.
+        for (table_name, ids) in &parent_ids {
+            let Some(table) = CrmTable::from_name(table_name) else {
+                continue;
+            };
+            let mut ids = ids.clone();
+            ids.sort_unstable();
+            ids.dedup();
+            for chunk in ids.chunks(200) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let cols = table
+                    .pilot_columns()
+                    .iter()
+                    .map(|c| format!("`{}`", c))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT {} FROM `{}` WHERE id IN ({})",
+                    cols,
+                    table.table_name(),
+                    placeholders
+                );
+                let mut q = sqlx::query(&sql);
+                for id in chunk {
+                    q = q.bind(*id);
+                }
+                for row in q
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(|e| CdcError::ReadFailed(e.to_string()))?
+                {
+                    let db_row = DatabaseService::row_to_database_row(&row, table.pilot_columns());
+                    if let Some(id) = db_row.get("id").and_then(|v| v.as_u64()) {
+                        source_rows.insert(((*table_name).to_string(), id), db_row);
+                    }
+                }
+            }
+        }
+
+        // Bring the current dirty revision for those parents into the atomic
+        // unit.  This is bounded by the page's distinct references.
+        for (table_name, ids) in &parent_ids {
+            for id in ids {
+                let sql = format!("SELECT tabla, fila_id, revision, fecha_utc FROM `{}` WHERE tabla = ? AND fila_id = ?", self.dirty_table_name);
+                if let Some(row) = sqlx::query(&sql)
+                    .bind(*table_name)
+                    .bind(*id)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(|e| CdcError::ReadFailed(e.to_string()))?
+                {
+                    let revision = DatabaseService::decode_str_or_bytes(&row, "revision");
+                    if !records.iter().any(|r| {
+                        r.tabla == *table_name && r.fila_id == *id && r.revision == revision
+                    }) {
+                        let fecha_utc = row
+                            .try_get::<NaiveDateTime, _>("fecha_utc")
+                            .map(|v| DateTime::<Utc>::from_naive_utc_and_offset(v, Utc))
+                            .unwrap_or_else(|_| Utc::now());
+                        records.push(CdcRecord {
+                            tabla: (*table_name).to_string(),
+                            fila_id: *id,
+                            revision,
+                            fecha_utc,
+                        });
+                    }
+                }
+            }
+        }
+
+        // ON DELETE SET NULL has lost the old parent value by the time it is
+        // observed.  The source triggers enqueue the affected assignments, so
+        // include a bounded slice of those real revisions whenever a parent in
+        // the page no longer exists.  They are applied before the delete.
+        let has_parent_delete = records.iter().any(|r| {
+            matches!(r.tabla.as_str(), "users" | "clientes_cuentas")
+                && !source_rows.contains_key(&(r.tabla.clone(), r.fila_id))
+        });
+        if has_parent_delete {
+            let sql = format!("SELECT tabla, fila_id, revision, fecha_utc FROM `{}` WHERE tabla = 'asignar_clientes' ORDER BY fecha_utc, fila_id LIMIT {}", self.dirty_table_name, MAX_DELETE_DEPENDENCY_RECORDS);
+            for row in sqlx::query(&sql)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(|e| CdcError::ReadFailed(e.to_string()))?
+            {
+                let fila_id: u64 = row.try_get("fila_id").unwrap_or(0);
+                let revision = DatabaseService::decode_str_or_bytes(&row, "revision");
+                if records
+                    .iter()
+                    .any(|r| r.tabla == "asignar_clientes" && r.fila_id == fila_id)
+                {
+                    continue;
+                }
+                let fecha_utc = row
+                    .try_get::<NaiveDateTime, _>("fecha_utc")
+                    .map(|v| DateTime::<Utc>::from_naive_utc_and_offset(v, Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                records.push(CdcRecord {
+                    tabla: "asignar_clientes".into(),
+                    fila_id,
+                    revision,
+                    fecha_utc,
+                });
+                let cols = CrmTable::AsignarClientes
+                    .pilot_columns()
+                    .iter()
+                    .map(|c| format!("`{}`", c))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!("SELECT {} FROM `asignar_clientes` WHERE id = ?", cols);
+                if let Some(source) = sqlx::query(&sql)
+                    .bind(fila_id)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(|e| CdcError::ReadFailed(e.to_string()))?
+                {
+                    source_rows.insert(
+                        ("asignar_clientes".into(), fila_id),
+                        DatabaseService::row_to_database_row(
+                            &source,
+                            CrmTable::AsignarClientes.pilot_columns(),
+                        ),
+                    );
                 }
             }
         }

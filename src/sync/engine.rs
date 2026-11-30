@@ -77,6 +77,7 @@ impl SyncEngine {
 
         // 2. Registrar inicio de ejecución en tabla de auditoría crm_sync_runs
         if !is_dry_run {
+            AuditLogger::recover_abandoned_runs(&self.target_pool, &self.config.control_db).await?;
             AuditLogger::start_run(
                 &self.target_pool,
                 &self.config.control_db,
@@ -94,12 +95,28 @@ impl SyncEngine {
         };
 
         // 3. Control estricto de época y estado CDC en origen
-        let source_state = reader.get_state().await?;
+        let source_state = match reader.get_state().await {
+            Ok(state) => state,
+            Err(e) => {
+                if !is_dry_run {
+                    self.finish_controlled_failure(run_id, start_time, &e.to_string())
+                        .await;
+                    let _ = sync_lock.release().await;
+                }
+                return Err(e);
+            }
+        };
         if !source_state.capture_active {
             tracing::error!(
                 "Captura CDC inactiva en origen (capture_active = 0). Deteniendo sincronización."
             );
             if !is_dry_run {
+                self.finish_controlled_failure(
+                    run_id,
+                    start_time,
+                    "Captura CDC inactiva en origen",
+                )
+                .await;
                 let _ = sync_lock.release().await;
             }
             return Err(CdcError::CaptureInactive.into());
@@ -116,6 +133,12 @@ impl SyncEngine {
                     "Rotación o discrepancia de época detectada. Deteniendo procesamiento y confirmaciones hasta reconciliación validada."
                 );
                 if !is_dry_run {
+                    self.finish_controlled_failure(
+                        run_id,
+                        start_time,
+                        "Discrepancia o rotación de época detectada",
+                    )
+                    .await;
                     let _ = sync_lock.release().await;
                 }
                 return Err(CdcError::EpochMismatch {
@@ -131,6 +154,12 @@ impl SyncEngine {
                     "No existe un baseline inicial validado en el VPS. Se rechaza la adopción automática de época. Ejecute bootstrap primero."
                 );
                 if !is_dry_run {
+                    self.finish_controlled_failure(
+                        run_id,
+                        start_time,
+                        "No existe baseline inicial validado",
+                    )
+                    .await;
                     let _ = sync_lock.release().await;
                 }
                 return Err(CdcError::BaselineMissing.into());
@@ -383,6 +412,9 @@ impl SyncEngine {
                         .await
                     {
                         Ok(AckStatus::Confirmed) => {
+                            crate::sync::fault::interrupt_if_requested(
+                                crate::sync::fault::FaultPoint::AfterAckBeforeLocalResolution,
+                            )?;
                             AuditLogger::mark_revision_ack_resolution(
                                 &self.target_pool,
                                 &self.config.control_db,
@@ -596,5 +628,12 @@ impl SyncEngine {
         );
 
         Ok(summary)
+    }
+
+    async fn finish_controlled_failure(&self, run_id: Uuid, start: Instant, error: &str) {
+        let _ = AuditLogger::finish_run(
+            &self.target_pool, &self.config.control_db, run_id, "failed", 0, 0, 0, 0, 0,
+            Some(error), Some(serde_json::json!({"duracion_ms": start.elapsed().as_millis(), "controlled_failure": true})),
+        ).await;
     }
 }

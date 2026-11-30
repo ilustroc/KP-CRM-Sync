@@ -62,19 +62,16 @@ impl BatchProcessor {
             None
         };
 
+        // Compute actions against the pre-batch target and then execute a
+        // deterministic dependency order.  Inserts/updates flow parent ->
+        // child, deletes flow child -> parent.  HashMap iteration used here in
+        // the past made commits non-deterministic.
+        let mut planned = Vec::with_capacity(latest_records_by_row.len());
         for record in latest_records_by_row.values() {
             let table = match CrmTable::from_name(&record.tabla) {
                 Some(t) if t.is_pilot() => t,
-                _ => {
-                    tracing::warn!(
-                        table = record.tabla,
-                        "Tabla no autorizada o no contemplada en el piloto CDC, ignorando"
-                    );
-                    continue;
-                }
+                _ => continue,
             };
-
-            // 1. Verificar idempotencia persistente: ¿Ya aplicamos esta revisión en una ejecución anterior?
             if AuditLogger::is_revision_applied(
                 target_pool,
                 control_db,
@@ -86,51 +83,63 @@ impl BatchProcessor {
             )
             .await?
             {
-                tracing::debug!(
-                    table = record.tabla,
-                    fila_id = record.fila_id,
-                    revision = record.revision,
-                    "Revisión ya aplicada previamente, marcando para confirmación"
-                );
-                result.confirmed_revisions.push(record.clone());
-                result.no_ops += 1;
+                planned.push((record.clone(), table, CdcAction::NoOp, None));
                 continue;
             }
-
-            // 2. Obtener estado actual en destino (réplica sombra o réplica destino)
-            let target_row_opt = DatabaseService::fetch_target_row_by_pk(
+            let target = DatabaseService::fetch_target_row_by_pk(
                 target_pool,
                 target_schema,
                 table,
                 record.fila_id,
             )
             .await?;
+            let source = snapshot
+                .source_rows
+                .get(&(record.tabla.clone(), record.fila_id));
+            let action = match (source, &target) {
+                (Some(_), None) => CdcAction::Insert,
+                (Some(src), Some(tgt))
+                    if RowHasher::calculate_hash(src, table.pilot_columns())
+                        != RowHasher::calculate_hash(tgt, table.pilot_columns()) =>
+                {
+                    CdcAction::Update
+                }
+                (Some(_), Some(_)) | (None, None) => CdcAction::NoOp,
+                (None, Some(_)) => CdcAction::Delete,
+            };
+            planned.push((record.clone(), table, action, target));
+        }
+        planned.sort_by_key(|(_, table, action, _)| {
+            let order = table.dependency_order();
+            match action {
+                CdcAction::Delete => 100 - order,
+                _ => order,
+            }
+        });
 
-            // 3. Fila correspondiente leída en el snapshot consistente de origen
+        for (record, table, action, target_row_opt) in planned {
+            // Fila correspondiente leída en el snapshot consistente de origen
             let source_row_opt = snapshot
                 .source_rows
                 .get(&(record.tabla.clone(), record.fila_id));
 
-            // 4. Determinar acción comparando existencia y contenido
-            let action = match (source_row_opt, &target_row_opt) {
-                (Some(_src), None) => CdcAction::Insert,
-                (Some(src), Some(tgt)) => {
-                    let cols = table.pilot_columns();
-                    let hash_src = RowHasher::calculate_hash(src, cols);
-                    let hash_tgt = RowHasher::calculate_hash(tgt, cols);
-
-                    if hash_src != hash_tgt {
-                        CdcAction::Update
-                    } else {
-                        CdcAction::NoOp
-                    }
-                }
-                (None, Some(_tgt)) => CdcAction::Delete,
-                (None, None) => CdcAction::NoOp, // Ya eliminada o no existente
-            };
-
             match action {
                 CdcAction::NoOp => {
+                    if let Some(ref mut transaction) = tx {
+                        // NoOp is a real consumed revision: persist it so ACK
+                        // recovery remains auditable and idempotent.  It never
+                        // writes crm_sync_cambios nor enqueues a report.
+                        AuditLogger::log_cdc_revision(
+                            transaction,
+                            control_db,
+                            origen,
+                            &snapshot.state.epoch,
+                            &record,
+                            CdcAction::NoOp,
+                            run_id,
+                        )
+                        .await?;
+                    }
                     result.no_ops += 1;
                     result.confirmed_revisions.push(record.clone());
                 }
@@ -162,7 +171,7 @@ impl BatchProcessor {
                             control_db,
                             origen,
                             &snapshot.state.epoch,
-                            record,
+                            &record,
                             CdcAction::Delete,
                             run_id,
                         )
@@ -218,7 +227,7 @@ impl BatchProcessor {
                             control_db,
                             origen,
                             &snapshot.state.epoch,
-                            record,
+                            &record,
                             action,
                             run_id,
                         )
@@ -251,8 +260,15 @@ impl BatchProcessor {
             }
         }
 
+        if let Some(ref mut transaction) = tx {
+            Self::validate_referential_integrity(transaction, target_schema).await?;
+        }
+
         // COMMIT atómico en destino
         if let Some(transaction) = tx {
+            crate::sync::fault::interrupt_if_requested(
+                crate::sync::fault::FaultPoint::BeforeTargetCommit,
+            )?;
             transaction
                 .commit()
                 .await
@@ -268,10 +284,38 @@ impl BatchProcessor {
                 no_ops = result.no_ops,
                 "COMMIT exitoso en réplica de destino"
             );
+            crate::sync::fault::interrupt_if_requested(
+                crate::sync::fault::FaultPoint::AfterTargetCommitBeforeAck,
+            )?;
         }
 
         result.total_processed = latest_records_by_row.len();
         Ok(result)
+    }
+
+    /// The pilot deliberately does not rely on physical FKs: every commit is
+    /// checked explicitly so migrations and existing installations are safe.
+    async fn validate_referential_integrity<'a>(
+        tx: &mut Transaction<'a, MySql>,
+        schema: &str,
+    ) -> Result<()> {
+        let sql = format!(
+            "SELECT (SELECT COUNT(*) FROM `{s}`.asignar_clientes a LEFT JOIN `{s}`.clientes_cuentas c ON c.id=a.cliente_cuenta_id WHERE a.cliente_cuenta_id IS NOT NULL AND c.id IS NULL) + (SELECT COUNT(*) FROM `{s}`.asignar_clientes a LEFT JOIN `{s}`.users u ON u.id=a.solicitante_user_id WHERE a.solicitante_user_id IS NOT NULL AND u.id IS NULL) + (SELECT COUNT(*) FROM `{s}`.asignar_clientes a LEFT JOIN `{s}`.users u ON u.id=a.asesor_destino_user_id WHERE a.asesor_destino_user_id IS NOT NULL AND u.id IS NULL) + (SELECT COUNT(*) FROM `{s}`.asignar_clientes a LEFT JOIN `{s}`.users u ON u.id=a.aprobado_por_user_id WHERE a.aprobado_por_user_id IS NOT NULL AND u.id IS NULL) AS violations", s=schema);
+        let row = sqlx::query(&sql).fetch_one(&mut **tx).await.map_err(|e| {
+            DatabaseError::QueryFailed {
+                target: format!("{}.referential_validation", schema),
+                source: e,
+            }
+        })?;
+        let violations: i64 = sqlx::Row::try_get(&row, "violations").unwrap_or(0);
+        if violations != 0 {
+            return Err(crate::error::SyncError::IntegrityValidationFailed(format!(
+                "{} referencias huérfanas antes de COMMIT",
+                violations
+            ))
+            .into());
+        }
+        Ok(())
     }
 
     /// Aplica UPSERT selectivo con columnas de proyección del piloto.

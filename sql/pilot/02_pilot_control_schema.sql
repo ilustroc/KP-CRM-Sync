@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS kp_control_v3_test.crm_sync_cdc_revisions (
   tabla VARCHAR(64) NOT NULL,
   fila_id BIGINT UNSIGNED NOT NULL,
   revision CHAR(36) NOT NULL,
-  accion ENUM('INSERT', 'UPDATE', 'DELETE') NOT NULL,
+  accion ENUM('INSERT', 'UPDATE', 'DELETE', 'NO_OP') NOT NULL,
   applied_run_id CHAR(36) NOT NULL,
   source_ts_utc DATETIME(6) NULL,
   applied_at_utc DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),

@@ -42,7 +42,9 @@ CREATE TABLE IF NOT EXISTS kp_crm_replica_v3_test.`asignar_clientes` (
   `numdoc` varchar(30) NOT NULL,
   `operacion` varchar(50) NOT NULL,
   `cliente_cuenta_id` bigint(20) UNSIGNED DEFAULT NULL,
-  `name` varchar(150) NOT NULL,
+  -- Nullable in the source contract.  Do not turn a legitimate NULL into an
+  -- empty string: that changes Laravel's observable state.
+  `name` varchar(150) DEFAULT NULL,
   `solicitante_user_id` bigint(20) UNSIGNED DEFAULT NULL,
   `asesor_destino_user_id` bigint(20) UNSIGNED DEFAULT NULL,
   `fecha_solicitud` datetime DEFAULT NULL,

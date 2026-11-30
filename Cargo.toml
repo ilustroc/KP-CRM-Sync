@@ -7,6 +7,11 @@ authors = ["KP INVEST Data Engineering Team"]
 description = "Motor de sincronización incremental y reconciliación de alto rendimiento MariaDB -> MySQL para KP INVEST"
 license = "Proprietary"
 
+[features]
+# Deliberately absent from release builds. Enables deterministic crash points
+# only in integration-test binaries.
+test-fault-injection = []
+
 [lib]
 name = "kp_crm_sync"
 path = "src/lib.rs"
