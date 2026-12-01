@@ -67,3 +67,22 @@ Comando reproducible: `bash scripts/benchmark_cdc16.sh` (`target/cdc16-results/b
 | `delete_multi_fk` | 10,000 | 40,297 ms | 248.15 cambios/s | 12,328 kB (~12.0 MB) | 8,000 deletes + 2,000 `SET NULL` |
 
 Observación arquitectónica: en todas las cargas hasta 10,000 cambios el consumo máximo de memoria física (`VmHWM`) se mantuvo acotado entre **7.2 MB y 12.0 MB**, confirmando un margen amplio para el VPS de 2 GB RAM / 1 vCPU.
+
+---
+
+## 6. Benchmarks de Reportes Incrementales (`NUEVO_GESTOR`) — RUST-REPORT-01
+
+Medición de rendimiento ejecutada en binario `--release` dentro del entorno de laboratorio Docker (`kp_reportes_v16_test`, cartera sintética de **10,000 clientes**), comparando la ruta incremental (`IncrementalReportResolver` + `sp_refresh_nuevo_gestor_incremental_202612`) frente al procedimiento completo de referencia (`sp_refresh_nuevo_gestor_202612`), incluyendo verificación de lectura secuencial (`Handler_read_rnd_next` en sesión MySQL) y pico de memoria (`VmHWM`).
+
+| Clientes afectados | Resolución cambios (`resolve_ms`) | Incremental total (`incremental_total_ms`) | Completo ref. (`full_sp_ms`) | Aceleración (`speedup_x`) | `Handler_read_rnd_next` (inc.) | Pico RSS (`VmHWM`) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 4 ms | 67 ms | 645 ms | **9.63x** | 28 | 10,188 kB (~9.9 MB) |
+| 10 | 13 ms | 242 ms | 1,377 ms | **5.69x** | 201 | 10,048 kB (~9.8 MB) |
+| 100 | 13 ms | 208 ms | 787 ms | **3.78x** | 1,821 | 10,892 kB (~10.6 MB) |
+| 500 | 126 ms | 944 ms | 1,067 ms | **1.13x** | 7,017 | 15,876 kB (~15.5 MB) |
+| 1,000 | 98 ms | 1,932 ms | 2,014 ms | **1.04x** | 18,021 | 22,544 kB (~22.0 MB) |
+
+Notas operativas:
+- Para 1 a 100 clientes afectados (el rango típico de un ciclo CDC de 15 minutos), la ruta incremental reduce el tiempo total entre **3.78x y 9.63x** y mantiene `Handler_read_rnd_next` estrictamente proporcional al subconjunto afectado, evitando el escaneo completo de la cartera.
+- Incluso con 1,000 clientes afectados simultáneamente (10% de la cartera sintética), la memoria física máxima del proceso permanece por debajo de **22.1 MB**.
+

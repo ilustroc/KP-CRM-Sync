@@ -97,7 +97,7 @@ jobs:
 
           docker run --rm --network host -v ${{ github.workspace }}:/workspace mysql:8.0 \
             mysql -h 127.0.0.1 -P 23306 -u root -proot_target_pass \
-            -e "source /workspace/docker/target-init/01_kp_crm_replica.sql; source /workspace/docker/target-init/02_kp_control.sql; source /workspace/docker/target-init/03_kp_reportes.sql; source /workspace/sql/pilot/01_pilot_target_schema.sql; source /workspace/sql/pilot/02_pilot_control_schema.sql; source /workspace/sql/pilot/04_pilot_v3_integrity_and_contract_migration.sql; source /workspace/sql/pilot_v16/01_pilot_v16_target_schema.sql; source /workspace/sql/pilot_v16/02_pilot_v16_control_schema.sql; source /workspace/docker/target-init/04_grants.sql;"
+            -e "source /workspace/docker/target-init/01_kp_crm_replica.sql; source /workspace/docker/target-init/02_kp_control.sql; source /workspace/docker/target-init/03_kp_reportes.sql; source /workspace/sql/pilot/01_pilot_target_schema.sql; source /workspace/sql/pilot/02_pilot_control_schema.sql; source /workspace/sql/pilot/04_pilot_v3_integrity_and_contract_migration.sql; source /workspace/sql/pilot_v16/01_pilot_v16_target_schema.sql; source /workspace/sql/pilot_v16/02_pilot_v16_control_schema.sql; source /workspace/docker/target-init/04_grants.sql; source /workspace/sql/reports_v16/01_lab_reports_schema.sql; source /workspace/sql/reports_v16/02_sp_refresh_nuevo_gestor_202612_lab.sql; source /workspace/sql/reports_v16/03_sp_refresh_nuevo_gestor_incremental_202612.sql; source /workspace/sql/reports_v16/04_lab_reports_grants.sql;"
 
       - name: Run Unit Tests
         run: cargo test --test unit_tests
@@ -123,11 +123,17 @@ jobs:
       - name: Run CDC-16 integration and fault-injection tests
         run: cargo test --features test-fault-injection --test cdc16_integration_tests -- --test-threads=1 --nocapture
 
+      - name: Run incremental report equivalence and recovery tests
+        run: cargo test --test reports_incremental_tests -- --test-threads=1 --nocapture
+
       - name: Benchmark baseline and optimized release with network latency
         run: bash scripts/benchmark_opt01.sh
 
       - name: Run CDC-16 100/500/1000/10000 benchmark suite
         run: bash scripts/benchmark_cdc16.sh
+
+      - name: Run incremental report 1/10/100/500/1000 benchmark suite
+        run: bash scripts/benchmark_reports.sh
 
       - name: Upload reproducible benchmark measurements
         if: always()
@@ -143,6 +149,14 @@ jobs:
         with:
           name: cdc16-benchmark-results
           path: target/cdc16-results/
+          retention-days: 30
+
+      - name: Upload incremental report benchmark measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-incremental-benchmark-results
+          path: target/reports-results/
           retention-days: 30
 
   build-linux-binary:

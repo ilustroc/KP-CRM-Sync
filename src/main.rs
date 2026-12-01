@@ -487,5 +487,90 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
 
             Ok(())
         }
+
+        Commands::Reports(args) => {
+            if args.apply {
+                config.validate_for_apply()?;
+                if !config.execute_reports {
+                    return Err(SyncAppError::Config(error::ConfigError::InvalidValue {
+                        key: "KP_SYNC_EXECUTE_REPORTS".into(),
+                        message:
+                            "KP_SYNC_EXECUTE_REPORTS debe ser true para aplicar reportes (--apply)"
+                                .into(),
+                    }));
+                }
+            }
+
+            let is_dry_run = !args.apply;
+            let periodo = args.periodo.unwrap_or(config.periodo_activo);
+            let target_pool = DbPools::init_target_only(config).await?;
+            let lock_name = sync::lock::DistributedSyncLock::generate_lock_name(
+                &config.source_db_name,
+                &config.target_schema,
+            );
+            let run_id = uuid::Uuid::new_v4();
+            let mut sync_lock = sync::lock::DistributedSyncLock::new(
+                target_pool.clone(),
+                config.control_db.clone(),
+                lock_name,
+                run_id,
+            );
+            sync_lock.acquire(60).await?;
+
+            let res: Result<()> = async {
+                if let Some(ref run_ids_csv) = args.run_id {
+                    let run_ids: Vec<String> = run_ids_csv
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let summary = ReportExecutor::refresh_incremental_for_run_ids(
+                        &target_pool,
+                        &config.target_schema,
+                        &config.control_db,
+                        &config.reports_db,
+                        periodo,
+                        &config.enabled_periods,
+                        !is_dry_run,
+                        &run_ids,
+                    )
+                    .await?;
+                    println!(
+                        "=== REPORTE INCREMENTAL NUEVO_GESTOR ({}) ===\n  Periodo: {}\n  Grupos evaluados: {}\n  Cambios detectados: {}\n  Excepciones: {}\n  Actualizados: {}\n  Resultado: {}\n",
+                        summary.mode,
+                        summary.periodo,
+                        summary.grupos_evaluados,
+                        summary.cambios_detectados,
+                        summary.excepciones,
+                        summary.actualizados,
+                        summary.resultado
+                    );
+                } else {
+                    let count = ReportExecutor::process_pending_reports_incremental(
+                        &target_pool,
+                        &config.target_schema,
+                        &config.control_db,
+                        &config.reports_db,
+                        &config.enabled_periods,
+                        true,
+                        !is_dry_run,
+                    )
+                    .await?;
+                    println!(
+                        "=== COLA INCREMENTAL DE REPORTES ({}) ===\n  Tareas procesadas: {}\n  Esquema reportes:  {}\n",
+                        if is_dry_run { "SIMULACIÓN" } else { "APPLY" },
+                        count,
+                        config.reports_db
+                    );
+                }
+                Ok(())
+            }
+            .await;
+
+            let unlock_res = sync_lock.release().await;
+            res?;
+            unlock_res?;
+            Ok(())
+        }
     }
 }

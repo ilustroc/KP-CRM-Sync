@@ -45,6 +45,28 @@ pub enum Commands {
 
     /// Inicializa una réplica desde cero o valida el snapshot consistente inicial
     Bootstrap(BootstrapArgs),
+
+    /// Ejecuta el refresco incremental de reportes (NUEVO_GESTOR) desde cambios persistidos
+    Reports(ReportsArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ReportsArgs {
+    /// Ejecuta en modo simulación sin modificar tablas de reportes ni marcar cola completada
+    #[arg(long, default_value_t = false)]
+    pub dry_run: bool,
+
+    /// Aplica el refresco incremental en el esquema de reportes configurado
+    #[arg(long, default_value_t = false)]
+    pub apply: bool,
+
+    /// Periodo YYYYMM a procesar (por defecto KP_SYNC_PERIODO_ACTIVO)
+    #[arg(long)]
+    pub periodo: Option<u32>,
+
+    /// Lista opcional de run_id separados por coma (si se omite, consume crm_sync_reportes_pendientes)
+    #[arg(long)]
+    pub run_id: Option<String>,
 }
 
 #[derive(Args, Debug, Clone)]

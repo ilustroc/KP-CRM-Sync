@@ -319,16 +319,32 @@ impl SyncEngine {
         }
 
         if run_reports && loop_error.is_none() {
-            match ReportExecutor::process_pending_reports(
-                &self.target_pool,
-                &self.config.control_db,
-                &self.config.reports_db,
-                &self.config.enabled_periods,
-                self.config.execute_reports,
-                !is_dry_run,
-            )
-            .await
-            {
+            let res = match self.config.report_mode() {
+                crate::config::ReportMode::Incremental => {
+                    ReportExecutor::process_pending_reports_incremental(
+                        &self.target_pool,
+                        &self.config.target_schema,
+                        &self.config.control_db,
+                        &self.config.reports_db,
+                        &self.config.enabled_periods,
+                        self.config.execute_reports,
+                        !is_dry_run,
+                    )
+                    .await
+                }
+                crate::config::ReportMode::Full => {
+                    ReportExecutor::process_pending_reports(
+                        &self.target_pool,
+                        &self.config.control_db,
+                        &self.config.reports_db,
+                        &self.config.enabled_periods,
+                        self.config.execute_reports,
+                        !is_dry_run,
+                    )
+                    .await
+                }
+            };
+            match res {
                 Ok(reps) => summary.reportes_procesados = reps,
                 Err(e) => {
                     tracing::warn!(error = %e, "Fallo durante refresco de reportes pendientes v3");
@@ -575,16 +591,32 @@ impl SyncEngine {
         // 6. Procesamiento seguro de reportes pendientes
         if run_reports && loop_error.is_none() {
             tracing::info!("Verificando cola de reportes pendientes tras replicación...");
-            match ReportExecutor::process_pending_reports(
-                &self.target_pool,
-                &self.config.control_db,
-                &self.config.reports_db,
-                &self.config.enabled_periods,
-                self.config.execute_reports,
-                !is_dry_run,
-            )
-            .await
-            {
+            let res = match self.config.report_mode() {
+                crate::config::ReportMode::Incremental => {
+                    ReportExecutor::process_pending_reports_incremental(
+                        &self.target_pool,
+                        &self.config.target_schema,
+                        &self.config.control_db,
+                        &self.config.reports_db,
+                        &self.config.enabled_periods,
+                        self.config.execute_reports,
+                        !is_dry_run,
+                    )
+                    .await
+                }
+                crate::config::ReportMode::Full => {
+                    ReportExecutor::process_pending_reports(
+                        &self.target_pool,
+                        &self.config.control_db,
+                        &self.config.reports_db,
+                        &self.config.enabled_periods,
+                        self.config.execute_reports,
+                        !is_dry_run,
+                    )
+                    .await
+                }
+            };
+            match res {
                 Ok(reps) => summary.reportes_procesados = reps,
                 Err(e) => {
                     tracing::warn!(error = %e, "Fallo durante refresco de reportes pendientes");

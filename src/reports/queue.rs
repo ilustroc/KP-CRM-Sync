@@ -136,4 +136,88 @@ impl ReportQueue {
 
         Ok(())
     }
+
+    /// Recupera tareas atascadas en 'in_progress' tras caída del proceso (> 15 minutos)
+    pub async fn recover_stale_in_progress(pool: &MySqlPool, control_db: &str) -> Result<u64> {
+        let sql = format!(
+            "UPDATE `{}`.`crm_sync_reportes_pendientes` \
+             SET estado = 'failed', \
+                 ultimo_error = COALESCE(ultimo_error, 'recovered: stale in_progress report task'), \
+                 updated_at_utc = UTC_TIMESTAMP(6) \
+             WHERE estado = 'in_progress' \
+               AND updated_at_utc < UTC_TIMESTAMP(6) - INTERVAL 15 MINUTE",
+            control_db
+        );
+        Ok(sqlx::query(&sql)
+            .execute(pool)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: format!("{}.crm_sync_reportes_pendientes", control_db),
+                source: e,
+            })?
+            .rows_affected())
+    }
+
+    /// Recupera tareas pendientes o fallidas (incluyendo recuperación previa de huérfanas)
+    pub async fn fetch_pending_incremental(
+        pool: &MySqlPool,
+        control_db: &str,
+        limit: usize,
+    ) -> Result<Vec<PendingReportItem>> {
+        let _ = Self::recover_stale_in_progress(pool, control_db).await?;
+        Self::fetch_pending(pool, control_db, limit).await
+    }
+
+    /// Actualiza en bloque el estado de múltiples tareas coalescidas
+    pub async fn mark_batch_status(
+        pool: &MySqlPool,
+        control_db: &str,
+        ids: &[u64],
+        nuevo_estado: &str,
+        error_msg: Option<&str>,
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        for chunk in ids.chunks(200) {
+            let ph = vec!["?"; chunk.len()].join(",");
+            let sql = if nuevo_estado == "completed" {
+                format!(
+                    "UPDATE `{}`.`crm_sync_reportes_pendientes` \
+                     SET estado = 'completed', ultimo_error = NULL, completed_at_utc = UTC_TIMESTAMP(6), updated_at_utc = UTC_TIMESTAMP(6) \
+                     WHERE id IN ({})",
+                    control_db, ph
+                )
+            } else if nuevo_estado == "in_progress" {
+                format!(
+                    "UPDATE `{}`.`crm_sync_reportes_pendientes` \
+                     SET estado = 'in_progress', updated_at_utc = UTC_TIMESTAMP(6) \
+                     WHERE id IN ({})",
+                    control_db, ph
+                )
+            } else {
+                format!(
+                    "UPDATE `{}`.`crm_sync_reportes_pendientes` \
+                     SET estado = ?, intentos = intentos + 1, ultimo_error = ?, updated_at_utc = UTC_TIMESTAMP(6) \
+                     WHERE id IN ({})",
+                    control_db, ph
+                )
+            };
+
+            let mut q = sqlx::query(&sql);
+            if nuevo_estado != "completed" && nuevo_estado != "in_progress" {
+                q = q.bind(nuevo_estado).bind(error_msg);
+            }
+            for id in chunk {
+                q = q.bind(*id);
+            }
+            q.execute(pool)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("{}.crm_sync_reportes_pendientes", control_db),
+                    source: e,
+                })?;
+        }
+        Ok(())
+    }
 }

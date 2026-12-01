@@ -11,6 +11,12 @@ pub enum CdcProtocol {
     V3,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportMode {
+    Full,
+    Incremental,
+}
+
 #[derive(Clone)]
 pub struct AppConfig {
     pub protocol: CdcProtocol,
@@ -347,6 +353,23 @@ impl AppConfig {
             return Err(ConfigError::ApplyNotAllowed.into());
         }
         Ok(())
+    }
+
+    /// Modo de ejecución de reportes (`KP_SYNC_REPORT_MODE=incremental|full`),
+    /// usando incremental por defecto para protocolo CDC-16 V3 y completo para LegacyV2.
+    pub fn report_mode(&self) -> ReportMode {
+        match std::env::var("KP_SYNC_REPORT_MODE")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("full") => ReportMode::Full,
+            Some("incremental") => ReportMode::Incremental,
+            _ => match self.protocol {
+                CdcProtocol::V3 => ReportMode::Incremental,
+                CdcProtocol::LegacyV2 => ReportMode::Full,
+            },
+        }
     }
 }
 

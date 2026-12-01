@@ -1,0 +1,694 @@
+use kp_crm_sync::audit::AuditLogger;
+use kp_crm_sync::cdc::consumer::MariaDbCdcV3Reader;
+use kp_crm_sync::config::{AppConfig, CdcProtocol};
+use kp_crm_sync::database::DbPools;
+use kp_crm_sync::domain::manifest::ManifestV3;
+use kp_crm_sync::domain::table::CrmTable;
+use kp_crm_sync::reports::{IncrementalReportResolver, ReportExecutor};
+use kp_crm_sync::sync::SyncEngine;
+use sqlx::{MySqlPool, Row};
+use std::collections::BTreeMap;
+
+fn reports_lab_config() -> AppConfig {
+    let source_url = std::env::var("KP_CDC16_SOURCE_URL").unwrap_or_else(|_| {
+        "mysql://kp_sync_source:source_secret_pass@127.0.0.1:13306/kp_crm_cdc16_testing".into()
+    });
+    let target_url = std::env::var("KP_CDC16_TARGET_URL").unwrap_or_else(|_| {
+        "mysql://kp_sync_target:target_secret_pass@127.0.0.1:23306/kp_crm_replica_v16_test".into()
+    });
+    let source_db_name = kp_crm_sync::config::extract_db_name_from_url(&source_url)
+        .unwrap_or_else(|| "kp_crm_cdc16_testing".into());
+
+    AppConfig {
+        protocol: CdcProtocol::V3,
+        environment: "local".into(),
+        allow_apply: true,
+        log_format: "text".into(),
+        periodo_activo: 202612,
+        enabled_periods: vec![202611, 202612],
+        execute_reports: true,
+        source_url,
+        source_max_connections: 4,
+        source_min_connections: 1,
+        source_timeout_secs: 30,
+        target_url,
+        target_schema: "kp_crm_replica_v16_test".into(),
+        target_max_connections: 4,
+        target_min_connections: 1,
+        target_timeout_secs: 30,
+        control_db: "kp_control_v16_test".into(),
+        reports_db: "kp_reportes_v16_test".into(),
+        authorized_source_dbs: vec!["kp_crm_cdc16_testing".into()],
+        source_db_name,
+        batch_size: 500,
+        max_budget_secs: 120,
+        retry_attempts: 3,
+        retry_backoff_ms: 50,
+        enabled_tables: CrmTable::all_in_dependency_order()
+            .iter()
+            .map(|t| t.table_name().to_string())
+            .collect(),
+    }
+}
+
+async fn reset_reports_lab() -> (AppConfig, DbPools) {
+    let cfg = reports_lab_config();
+    let pools = DbPools::init(&cfg).await.unwrap();
+    let manifest = ManifestV3::get();
+    sqlx::query(
+        "UPDATE crm_sync_state_v3 SET capture_active = 1, manifest_sha256 = ? WHERE id = 1",
+    )
+    .bind(&manifest.sha256)
+    .execute(&pools.source)
+    .await
+    .unwrap();
+
+    for table in CrmTable::all_in_dependency_order().iter().rev() {
+        sqlx::query(&format!("DELETE FROM `{}`", table.table_name()))
+            .execute(&pools.source)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "DELETE FROM `{}`.`{}`",
+            cfg.target_schema,
+            table.table_name()
+        ))
+        .execute(&pools.target)
+        .await
+        .unwrap();
+    }
+    sqlx::query("DELETE FROM crm_sync_dirty_v3")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+
+    for ct in [
+        "crm_sync_cdc_revisions",
+        "crm_sync_cambios",
+        "crm_sync_reportes_pendientes",
+        "crm_sync_runs",
+        "crm_sync_locks",
+        "crm_sync_state_local",
+    ] {
+        sqlx::query(&format!("DELETE FROM `{}`.`{}`", cfg.control_db, ct))
+            .execute(&pools.target)
+            .await
+            .unwrap();
+    }
+
+    for rt in [
+        "asignaciones",
+        "asignaciones_excluidas_202612",
+        "asignaciones_log_gestores",
+    ] {
+        sqlx::query(&format!("DELETE FROM `{}`.`{}`", cfg.reports_db, rt))
+            .execute(&pools.target)
+            .await
+            .unwrap();
+    }
+
+    let state = MariaDbCdcV3Reader::new(pools.source.clone())
+        .get_state_v3()
+        .await
+        .unwrap();
+    let mut tx = pools.target.begin().await.unwrap();
+    AuditLogger::set_local_baseline_tx_v3(
+        &mut tx,
+        &cfg.control_db,
+        &state.epoch,
+        &state.manifest_sha256,
+        None,
+        None,
+        Some("reports lab baseline"),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    (cfg, pools)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AsignacionRowSnapshot {
+    id: u64,
+    periodo: i32,
+    documento: String,
+    entidad: Option<String>,
+    cosecha: Option<String>,
+    gestor_asignado: String,
+    nuevo_gestor: Option<String>,
+    flg_cuentas: i32,
+    deuda_capital: String,
+    acum_pago: String,
+}
+
+async fn snapshot_asignaciones(
+    pool: &MySqlPool,
+    reports_db: &str,
+) -> BTreeMap<u64, AsignacionRowSnapshot> {
+    let rows = sqlx::query(&format!(
+        "SELECT ID, PERIODO, DOCUMENTO, ENTIDAD, COSECHA, GESTOR_ASIGNADO, NUEVO_GESTOR, FLG_CUENTAS, CAST(DEUDA_CAPITAL AS CHAR) AS DC, CAST(ACUM_PAGO AS CHAR) AS AP FROM `{reports_db}`.asignaciones ORDER BY ID ASC"
+    ))
+    .fetch_all(pool)
+    .await
+    .unwrap();
+
+    let mut map = BTreeMap::new();
+    for r in rows {
+        let id: u64 = r.get("ID");
+        map.insert(
+            id,
+            AsignacionRowSnapshot {
+                id,
+                periodo: r.get("PERIODO"),
+                documento: r.get("DOCUMENTO"),
+                entidad: r.get("ENTIDAD"),
+                cosecha: r.get("COSECHA"),
+                gestor_asignado: r.get("GESTOR_ASIGNADO"),
+                nuevo_gestor: r.get("NUEVO_GESTOR"),
+                flg_cuentas: r.get("FLG_CUENTAS"),
+                deuda_capital: r.get("DC"),
+                acum_pago: r.get("AP"),
+            },
+        );
+    }
+    map
+}
+
+#[tokio::test]
+async fn report_01_equivalence_full_vs_incremental_crud_and_rules() {
+    let (mut cfg, pools) = reset_reports_lab().await;
+    // Primero sincronizar sin ejecutar reportes para simular estado inicial, luego ejecutar reportes incrementalmente
+    cfg.execute_reports = false;
+
+    // 1. Estado base en CRM origen
+    sqlx::query(
+        "INSERT INTO users (id,name,email,role,password) VALUES \
+         (1,'Ana\u{00A0}Perez ','ana@t.test','asesor','pw'), \
+         (2,'Luis Silva','luis@t.test','asesor','pw'), \
+         (3,'   ','vacio@t.test','asesor','pw')",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO clientes_cuentas (id,numdoc,operacion,entidad,cosecha,deuda_capital) VALUES \
+         (10,'00010001','OP-1','BCP','2026-01',100.00), \
+         (11,'00010001','OP-2','BCP','2026-01',200.00), \
+         (12,'00010002','OP-DUP','BBVA','2026-01',300.00), \
+         (13,'00010002','OP-DUP','IBK','2026-02',400.00), \
+         (14,'00010003','OP-FB','BCP','2026-01',500.00), \
+         (15,'00010004','OP-MV','BCP','2026-01',600.00), \
+         (16,'00010004','OP-OTH','BCP','2026-09',700.00)",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO asignar_clientes (id,cliente_cuenta_id,numdoc,operacion,asesor_destino_user_id,name,fecha_solicitud,estado) VALUES \
+         (100,10,'00010001','OP-1',1,'Ana Perez','2026-12-01 08:00:00','aprobada'), \
+         (101,11,'00010001','OP-2',1,'Ana Perez','2026-12-01 08:00:00','aprobada'), \
+         (102,12,'00010002','OP-DUP',1,'Ana Perez','2026-12-01 08:00:00','aprobada'), \
+         (103,NULL,'00010002','OP-DUP',2,'Luis Silva','2026-12-01 09:00:00','aprobada'), \
+         (104,13,'00010002','OP-DUP',2,'Luis Silva','2026-12-01 08:00:00','aprobada'), \
+         (105,NULL,'00010003','OP-FB',2,'Luis Silva',NULL,'aprobada'), \
+         (106,NULL,'00010003','OP-FB',1,'Ana Perez','2026-12-01 07:00:00','aprobada'), \
+         (107,NULL,'00010003','OP-FB',2,'Luis Silva','2026-12-01 10:00:00','rechazada'), \
+         (108,15,'00010004','OP-MV',1,'Ana Perez','2026-12-01 08:00:00','aprobada'), \
+         (110,16,'00010004','OP-OTH',2,'Luis Silva','2026-12-01 08:00:00','aprobada')",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+
+    let engine = SyncEngine::new(pools.source.clone(), pools.target.clone(), cfg.clone());
+    engine
+        .run_incremental_sync(&[], 500, 60, false, false)
+        .await
+        .unwrap();
+
+    // Limpiar cola inicial y poblar cartera sintética en 202612 + periodo histórico 202611
+    sqlx::query(&format!(
+        "DELETE FROM `{}`.crm_sync_reportes_pendientes",
+        cfg.control_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignaciones (ID,PERIODO,DOCUMENTO,ENTIDAD,COSECHA,GESTOR_ASIGNADO,NUEVO_GESTOR,FLG_CUENTAS,DEUDA_CAPITAL,ACUM_PAGO) VALUES \
+         (1,202612,'00010001','BCP','2026-01','HIST_1','Ana Perez',2,300.00,10.00), \
+         (2,202612,'00010002','BBVA','2026-01','HIST_2','Ana Perez',1,300.00,20.00), \
+         (3,202612,'00010002','IBK','2026-02','HIST_3','Luis Silva',1,400.00,30.00), \
+         (4,202612,'00010003','BCP','2026-01','HIST_4','Ana Perez',1,500.00,40.00), \
+         (5,202612,'00010004','BCP','2026-01','HIST_5','Ana Perez',1,600.00,50.00), \
+         (6,202612,'00010004','BCP','2026-09','HIST_6','Luis Silva',1,700.00,60.00), \
+         (7,202611,'00010001','BCP','2026-01','HIST_OLD','HIST_OLD',2,300.00,99.00)",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    // 2. Mutaciones combinadas en CRM (INSERT, UPDATE en users y asignar_clientes, UPDATE/INSERT en clientes_cuentas)
+    // 2a. Cambiar nombre de user 1 ('Ana Perez' -> 'Ana\u{00A0}Perez\u{00A0}V2') -> afecta a 00010001 (BCP), 00010002 (BBVA), 00010003 (BCP), 00010004 (BCP 2026-01)
+    sqlx::query("UPDATE users SET name = 'Ana\u{00A0}Perez\u{00A0}V2 ' WHERE id = 1")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    // 2b. Reasignar cuenta 11 (la segunda de 00010001) a Luis Silva? No, mantener mismo gestor o probar transición a otro gestor en todas las cuentas:
+    // Agregar nueva asignación aprobada con fecha más reciente para OP-FB de 00010003 -> gana Luis Silva sobre id=106!
+    sqlx::query(
+        "INSERT INTO asignar_clientes (id,cliente_cuenta_id,numdoc,operacion,asesor_destino_user_id,name,fecha_solicitud,estado) \
+         VALUES (109,NULL,'00010003','OP-FB',2,'Luis Silva','2026-12-01 11:00:00','aprobada')",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+    // 2c. Mover cuenta 15 de cosecha '2026-01' -> '2026-09' y reemplazar cuenta en '2026-01' con cuenta 16 asignada a Luis Silva
+    sqlx::query("UPDATE clientes_cuentas SET cosecha = '2026-09' WHERE id = 15")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    // Esperamos exception en 2026-09 si tiene 2 cuentas vs FLG_CUENTAS=1; mantengamos 1 cuenta moviendo una nueva sin conflicto:
+    // Reasignemos cuenta 15 de vuelta y probemos DELETE de cuenta duplicada o cambio limpio en 00010004 ('2026-01') -> Luis Silva
+    sqlx::query("UPDATE clientes_cuentas SET cosecha = '2026-01' WHERE id = 15")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE asignar_clientes SET asesor_destino_user_id = 2, name = 'Luis Silva', fecha_solicitud = '2026-12-01 12:00:00' WHERE id = 108")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+
+    engine
+        .run_incremental_sync(&[], 500, 60, false, false)
+        .await
+        .unwrap();
+
+    // Guardar imagen pre-reporte para comparar full SP vs incremental SP desde el mismo estado inicial
+    let pre_snapshot = snapshot_asignaciones(&pools.target, &cfg.reports_db).await;
+
+    // Ejecutar ruta incremental vía cola persistida + resolver crm_sync_cambios
+    cfg.execute_reports = true;
+    let processed = ReportExecutor::process_pending_reports_incremental(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.control_db,
+        &cfg.reports_db,
+        &cfg.enabled_periods,
+        cfg.execute_reports,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(processed > 0);
+    let inc_snapshot = snapshot_asignaciones(&pools.target, &cfg.reports_db).await;
+
+    // Verificar invariantes no negociables en destino
+    assert_eq!(
+        inc_snapshot[&1].nuevo_gestor.as_deref(),
+        Some("Ana Perez V2")
+    );
+    assert_eq!(
+        inc_snapshot[&2].nuevo_gestor.as_deref(),
+        Some("Ana Perez V2")
+    );
+    assert_eq!(inc_snapshot[&3].nuevo_gestor.as_deref(), Some("Luis Silva"));
+    assert_eq!(inc_snapshot[&4].nuevo_gestor.as_deref(), Some("Luis Silva"));
+    assert_eq!(inc_snapshot[&5].nuevo_gestor.as_deref(), Some("Luis Silva"));
+    assert_eq!(inc_snapshot[&6].nuevo_gestor.as_deref(), Some("Luis Silva")); // grupo distinto (2026-09) intacto
+    assert_eq!(inc_snapshot[&7].nuevo_gestor.as_deref(), Some("HIST_OLD")); // periodo histórico 202611 intacto
+    for (id, before) in &pre_snapshot {
+        let after = &inc_snapshot[id];
+        assert_eq!(after.gestor_asignado, before.gestor_asignado);
+        assert_eq!(after.flg_cuentas, before.flg_cuentas);
+        assert_eq!(after.deuda_capital, before.deuda_capital);
+        assert_eq!(after.acum_pago, before.acum_pago);
+    }
+
+    // Restaurar pre_snapshot y ejecutar procedimiento completo de referencia sp_refresh_nuevo_gestor_202612
+    for row in pre_snapshot.values() {
+        sqlx::query(&format!(
+            "UPDATE `{}`.asignaciones SET NUEVO_GESTOR = ? WHERE ID = ?",
+            cfg.reports_db
+        ))
+        .bind(&row.nuevo_gestor)
+        .bind(row.id)
+        .execute(&pools.target)
+        .await
+        .unwrap();
+    }
+    sqlx::query(&format!(
+        "CALL `{}`.sp_refresh_nuevo_gestor_202612(202612, 1)",
+        cfg.reports_db
+    ))
+    .fetch_all(&pools.target)
+    .await
+    .unwrap();
+    let full_snapshot = snapshot_asignaciones(&pools.target, &cfg.reports_db).await;
+
+    assert_eq!(
+        inc_snapshot, full_snapshot,
+        "Equivalencia estricta fila por fila entre procedimiento incremental y procedimiento completo"
+    );
+
+    // Verificar auditoría en asignaciones_log_gestores
+    let logs: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.asignaciones_log_gestores WHERE periodo = 202612",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(logs, 8); // 4 actualizaciones incrementales + 4 del full
+}
+
+#[tokio::test]
+async fn report_02_exclusions_and_exceptions_equivalence() {
+    let (mut cfg, pools) = reset_reports_lab().await;
+    cfg.execute_reports = false;
+
+    sqlx::query(
+        "INSERT INTO users (id,name,email,role,password) VALUES \
+         (1,'Maria Gomez','m@t.test','asesor','pw'), \
+         (2,'Cancelados','c@t.test','asesor','pw'), \
+         (3,'Consorcio De Abogados Del Perú','ca@t.test','asesor','pw'), \
+         (4,'Recupera Asociados','ra@t.test','asesor','pw'), \
+         (5,'Carlos Vega','cv@t.test','asesor','pw')",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO clientes_cuentas (id,numdoc,operacion,entidad,cosecha) VALUES \
+         (1,'DOC-EXC','OP-1','BCP','2026-01'), \
+         (2,'DOC-REINC','OP-2','BCP','2026-01'), \
+         (3,'DOC-MULT','OP-3A','BCP','2026-01'), \
+         (4,'DOC-MULT','OP-3B','BCP','2026-01'), \
+         (5,'DOC-SINASIG','OP-4','BCP','2026-01'), \
+         (6,'DOC-CTAS','OP-5','BCP','2026-01')",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO asignar_clientes (id,cliente_cuenta_id,numdoc,operacion,asesor_destino_user_id,name,fecha_solicitud,estado) VALUES \
+         (1,1,'DOC-EXC','OP-1',2,'Cancelados','2026-12-01 10:00:00','aprobada'), \
+         (2,2,'DOC-REINC','OP-2',1,'Maria Gomez','2026-12-01 10:00:00','aprobada'), \
+         (3,3,'DOC-MULT','OP-3A',1,'Maria Gomez','2026-12-01 10:00:00','aprobada'), \
+         (4,4,'DOC-MULT','OP-3B',5,'Carlos Vega','2026-12-01 10:00:00','aprobada'), \
+         (5,6,'DOC-CTAS','OP-5',1,'Maria Gomez','2026-12-01 10:00:00','aprobada')",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+
+    let engine = SyncEngine::new(pools.source.clone(), pools.target.clone(), cfg.clone());
+    let sync_sum = engine
+        .run_incremental_sync(&[], 500, 60, false, false)
+        .await
+        .unwrap();
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignaciones (ID,PERIODO,DOCUMENTO,ENTIDAD,COSECHA,GESTOR_ASIGNADO,NUEVO_GESTOR,FLG_CUENTAS,DEUDA_CAPITAL,ACUM_PAGO) VALUES \
+         (10,202612,'DOC-EXC','BCP','2026-01','Maria Gomez','Maria Gomez',1,100.00,0.00), \
+         (11,202612,'DOC-MULT','BCP','2026-01','Maria Gomez','Maria Gomez',2,200.00,0.00), \
+         (12,202612,'DOC-SINASIG','BCP','2026-01','Maria Gomez','Maria Gomez',1,100.00,0.00), \
+         (13,202612,'DOC-CTAS','BCP','2026-01','Maria Gomez','Maria Gomez',2,100.00,0.00)",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignaciones_excluidas_202612 (ID,PERIODO,DOCUMENTO,ENTIDAD,COSECHA,GESTOR_ASIGNADO,NUEVO_GESTOR,FLG_CUENTAS,DEUDA_CAPITAL,ACUM_PAGO) VALUES \
+         (20,202612,'DOC-REINC','BCP','2026-01','Cancelados','Cancelados',1,100.00,0.00)",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    // 1. Simulación debe detectar las 5 excepciones exactas y clasificarlas igual que el procedimiento completo
+    let dry_summary = ReportExecutor::refresh_incremental_for_run_ids(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.control_db,
+        &cfg.reports_db,
+        202612,
+        &cfg.enabled_periods,
+        false,
+        &[sync_sum.run_id.to_string()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(dry_summary.excepciones, 5, "summary={dry_summary:?}");
+    assert_eq!(dry_summary.cambios_detectados, 0);
+    assert_eq!(dry_summary.resultado, "REQUIERE REVISION");
+
+    let arr = dry_summary.excepciones_json.as_array().unwrap();
+    let acciones: BTreeMap<String, String> = arr
+        .iter()
+        .map(|v| {
+            (
+                v["documento"].as_str().unwrap().to_string(),
+                v["accion"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(acciones["DOC-EXC"], "EXCLUIR");
+    assert_eq!(acciones["DOC-REINC"], "REINCORPORAR");
+    assert_eq!(acciones["DOC-MULT"], "REVISAR OPERACIONES");
+    assert_eq!(acciones["DOC-SINASIG"], "REVISAR ASIGNACION");
+    assert_eq!(acciones["DOC-CTAS"], "REVISAR CUENTAS");
+
+    // 2. En modo apply=1 debe fallar cerrado sin mutar asignaciones (equivalente al full SP)
+    cfg.execute_reports = true;
+    let err = ReportExecutor::process_pending_reports_incremental(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.control_db,
+        &cfg.reports_db,
+        &cfg.enabled_periods,
+        true,
+        true,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("Existen excepciones"), "{err}");
+
+    let err_full = sqlx::query(&format!(
+        "CALL `{}`.sp_refresh_nuevo_gestor_202612(202612, 1)",
+        cfg.reports_db
+    ))
+    .fetch_all(&pools.target)
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err_full.contains("Existen excepciones"), "{err_full}");
+
+    let untouched: String = sqlx::query(&format!(
+        "SELECT NUEVO_GESTOR FROM `{}`.asignaciones WHERE ID = 10",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(untouched, "Maria Gomez");
+}
+
+#[tokio::test]
+async fn report_03_shared_lock_recovery_idempotency_and_no_full_cartera_scan() {
+    let (mut cfg, pools) = reset_reports_lab().await;
+    cfg.execute_reports = false;
+
+    // 1. Poblar cartera de fondo (2,000 filas sin cambios + 1 cliente afectado)
+    sqlx::query("INSERT INTO users (id,name,email,role,password) VALUES (1,'Gestor Inicial','gi@t.test','asesor','pw'),(2,'Gestor Nuevo','gn@t.test','asesor','pw')")
+        .execute(&pools.source).await.unwrap();
+    sqlx::query("INSERT INTO clientes_cuentas (id,numdoc,operacion,entidad,cosecha) VALUES (1,'DOC-TARGET','OP-TGT','BCP','2026-01')")
+        .execute(&pools.source).await.unwrap();
+    sqlx::query("INSERT INTO asignar_clientes (id,cliente_cuenta_id,numdoc,operacion,asesor_destino_user_id,name,fecha_solicitud,estado) VALUES (1,1,'DOC-TARGET','OP-TGT',1,'Gestor Inicial','2026-12-01 08:00:00','aprobada')")
+        .execute(&pools.source).await.unwrap();
+
+    let engine = SyncEngine::new(pools.source.clone(), pools.target.clone(), cfg.clone());
+    engine
+        .run_incremental_sync(&[], 500, 60, false, false)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "DELETE FROM `{}`.crm_sync_reportes_pendientes",
+        cfg.control_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignaciones (ID,PERIODO,DOCUMENTO,ENTIDAD,COSECHA,GESTOR_ASIGNADO,NUEVO_GESTOR,FLG_CUENTAS,DEUDA_CAPITAL,ACUM_PAGO) VALUES (1,202612,'DOC-TARGET','BCP','2026-01','Gestor Inicial','Gestor Inicial',1,100.00,10.00)",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    for base in (2..2002usize).step_by(500) {
+        let count = (2002 - base).min(500);
+        let vals: Vec<String> = (0..count)
+            .map(|i| {
+                let id = base + i;
+                format!("({id},202612,'BG-{id:06}','BCP','2026-01','Gestor Inicial','Gestor Inicial',1,50.00,5.00)")
+            })
+            .collect();
+        sqlx::query(&format!(
+            "INSERT INTO `{}`.asignaciones (ID,PERIODO,DOCUMENTO,ENTIDAD,COSECHA,GESTOR_ASIGNADO,NUEVO_GESTOR,FLG_CUENTAS,DEUDA_CAPITAL,ACUM_PAGO) VALUES {}",
+            cfg.reports_db,
+            vals.join(",")
+        ))
+        .execute(&pools.target)
+        .await
+        .unwrap();
+    }
+
+    // Cambio en 1 cliente
+    sqlx::query("UPDATE asignar_clientes SET asesor_destino_user_id = 2, name = 'Gestor Nuevo', fecha_solicitud = '2026-12-01 09:00:00' WHERE id = 1")
+        .execute(&pools.source).await.unwrap();
+    engine
+        .run_incremental_sync(&[], 500, 60, false, false)
+        .await
+        .unwrap();
+
+    // 2. Bloqueo compartido kp_reportes_asignaciones_carga: contención debe fallar cerrado
+    let mut lock_conn = pools.target.acquire().await.unwrap();
+    let got: i32 = sqlx::query("SELECT GET_LOCK('kp_reportes_asignaciones_carga', 0)")
+        .fetch_one(&mut *lock_conn)
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(got, 1);
+
+    let lock_err = ReportExecutor::process_pending_reports_incremental(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.control_db,
+        &cfg.reports_db,
+        &cfg.enabled_periods,
+        true,
+        true,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        lock_err.contains("Existe otro proceso activo"),
+        "{lock_err}"
+    );
+
+    let _: i32 = sqlx::query("SELECT RELEASE_LOCK('kp_reportes_asignaciones_carga')")
+        .fetch_one(&mut *lock_conn)
+        .await
+        .unwrap()
+        .get(0);
+    drop(lock_conn);
+
+    // 3. Simular tarea huérfana 'in_progress' tras caída del proceso (> 15 min) y validar recuperación
+    sqlx::query(&format!(
+        "UPDATE `{}`.crm_sync_reportes_pendientes SET estado = 'in_progress', intentos = 1, updated_at_utc = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 20 MINUTE)",
+        cfg.control_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    // Ejecutar con cuenta acotada kp_sync_reports_v16 y verificar bajo Handler_read_rnd_next (sin full cartera scan)
+    let reports_pool = MySqlPool::connect(&format!(
+        "mysql://kp_sync_reports_v16:reports_v16_secret_pass@127.0.0.1:23306/{}",
+        cfg.reports_db
+    ))
+    .await
+    .unwrap();
+    let mut sess = reports_pool.acquire().await.unwrap();
+    let rnd_before: u64 = sqlx::query("SHOW SESSION STATUS LIKE 'Handler_read_rnd_next'")
+        .fetch_one(&mut *sess)
+        .await
+        .unwrap()
+        .try_get::<String, _>(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let run_id_row: String = sqlx::query(&format!(
+        "SELECT run_id FROM `{}`.crm_sync_reportes_pendientes LIMIT 1",
+        cfg.control_db
+    ))
+    .fetch_one(&mut *sess)
+    .await
+    .unwrap()
+    .get(0);
+    let groups = IncrementalReportResolver::resolve_affected_groups_for_runs(
+        &reports_pool,
+        &cfg.control_db,
+        &cfg.target_schema,
+        std::slice::from_ref(&run_id_row),
+    )
+    .await
+    .unwrap();
+    assert_eq!(groups.len(), 1);
+    let groups_json = serde_json::to_string(&groups).unwrap();
+    sqlx::query(&format!(
+        "CALL `{}`.sp_refresh_nuevo_gestor_incremental_202612(202612, 1, '11111111-1111-1111-1111-111111111111', ?)",
+        cfg.reports_db
+    ))
+    .bind(&groups_json)
+    .fetch_one(&mut *sess)
+    .await
+    .unwrap();
+    let rnd_after: u64 = sqlx::query("SHOW SESSION STATUS LIKE 'Handler_read_rnd_next'")
+        .fetch_one(&mut *sess)
+        .await
+        .unwrap()
+        .try_get::<String, _>(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let delta_rnd = rnd_after - rnd_before;
+    assert!(
+        delta_rnd < 200,
+        "La ruta incremental no debe ejecutar full scan sobre las 2,000+ filas de cartera (Handler_read_rnd_next delta={delta_rnd})"
+    );
+    drop(sess);
+
+    // 4. Idempotencia ante reintento / recuperación post-COMMIT: procesar cola huérfana tras ya aplicado no duplica log
+    let completed = ReportExecutor::process_pending_reports_incremental(
+        &reports_pool,
+        &cfg.target_schema,
+        &cfg.control_db,
+        &cfg.reports_db,
+        &cfg.enabled_periods,
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(completed, 1);
+
+    let log_cnt: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.asignaciones_log_gestores WHERE reporte_id = 1",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(
+        log_cnt, 1,
+        "Idempotencia: no debe duplicar logs en asignaciones_log_gestores"
+    );
+}

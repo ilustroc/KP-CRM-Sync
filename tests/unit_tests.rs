@@ -484,3 +484,88 @@ fn rust16_extract_authorized_scope_preserves_all_columns_and_excludes_secrets() 
     assert!(!uobj.contains_key("remember_token"));
     assert!(!uobj.contains_key("data"));
 }
+
+#[test]
+fn rust16_report_resolver_extracts_insert_update_delete_before_after_images() {
+    use kp_crm_sync::reports::incremental::{
+        AffectedClientGroup, CambioAuditRecord, IncrementalReportResolver,
+    };
+    use serde_json::json;
+
+    let changes = vec![
+        // clientes_cuentas UPDATE cambiando entidad y cosecha -> debe incluir ambas imágenes
+        CambioAuditRecord {
+            tabla: "clientes_cuentas".into(),
+            fila_id: "10".into(),
+            accion: "UPDATE".into(),
+            alcance_anterior: Some(json!({
+                "id": 10,
+                "numdoc": "00012345",
+                "operacion": "000777",
+                "entidad": "BANCO_A",
+                "cosecha": "2026-01"
+            })),
+            alcance_nuevo: Some(json!({
+                "id": 10,
+                "numdoc": "00012345",
+                "operacion": "000777",
+                "entidad": "BANCO_B",
+                "cosecha": "2026-02"
+            })),
+        },
+        // asignar_clientes UPDATE pasando de pendiente -> aprobada
+        CambioAuditRecord {
+            tabla: "asignar_clientes".into(),
+            fila_id: "20".into(),
+            accion: "UPDATE".into(),
+            alcance_anterior: Some(json!({
+                "id": 20,
+                "cliente_cuenta_id": 99,
+                "numdoc": "00099999",
+                "operacion": "000888",
+                "estado": "pendiente"
+            })),
+            alcance_nuevo: Some(json!({
+                "id": 20,
+                "cliente_cuenta_id": 100,
+                "numdoc": "00099999",
+                "operacion": "000888",
+                "estado": "aprobada"
+            })),
+        },
+        // users UPDATE sin cambio de name -> ignorado; DELETE -> incluido
+        CambioAuditRecord {
+            tabla: "users".into(),
+            fila_id: "5".into(),
+            accion: "UPDATE".into(),
+            alcance_anterior: Some(json!({"id": 5, "name": "Ana", "active": 1})),
+            alcance_nuevo: Some(json!({"id": 5, "name": "Ana", "active": 0})),
+        },
+        CambioAuditRecord {
+            tabla: "users".into(),
+            fila_id: "6".into(),
+            accion: "DELETE".into(),
+            alcance_anterior: Some(json!({"id": 6, "name": "Luis"})),
+            alcance_nuevo: None,
+        },
+    ];
+
+    let refs = IncrementalReportResolver::collect_scope_references_from_changes(&changes);
+    assert!(refs.direct_groups.contains(&AffectedClientGroup {
+        numdoc: "00012345".into(),
+        entidad: Some("BANCO_A".into()),
+        cosecha: Some("2026-01".into()),
+    }));
+    assert!(refs.direct_groups.contains(&AffectedClientGroup {
+        numdoc: "00012345".into(),
+        entidad: Some("BANCO_B".into()),
+        cosecha: Some("2026-02".into()),
+    }));
+    assert!(!refs.cuenta_ids.contains(&99));
+    assert!(refs.cuenta_ids.contains(&100));
+    assert!(refs
+        .doc_op_pairs
+        .contains(&("00099999".into(), "000888".into())));
+    assert!(!refs.user_ids.contains(&5));
+    assert!(refs.user_ids.contains(&6));
+}
