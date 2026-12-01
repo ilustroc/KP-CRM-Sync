@@ -134,7 +134,7 @@ BEGIN
                   AND cc2.operacion = c.operacion
             ) AS coincidencias
         FROM ng_inc_grupos g
-        INNER JOIN `kp_crm_replica_v16_test`.`clientes_cuentas` c
+        STRAIGHT_JOIN `kp_crm_replica_v16_test`.`clientes_cuentas` c FORCE INDEX (`idx_cc_numdoc_search`)
             ON c.numdoc = g.numdoc
            AND c.entidad <=> g.entidad
            AND c.cosecha <=> g.cosecha;
@@ -226,7 +226,7 @@ BEGIN
         CREATE TEMPORARY TABLE ng_inc_reporte ENGINE=InnoDB AS
         SELECT a.ID, a.DOCUMENTO, a.ENTIDAD, a.COSECHA, a.NUEVO_GESTOR, a.FLG_CUENTAS, a.DEUDA_CAPITAL, 'OPERATIVA' AS ubicacion
         FROM ng_inc_grupos g
-        INNER JOIN asignaciones a
+        STRAIGHT_JOIN asignaciones a FORCE INDEX (idx_asig_periodo_doc_ent_cos)
             ON a.PERIODO = p_periodo
            AND a.DOCUMENTO = g.numdoc
            AND a.ENTIDAD <=> g.entidad
@@ -235,7 +235,7 @@ BEGIN
         INSERT INTO ng_inc_reporte
         SELECT e.ID, e.DOCUMENTO, e.ENTIDAD, e.COSECHA, e.NUEVO_GESTOR, e.FLG_CUENTAS, e.DEUDA_CAPITAL, 'EXCLUIDA' AS ubicacion
         FROM ng_inc_grupos g
-        INNER JOIN asignaciones_excluidas_202612 e
+        STRAIGHT_JOIN asignaciones_excluidas_202612 e FORCE INDEX (idx_asig_exc_periodo_doc_ent_cos)
             ON e.PERIODO = p_periodo
            AND e.DOCUMENTO = g.numdoc
            AND e.ENTIDAD <=> g.entidad
@@ -327,8 +327,8 @@ BEGIN
                     COALESCE(SUM(a.DEUDA_CAPITAL), 0),
                     COALESCE(SUM(a.ACUM_PAGO), 0)
                 INTO v_clientes_antes, v_cuentas_antes, v_capital_antes, v_pagos_antes
-                FROM asignaciones a
-                INNER JOIN ng_inc_cambios c ON c.ID = a.ID
+                FROM ng_inc_cambios c
+                STRAIGHT_JOIN asignaciones a ON a.ID = c.ID
                 WHERE a.PERIODO = p_periodo
                   AND c.accion = 'ACTUALIZAR GESTOR'
                   AND c.ubicacion = 'OPERATIVA';
@@ -340,8 +340,8 @@ BEGIN
                 SELECT
                     v_run, p_periodo, a.ID, a.DOCUMENTO, a.COSECHA,
                     a.NUEVO_GESTOR, c.gestor_nuevo, UTC_TIMESTAMP(6)
-                FROM asignaciones a
-                INNER JOIN ng_inc_cambios c ON c.ID = a.ID
+                FROM ng_inc_cambios c
+                STRAIGHT_JOIN asignaciones a ON a.ID = c.ID
                 WHERE a.PERIODO = p_periodo
                   AND c.accion = 'ACTUALIZAR GESTOR'
                   AND c.ubicacion = 'OPERATIVA'
@@ -352,8 +352,8 @@ BEGIN
                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Error de control en auditoria';
                 END IF;
 
-                UPDATE asignaciones a
-                INNER JOIN ng_inc_cambios c ON c.ID = a.ID
+                UPDATE ng_inc_cambios c
+                STRAIGHT_JOIN asignaciones a ON a.ID = c.ID
                 SET a.NUEVO_GESTOR = c.gestor_nuevo
                 WHERE a.PERIODO = p_periodo
                   AND c.accion = 'ACTUALIZAR GESTOR'
@@ -371,8 +371,8 @@ BEGIN
                     COALESCE(SUM(a.DEUDA_CAPITAL), 0),
                     COALESCE(SUM(a.ACUM_PAGO), 0)
                 INTO v_clientes_despues, v_cuentas_despues, v_capital_despues, v_pagos_despues
-                FROM asignaciones a
-                INNER JOIN ng_inc_cambios c ON c.ID = a.ID
+                FROM ng_inc_cambios c
+                STRAIGHT_JOIN asignaciones a ON a.ID = c.ID
                 WHERE a.PERIODO = p_periodo
                   AND c.accion = 'ACTUALIZAR GESTOR'
                   AND c.ubicacion = 'OPERATIVA';
