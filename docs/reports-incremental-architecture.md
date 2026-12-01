@@ -55,31 +55,47 @@ Todos los esquemas, tablas y procedimientos de prueba de esta fase residen exclu
   - `fetch_pending_incremental` recupera lotes pendientes filtrando por periodo/estado y `mark_batch_status` registra la transición final de cada lote de forma idempotente.
 - **Ejecutor (`src/reports/executor.rs`)**:
   - `refresh_nuevo_gestor_incremental`, `refresh_incremental_for_run_ids` y `process_pending_reports_incremental` coordinan la resolución de grupos, invocan `sp_refresh_nuevo_gestor_incremental_202612`, verifican auditoría en `asignaciones_log_gestores` y cierran el lote.
+  - La decodificación de `alcance_anterior` / `alcance_nuevo` en `IncrementalReportResolver` es estricta: ante JSON corrupto, tipos inválidos o ausencia de alcance requerido, detiene el lote con `ReportError::InvalidAuditScope` sin marcar la tarea como `completed`.
+  - En modo `--dry-run`, `process_pending_reports_incremental` no ejecuta `recover_stale_in_progress` ni modifica estados en `crm_sync_reportes_pendientes`.
 - **Integración con Motor y CLI (`src/config.rs`, `src/sync/engine.rs`, `src/database/pool.rs`, `src/cli.rs`, `src/main.rs`)**:
   - `AppConfig::report_mode()` soporta `ReportMode::Full` y `ReportMode::Incremental`.
-  - Cuando `KP_SYNC_EXECUTE_REPORTS=true` y el modo es `Incremental`, `sync::engine` despacha la actualización incremental tras el ciclo CDC respetando el bloqueo distribuido compartido (`DistributedSyncLock`).
-  - `Commands::Reports` permite ejecutar manualmente el reproceso/recuperación de reportes pendientes usando `DbPools::init_target_only` y `DistributedSyncLock`.
+  - Los reportes automáticos permanecen deshabilitados por defecto (`KP_SYNC_EXECUTE_REPORTS=false` y `--run-reports` apagado por defecto en `sync`).
+  - `Commands::Reports` ejecuta bajo `DbPools::init_target_only` y `DistributedSyncLock`; en `pilot_v16`, `reports --apply` solo se autoriza cuando origen (`u480021566_prueba`), réplica (`kp_crm_replica_v16_test`), control (`kp_control_v16_test`) y reportes (`kp_reportes_v16_test`) coinciden exactamente con los esquemas piloto autorizados.
+
+### 3.3 Diferencia de Alcance en Excepciones respecto al Procedimiento Completo
+
+- En `sp_refresh_nuevo_gestor_202612` (procedimiento completo), la detección de excepciones (`v_excepciones`, `v_excepciones_json`, `SIGNAL SQLSTATE '45000'` con `p_aplicar = 1`) evalúa **toda la cartera del periodo** (`asignaciones` y `asignaciones_excluidas_202612`). Una anomalía preexistente en cualquier cliente no relacionado detiene globalmente la aplicación.
+- En `sp_refresh_nuevo_gestor_incremental_202612` (procedimiento incremental), las excepciones (`SIN CUENTA EN CRM`, `REVISAR CUENTAS`, `REVISAR OPERACIONES`, `REVISAR ASIGNACION`, `EXCLUIR`, `REINCORPORAR`, `ACTUALIZAR EXCLUSION`, `ACTUALIZAR GESTOR`) se evalúan **exclusivamente sobre el subconjunto de grupos `DOCUMENTO + ENTIDAD + COSECHA` afectados** (`ng_inc_grupos`).
+  - Esto evita escaneos completos de cartera y permite aplicar cambios limpios aunque existan excepciones previas en otros clientes no tocados por CDC.
+  - Para auditar excepciones globales de toda la cartera fuera del subconjunto CDC incremental, debe ejecutarse periódicamente una simulación (`p_aplicar = 0`) del procedimiento completo.
 
 ---
 
 ## 4. Pruebas y Verificación en Laboratorio
 
-- **Prueba unitaria** (`tests/unit_tests.rs`):
+- **Pruebas unitarias** (`tests/unit_tests.rs`):
   - `rust16_report_resolver_extracts_insert_update_delete_before_after_images`: valida la extracción exacta de imágenes `alcance_anterior` y `alcance_nuevo` ante `INSERT`, `UPDATE` y `DELETE` en `users`, `clientes_cuentas` y `asignar_clientes`.
+  - `rust16_pilot_v16_reports_config_guards` y `rust16_report_resolver_rejects_invalid_audit_scope`: validan el aislamiento estricto de esquemas en `pilot_v16` y el rechazo explícito de `alcance_anterior`/`alcance_nuevo` inválidos.
 - **Pruebas de integración y equivalencia** (`tests/reports_incremental_tests.rs`):
   - `report_01_equivalence_full_vs_incremental_crud_and_rules`: verifica equivalencia celda a celda entre `sp_refresh_nuevo_gestor_202612` y `sp_refresh_nuevo_gestor_incremental_202612` frente a CRUD, `MULTIPLES GESTORES`, preservación de `GESTOR_ASIGNADO`, pagos, capital y periodos históricos.
   - `report_02_exclusions_and_exceptions_equivalence`: verifica equivalencia exacta en gestores excluidos, tabla de excluidas y clasificación de excepciones.
   - `report_03_shared_lock_recovery_idempotency_and_no_full_cartera_scan`: valida contención con `DistributedSyncLock` y `GET_LOCK('kp_reportes_asignaciones_carga', 0)`, recuperación `recover_stale_in_progress`, idempotencia de re-ejecución y ausencia de escaneo completo de cartera mediante `Handler_read_rnd_next`.
+  - `report_04_dry_run_preserves_queue_and_stale_tasks`, `report_05_invalid_audit_scope_stops_batch_without_completing` y `report_06_pilot_v16_cli_guards_and_vps_grants`: validan que `--dry-run` no altera cola ni recupera huérfanas, que los errores de alcance detienen el lote sin marcarlo `completed` y que los guardias de `pilot_v16` y privilegios mínimos VPS funcionan según especificación.
 
 ---
 
-## 5. Rollback Seguro de Laboratorio
+## 5. Instalación Segura en VPS (`pilot_v16`) y Rollback
 
-Para revertir únicamente los artefactos de laboratorio en MySQL sin afectar `kp_control`, `kp_crm_replica` ni Python V2.1:
+Para instalar en VPS (sin usuarios `@'%'`, sin contraseñas fijas y sin acceso a `kp_crm_replica`, `kp_control`, `kp_reportes`, `kp_crm_replica_v3_test` ni `kp_control_v3_test`), ver la guía operativa en [`docs/deployment.md`](deployment.md) y aplicar [`sql/reports_v16/05_vps_reports_grants.sql`](../sql/reports_v16/05_vps_reports_grants.sql) con una contraseña generada mediante `openssl rand -base64 32`.
+
+Para revertir únicamente los artefactos de reportes piloto en MySQL sin afectar `kp_control`, `kp_crm_replica` ni Python V2.1:
 
 ```sql
 DROP DATABASE IF EXISTS kp_reportes_v16_test;
-DROP USER IF EXISTS 'kp_sync_reports_v16'@'%';
+DROP USER IF EXISTS 'kp_sync_reports_v16'@'127.0.0.1';
+DROP USER IF EXISTS 'kp_sync_reports_v16'@'localhost';
+-- En laboratorio Docker/CI si aplica:
+-- DROP USER IF EXISTS 'kp_sync_reports_v16'@'%';
 ```
 
-Y para desactivar el disparo automático de reportes en cualquier entorno, mantener `KP_SYNC_EXECUTE_REPORTS=false`.
+Y para mantener deshabilitado el disparo automático de reportes, conservar `KP_SYNC_EXECUTE_REPORTS=false` y `KP_SYNC_ALLOW_APPLY=false` en la configuración persistente.

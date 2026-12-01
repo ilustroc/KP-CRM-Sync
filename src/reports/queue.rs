@@ -158,13 +158,17 @@ impl ReportQueue {
             .rows_affected())
     }
 
-    /// Recupera tareas pendientes o fallidas (incluyendo recuperación previa de huérfanas)
+    /// Recupera tareas pendientes o fallidas.
+    /// Solo recupera tareas huérfanas en 'in_progress' cuando `recover_stale` es true (`--apply`).
     pub async fn fetch_pending_incremental(
         pool: &MySqlPool,
         control_db: &str,
         limit: usize,
+        recover_stale: bool,
     ) -> Result<Vec<PendingReportItem>> {
-        let _ = Self::recover_stale_in_progress(pool, control_db).await?;
+        if recover_stale {
+            let _ = Self::recover_stale_in_progress(pool, control_db).await?;
+        }
         Self::fetch_pending(pool, control_db, limit).await
     }
 

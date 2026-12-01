@@ -172,7 +172,13 @@ impl ReportExecutor {
         execute_reports: bool,
         apply: bool,
     ) -> Result<usize> {
-        let pending = ReportQueue::fetch_pending_incremental(pool, control_db, 5000).await?;
+        let pending = ReportQueue::fetch_pending_incremental(
+            pool,
+            control_db,
+            5000,
+            apply && execute_reports,
+        )
+        .await?;
         if pending.is_empty() {
             tracing::debug!("No hay reportes incrementales pendientes en la cola");
             return Ok(0);
@@ -381,14 +387,16 @@ impl ReportExecutor {
                     periodo = item.periodo,
                     "Periodo no habilitado para actualización, conservando reporte como pendiente"
                 );
-                let _ = ReportQueue::update_status(
-                    pool,
-                    control_db,
-                    item.id,
-                    "period_not_enabled",
-                    Some("Periodo no habilitado en configuración"),
-                )
-                .await;
+                if apply {
+                    let _ = ReportQueue::update_status(
+                        pool,
+                        control_db,
+                        item.id,
+                        "period_not_enabled",
+                        Some("Periodo no habilitado en configuración"),
+                    )
+                    .await;
+                }
                 continue;
             }
 
@@ -429,14 +437,16 @@ impl ReportExecutor {
                         error = %e,
                         "Fallo al procesar tarea de reporte"
                     );
-                    let _ = ReportQueue::update_status(
-                        pool,
-                        control_db,
-                        item.id,
-                        "failed",
-                        Some(&e.to_string()),
-                    )
-                    .await;
+                    if apply {
+                        let _ = ReportQueue::update_status(
+                            pool,
+                            control_db,
+                            item.id,
+                            "failed",
+                            Some(&e.to_string()),
+                        )
+                        .await;
+                    }
                 }
             }
         }

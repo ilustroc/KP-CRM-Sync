@@ -148,3 +148,50 @@ Para validar la fase `RUST-16` (16 tablas / 194 columnas) sin interferir con el 
 2. Utilizar [`../.env.pilot16.example`](../.env.pilot16.example) (`KP_SYNC_PROTOCOL=v3`, `KP_SYNC_EXECUTE_REPORTS=false`).
 3. Ejecutar `bootstrap --dry-run`, luego `bootstrap --apply`, y finalmente `sync --apply` / `reconcile --repair`.
 4. Para revertir por completo el piloto candidato v16 sin afectar otros esquemas, ejecutar [`sql/pilot_v16/04_pilot_v16_rollback.sql`](../sql/pilot_v16/04_pilot_v16_rollback.sql) (y en origen, si aplica al entorno de pruebas, [`sql/contracts/cdc16_source_v3_rollback.sql`](../sql/contracts/cdc16_source_v3_rollback.sql)).
+
+## 10. Instalación VPS de Reportes Incrementales (`kp_reportes_v16_test`, Permisos Mínimos)
+
+Para probar la actualización incremental de `NUEVO_GESTOR` en el entorno piloto `pilot_v16` sin tocar `kp_crm_replica`, `kp_control`, `kp_reportes` ni `kp_crm_replica_v3_test`:
+
+1. Cargar únicamente el esquema y procedimientos sintéticos de reportes piloto:
+   - [`sql/reports_v16/01_lab_reports_schema.sql`](../sql/reports_v16/01_lab_reports_schema.sql) (`kp_reportes_v16_test`)
+   - [`sql/reports_v16/02_sp_refresh_nuevo_gestor_202612_lab.sql`](../sql/reports_v16/02_sp_refresh_nuevo_gestor_202612_lab.sql)
+   - [`sql/reports_v16/03_sp_refresh_nuevo_gestor_incremental_202612.sql`](../sql/reports_v16/03_sp_refresh_nuevo_gestor_incremental_202612.sql)
+2. Generar una contraseña aleatoria robusta y provisionar el usuario acotado exclusivamente a `127.0.0.1` y `localhost` usando [`sql/reports_v16/05_vps_reports_grants.sql`](../sql/reports_v16/05_vps_reports_grants.sql) (**no** ejecutar `04_lab_reports_grants.sql` en el VPS):
+
+```bash
+PASS_REP="$(openssl rand -base64 32)"
+sed "s|<PASSWORD_REPORTES_V16_SEGURO>|${PASS_REP}|g" sql/reports_v16/05_vps_reports_grants.sql | mysql -u root -p
+```
+
+3. Verificar ausencia de cuentas `@'%'` y ausencia de permisos sobre esquemas productivos:
+
+```sql
+SELECT user, host FROM mysql.user WHERE user = 'kp_sync_reports_v16';
+SHOW GRANTS FOR 'kp_sync_reports_v16'@'127.0.0.1';
+```
+
+4. Almacenar la URL de conexión en un secreto protegido por `systemd` (`CREDENTIALS_DIRECTORY`) o fichero `chmod 600` perteneciente a `kp-sync`:
+
+```dotenv
+KP_SYNC_PROTOCOL=v3
+KP_SYNC_ENVIRONMENT=pilot_v16
+KP_SYNC_TARGET_SCHEMA=kp_crm_replica_v16_test
+KP_SYNC_CONTROL_DB=kp_control_v16_test
+KP_SYNC_REPORTS_DB=kp_reportes_v16_test
+KP_SYNC_ALLOW_APPLY=false
+KP_SYNC_EXECUTE_REPORTS=false
+```
+
+5. Ejecutar primero simulación (sin modificar cola ni recuperar huérfanas) y habilitar aplicación solo de forma puntual y explícita para el subcomando `reports --apply`:
+
+```bash
+# Simulación de solo lectura sobre la cola
+sudo -u kp-sync /usr/local/bin/kp-crm-sync reports --dry-run --periodo 202612
+
+# Aplicación explícita (requiere esquemas pilot_v16 exactos + ambos flags)
+sudo -u kp-sync KP_SYNC_ALLOW_APPLY=true KP_SYNC_EXECUTE_REPORTS=true \
+  /usr/local/bin/kp-crm-sync reports --apply --periodo 202612
+```
+
+Nota: `sync --apply` mantiene los reportes automáticos deshabilitados por defecto (`KP_SYNC_EXECUTE_REPORTS=false`, `--run-reports` apagado). Además, `sp_refresh_nuevo_gestor_incremental_202612` evalúa excepciones únicamente sobre el subconjunto de grupos afectados; véase [`docs/reports-incremental-architecture.md`](reports-incremental-architecture.md).

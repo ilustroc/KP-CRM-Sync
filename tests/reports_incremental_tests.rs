@@ -692,3 +692,439 @@ async fn report_03_shared_lock_recovery_idempotency_and_no_full_cartera_scan() {
         "Idempotencia: no debe duplicar logs en asignaciones_log_gestores"
     );
 }
+
+#[tokio::test]
+async fn report_04_dry_run_preserves_queue_and_stale_tasks() {
+    let (mut cfg, pools) = reset_reports_lab().await;
+    cfg.execute_reports = false;
+
+    sqlx::query("INSERT INTO users (id,name,email,role,password) VALUES (1,'Gestor Inicial','gi@t.test','asesor','pw'),(2,'Gestor Nuevo','gn@t.test','asesor','pw')")
+        .execute(&pools.source).await.unwrap();
+    sqlx::query("INSERT INTO clientes_cuentas (id,numdoc,operacion,entidad,cosecha) VALUES (1,'DOC-DRY','OP-DRY','BCP','2026-01')")
+        .execute(&pools.source).await.unwrap();
+    sqlx::query("INSERT INTO asignar_clientes (id,cliente_cuenta_id,numdoc,operacion,asesor_destino_user_id,name,fecha_solicitud,estado) VALUES (1,1,'DOC-DRY','OP-DRY',1,'Gestor Inicial','2026-12-01 08:00:00','aprobada')")
+        .execute(&pools.source).await.unwrap();
+
+    let engine = SyncEngine::new(pools.source.clone(), pools.target.clone(), cfg.clone());
+    engine
+        .run_incremental_sync(&[], 500, 60, false, false)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "DELETE FROM `{}`.crm_sync_reportes_pendientes",
+        cfg.control_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignaciones (ID,PERIODO,DOCUMENTO,ENTIDAD,COSECHA,GESTOR_ASIGNADO,NUEVO_GESTOR,FLG_CUENTAS,DEUDA_CAPITAL,ACUM_PAGO) VALUES (1,202612,'DOC-DRY','BCP','2026-01','Gestor Inicial','Gestor Inicial',1,100.00,10.00)",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    // Cambio en origen para generar tarea pendiente legítima
+    sqlx::query("UPDATE asignar_clientes SET asesor_destino_user_id = 2, name = 'Gestor Nuevo', fecha_solicitud = '2026-12-01 09:00:00' WHERE id = 1")
+        .execute(&pools.source).await.unwrap();
+    let sync_res = engine
+        .run_incremental_sync(&[], 500, 60, false, false)
+        .await
+        .unwrap();
+    let valid_run_id = sync_res.run_id.to_string();
+
+    // Insertar tarea huérfana 'in_progress' (> 15 min), tarea 'failed' previa y tarea con periodo no autorizado
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.crm_sync_reportes_pendientes (run_id, reporte_codigo, periodo, estado, intentos, ultimo_error, created_at_utc, updated_at_utc) VALUES \
+         ('stale-run-01', 'sp_refresh_nuevo_gestor', 202612, 'in_progress', 1, NULL, DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 25 MINUTE), DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 20 MINUTE)), \
+         (?, 'sp_refresh_nuevo_gestor', 202612, 'failed', 2, 'error previo', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)), \
+         ('unauth-period-01', 'sp_refresh_nuevo_gestor', 209901, 'pending', 0, NULL, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))",
+        cfg.control_db
+    ))
+    .bind(&valid_run_id)
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    // Ejecutar process_pending_reports_incremental en modo dry-run (apply = false)
+    let simulated = ReportExecutor::process_pending_reports_incremental(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.control_db,
+        &cfg.reports_db,
+        &cfg.enabled_periods,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        simulated, 2,
+        "Debe simular las 2 tareas habilitadas de 202612"
+    );
+
+    // Ejecutar también el binario CLI `reports --dry-run`
+    let bin = env!("CARGO_BIN_EXE_kp-crm-sync");
+    let out = std::process::Command::new(bin)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("KP_SYNC_PROTOCOL", "v3")
+        .env("KP_SYNC_ENVIRONMENT", "local")
+        .env("KP_SYNC_ALLOW_APPLY", "false")
+        .env("KP_SYNC_EXECUTE_REPORTS", "false")
+        .env("KP_SYNC_PERIODO_ACTIVO", "202612")
+        .env("KP_SYNC_ENABLED_PERIODS", "202611,202612")
+        .env("KP_SYNC_SOURCE_URL", &cfg.source_url)
+        .env("KP_SYNC_TARGET_URL", &cfg.target_url)
+        .env("KP_SYNC_TARGET_SCHEMA", &cfg.target_schema)
+        .env("KP_SYNC_CONTROL_DB", &cfg.control_db)
+        .env("KP_SYNC_REPORTS_DB", &cfg.reports_db)
+        .env("KP_SYNC_AUTHORIZED_SOURCE_DBS", "kp_crm_cdc16_testing")
+        .args(["reports", "--dry-run", "--periodo", "202612"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "CLI reports --dry-run debe completar sin errores: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Verificar que la cola quedó 100% intacta (no recuperó huérfana ni cambió estados/intentos)
+    let stale_row = sqlx::query(&format!(
+        "SELECT estado, intentos, ultimo_error FROM `{}`.crm_sync_reportes_pendientes WHERE run_id = 'stale-run-01'",
+        cfg.control_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(stale_row.get::<String, _>("estado"), "in_progress");
+    assert_eq!(stale_row.get::<u32, _>("intentos"), 1);
+    assert!(stale_row.get::<Option<String>, _>("ultimo_error").is_none());
+
+    let pending_row = sqlx::query(&format!(
+        "SELECT estado, intentos, completed_at_utc FROM `{}`.crm_sync_reportes_pendientes WHERE run_id = ? AND estado = 'pending'",
+        cfg.control_db
+    ))
+    .bind(&valid_run_id)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(pending_row.get::<u32, _>("intentos"), 0);
+    assert!(pending_row
+        .get::<Option<chrono::NaiveDateTime>, _>("completed_at_utc")
+        .is_none());
+
+    let failed_row = sqlx::query(&format!(
+        "SELECT estado, intentos, ultimo_error FROM `{}`.crm_sync_reportes_pendientes WHERE run_id = ? AND intentos = 2",
+        cfg.control_db
+    ))
+    .bind(&valid_run_id)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(failed_row.get::<String, _>("estado"), "failed");
+    assert_eq!(
+        failed_row
+            .get::<Option<String>, _>("ultimo_error")
+            .as_deref(),
+        Some("error previo")
+    );
+
+    let unauth_estado: String = sqlx::query(&format!(
+        "SELECT estado FROM `{}`.crm_sync_reportes_pendientes WHERE run_id = 'unauth-period-01'",
+        cfg.control_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(unauth_estado, "pending");
+
+    // Verificar que asignaciones ni log fueron tocados
+    let gestor_actual: String = sqlx::query(&format!(
+        "SELECT NUEVO_GESTOR FROM `{}`.asignaciones WHERE ID = 1",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(gestor_actual, "Gestor Inicial");
+
+    let log_cnt: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.asignaciones_log_gestores",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(log_cnt, 0);
+}
+
+#[tokio::test]
+async fn report_05_invalid_audit_scope_stops_batch_without_completing() {
+    let (cfg, pools) = reset_reports_lab().await;
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignaciones (ID,PERIODO,DOCUMENTO,ENTIDAD,COSECHA,GESTOR_ASIGNADO,NUEVO_GESTOR,FLG_CUENTAS,DEUDA_CAPITAL,ACUM_PAGO) VALUES (1,202612,'DOC-BAD','BCP','2026-01','Gestor Inicial','Gestor Inicial',1,100.00,10.00)",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    // Caso 1: alcance_anterior con JSON escalar no-objeto (antes era silenciado por .ok().flatten() o ignorado)
+    let corrupt_run = "corrupt-scope-run-01";
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.crm_sync_cambios (run_id, tabla, fila_id, accion, alcance_anterior, alcance_nuevo, fecha_utc) \
+         VALUES (?, 'clientes_cuentas', '999', 'UPDATE', JSON_QUOTE('corrupt-string'), NULL, UTC_TIMESTAMP(6))",
+        cfg.control_db
+    ))
+    .bind(corrupt_run)
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.crm_sync_reportes_pendientes (run_id, reporte_codigo, periodo, estado, intentos, created_at_utc, updated_at_utc) \
+         VALUES (?, 'sp_refresh_nuevo_gestor', 202612, 'pending', 0, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))",
+        cfg.control_db
+    ))
+    .bind(corrupt_run)
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    let err = ReportExecutor::process_pending_reports_incremental(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.control_db,
+        &cfg.reports_db,
+        &cfg.enabled_periods,
+        true,
+        true,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("Datos inválidos en auditoría de cambios"),
+        "Error inesperado: {err}"
+    );
+
+    let queue_row = sqlx::query(&format!(
+        "SELECT estado, intentos, ultimo_error, completed_at_utc FROM `{}`.crm_sync_reportes_pendientes WHERE run_id = ?",
+        cfg.control_db
+    ))
+    .bind(corrupt_run)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(queue_row.get::<String, _>("estado"), "failed");
+    assert_eq!(queue_row.get::<u32, _>("intentos"), 1);
+    assert!(queue_row
+        .get::<Option<String>, _>("ultimo_error")
+        .as_deref()
+        .unwrap_or_default()
+        .contains("alcance_anterior"));
+    assert!(queue_row
+        .get::<Option<chrono::NaiveDateTime>, _>("completed_at_utc")
+        .is_none());
+
+    // Caso 2: tabla temporal/alternativa con alcance_nuevo texto malformado para probar decodificación directa JSON fallida
+    sqlx::query(&format!(
+        "UPDATE `{}`.crm_sync_reportes_pendientes SET estado = 'completed' WHERE run_id = ?",
+        cfg.control_db
+    ))
+    .bind(corrupt_run)
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    let missing_scope_run = "missing-scope-run-02";
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.crm_sync_cambios (run_id, tabla, fila_id, accion, alcance_anterior, alcance_nuevo, fecha_utc) \
+         VALUES (?, 'asignar_clientes', '500', 'INSERT', NULL, NULL, UTC_TIMESTAMP(6))",
+        cfg.control_db
+    ))
+    .bind(missing_scope_run)
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.crm_sync_reportes_pendientes (run_id, reporte_codigo, periodo, estado, intentos, created_at_utc, updated_at_utc) \
+         VALUES (?, 'sp_refresh_nuevo_gestor', 202612, 'pending', 0, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))",
+        cfg.control_db
+    ))
+    .bind(missing_scope_run)
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    let err2 = ReportExecutor::process_pending_reports_incremental(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.control_db,
+        &cfg.reports_db,
+        &cfg.enabled_periods,
+        true,
+        true,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err2.contains("INSERT sin alcance_nuevo válido"),
+        "Error inesperado: {err2}"
+    );
+    let estado2: String = sqlx::query(&format!(
+        "SELECT estado FROM `{}`.crm_sync_reportes_pendientes WHERE run_id = ?",
+        cfg.control_db
+    ))
+    .bind(missing_scope_run)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(estado2, "failed");
+}
+
+#[tokio::test]
+async fn report_06_pilot_v16_cli_guards_and_vps_grants() {
+    let bin = env!("CARGO_BIN_EXE_kp-crm-sync");
+    let source_pilot =
+        "mysql://kp_sync_source:source_secret_pass@127.0.0.1:13306/u480021566_prueba";
+    let target_pilot =
+        "mysql://kp_sync_target:target_secret_pass@127.0.0.1:23306/kp_crm_replica_v16_test";
+
+    let run_cli = |args: &[&str], extra_envs: &[(&str, &str)]| {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("KP_SYNC_PROTOCOL", "v3")
+            .env("KP_SYNC_ENVIRONMENT", "pilot_v16")
+            .env("KP_SYNC_SOURCE_URL", source_pilot)
+            .env("KP_SYNC_TARGET_URL", target_pilot)
+            .env("KP_SYNC_TARGET_SCHEMA", "kp_crm_replica_v16_test")
+            .env("KP_SYNC_CONTROL_DB", "kp_control_v16_test")
+            .env("KP_SYNC_REPORTS_DB", "kp_reportes_v16_test")
+            .env("KP_SYNC_AUTHORIZED_SOURCE_DBS", "u480021566_prueba")
+            .env("KP_SYNC_PERIODO_ACTIVO", "202612")
+            .env("KP_SYNC_ENABLED_PERIODS", "202611,202612");
+        for (k, v) in extra_envs {
+            cmd.env(k, v);
+        }
+        cmd.args(args).output().unwrap()
+    };
+
+    // 1. Reportes automáticos/aplicación deshabilitados por defecto (KP_SYNC_EXECUTE_REPORTS omitido -> false)
+    let out_default = run_cli(
+        &["reports", "--apply", "--periodo", "202612"],
+        &[("KP_SYNC_ALLOW_APPLY", "true")],
+    );
+    assert!(
+        !out_default.status.success(),
+        "Sin KP_SYNC_EXECUTE_REPORTS=true debe rechazar reports --apply"
+    );
+    let combined_default = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out_default.stdout),
+        String::from_utf8_lossy(&out_default.stderr)
+    );
+    assert!(
+        combined_default.contains("KP_SYNC_EXECUTE_REPORTS"),
+        "output={combined_default}"
+    );
+
+    // 2. Esquema de reportes no autorizado en pilot_v16 (ej. kp_reportes productivo) -> rechazado en --apply y --dry-run
+    for mode_arg in ["--apply", "--dry-run"] {
+        let out_bad_rep = run_cli(
+            &["reports", mode_arg, "--periodo", "202612"],
+            &[
+                ("KP_SYNC_ALLOW_APPLY", "true"),
+                ("KP_SYNC_EXECUTE_REPORTS", "true"),
+                ("KP_SYNC_REPORTS_DB", "kp_reportes"),
+            ],
+        );
+        assert!(
+            !out_bad_rep.status.success(),
+            "Debe rechazar kp_reportes en pilot_v16 ({mode_arg})"
+        );
+        let combined_rep = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out_bad_rep.stdout),
+            String::from_utf8_lossy(&out_bad_rep.stderr)
+        );
+        assert!(
+            combined_rep.contains("kp_reportes_v16_test"),
+            "output={combined_rep}"
+        );
+    }
+
+    // 3. Origen/réplica/control no autorizados en pilot_v16 -> rechazado
+    let out_bad_src = run_cli(
+        &["reports", "--apply", "--periodo", "202612"],
+        &[
+            ("KP_SYNC_ALLOW_APPLY", "true"),
+            ("KP_SYNC_EXECUTE_REPORTS", "true"),
+            (
+                "KP_SYNC_SOURCE_URL",
+                "mysql://kp_sync_source:source_secret_pass@127.0.0.1:13306/u480021566_kpinvest_bd",
+            ),
+        ],
+    );
+    assert!(!out_bad_src.status.success());
+    let combined_src = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out_bad_src.stdout),
+        String::from_utf8_lossy(&out_bad_src.stderr)
+    );
+    assert!(
+        combined_src.contains("u480021566_prueba"),
+        "output={combined_src}"
+    );
+
+    // 4. Con los 4 esquemas piloto autorizados exactos y flags explícitos -> permitido
+    let (_cfg, pools) = reset_reports_lab().await;
+    drop(pools);
+    let out_ok = run_cli(
+        &["reports", "--apply", "--periodo", "202612"],
+        &[
+            ("KP_SYNC_ALLOW_APPLY", "true"),
+            ("KP_SYNC_EXECUTE_REPORTS", "true"),
+        ],
+    );
+    assert!(
+        out_ok.status.success(),
+        "Con los 4 esquemas pilot_v16 exactos reports --apply debe estar permitido: stderr={}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+
+    // 5. Verificar que sql/reports_v16/05_vps_reports_grants.sql cumple permisos mínimos VPS
+    let vps_sql = std::fs::read_to_string("sql/reports_v16/05_vps_reports_grants.sql").unwrap();
+    let vps_statements: String = vps_sql
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!vps_statements.contains("@'%'"), "No debe contener @'%'");
+    assert!(
+        !vps_sql.contains("secret_pass") && vps_sql.contains("<PASSWORD_REPORTES_V16_SEGURO>"),
+        "No debe incluir contraseñas fijas"
+    );
+    assert!(vps_statements.contains("@'127.0.0.1'") && vps_statements.contains("@'localhost'"));
+    for prod_schema in [
+        "`kp_crm_replica`",
+        "`kp_control`",
+        "`kp_reportes`",
+        "`kp_crm_replica_v3_test`",
+        "`kp_control_v3_test`",
+    ] {
+        assert!(
+            !vps_statements.contains(&format!("ON {prod_schema}.")),
+            "No debe otorgar privilegios sobre {prod_schema}"
+        );
+    }
+}

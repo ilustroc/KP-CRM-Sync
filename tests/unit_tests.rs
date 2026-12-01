@@ -550,7 +550,8 @@ fn rust16_report_resolver_extracts_insert_update_delete_before_after_images() {
         },
     ];
 
-    let refs = IncrementalReportResolver::collect_scope_references_from_changes(&changes);
+    let refs = IncrementalReportResolver::collect_scope_references_from_changes(&changes)
+        .expect("Cambios válidos deben resolverse sin error");
     assert!(refs.direct_groups.contains(&AffectedClientGroup {
         numdoc: "00012345".into(),
         entidad: Some("BANCO_A".into()),
@@ -568,4 +569,138 @@ fn rust16_report_resolver_extracts_insert_update_delete_before_after_images() {
         .contains(&("00099999".into(), "000888".into())));
     assert!(!refs.user_ids.contains(&5));
     assert!(refs.user_ids.contains(&6));
+}
+
+#[test]
+fn rust16_pilot_v16_reports_config_guards() {
+    use kp_crm_sync::config::{AppConfig, CdcProtocol};
+    use kp_crm_sync::domain::table::CrmTable;
+
+    let base_pilot_v16 = AppConfig {
+        protocol: CdcProtocol::V3,
+        environment: "pilot_v16".into(),
+        allow_apply: true,
+        log_format: "text".into(),
+        periodo_activo: 202612,
+        enabled_periods: vec![202611, 202612],
+        execute_reports: false,
+        source_url: "mysql://u:p@127.0.0.1:13306/u480021566_prueba".into(),
+        source_max_connections: 2,
+        source_min_connections: 1,
+        source_timeout_secs: 30,
+        target_url: "mysql://u:p@127.0.0.1:3306/kp_crm_replica_v16_test".into(),
+        target_schema: "kp_crm_replica_v16_test".into(),
+        target_max_connections: 3,
+        target_min_connections: 1,
+        target_timeout_secs: 30,
+        control_db: "kp_control_v16_test".into(),
+        reports_db: "kp_reportes_v16_test".into(),
+        authorized_source_dbs: vec!["u480021566_prueba".into()],
+        source_db_name: "u480021566_prueba".into(),
+        batch_size: 500,
+        max_budget_secs: 60,
+        retry_attempts: 3,
+        retry_backoff_ms: 500,
+        enabled_tables: CrmTable::all_in_dependency_order()
+            .iter()
+            .map(|t| t.table_name().to_string())
+            .collect(),
+    };
+
+    // Reportes automáticos/aplicación deshabilitados por defecto
+    assert!(base_pilot_v16.validate_reports_command(false).is_ok());
+    assert!(base_pilot_v16.validate_reports_command(true).is_err());
+
+    // Permitido con --apply únicamente cuando todos los esquemas piloto coinciden y flags activos
+    let mut allowed = base_pilot_v16.clone();
+    allowed.execute_reports = true;
+    assert!(allowed.validate_reports_command(true).is_ok());
+
+    let mut no_apply_flag = allowed.clone();
+    no_apply_flag.allow_apply = false;
+    assert!(no_apply_flag.validate_reports_command(true).is_err());
+
+    // Cualquier desvío en origen, réplica, control, reportes o protocolo debe rechazarse
+    let mut bad_reports = allowed.clone();
+    bad_reports.reports_db = "kp_reportes".into();
+    assert!(bad_reports.validate_reports_command(true).is_err());
+    assert!(bad_reports.validate_reports_command(false).is_err());
+
+    let mut bad_source = allowed.clone();
+    bad_source.source_db_name = "u480021566_kpinvest_bd".into();
+    assert!(bad_source.validate_reports_command(true).is_err());
+
+    let mut bad_target = allowed.clone();
+    bad_target.target_schema = "kp_crm_replica".into();
+    assert!(bad_target.validate_reports_command(true).is_err());
+
+    let mut bad_control = allowed.clone();
+    bad_control.control_db = "kp_control".into();
+    assert!(bad_control.validate_reports_command(true).is_err());
+
+    let mut bad_proto = allowed.clone();
+    bad_proto.protocol = CdcProtocol::LegacyV2;
+    assert!(bad_proto.validate_reports_command(true).is_err());
+
+    let mut legacy_pilot = allowed.clone();
+    legacy_pilot.environment = "pilot".into();
+    assert!(legacy_pilot.validate_reports_command(true).is_err());
+}
+
+#[test]
+fn rust16_report_resolver_rejects_invalid_audit_scope() {
+    use kp_crm_sync::reports::{CambioAuditRecord, IncrementalReportResolver};
+    use serde_json::json;
+
+    let non_object = vec![CambioAuditRecord {
+        tabla: "clientes_cuentas".into(),
+        fila_id: "1".into(),
+        accion: "UPDATE".into(),
+        alcance_anterior: Some(json!("corrupt-scope")),
+        alcance_nuevo: None,
+    }];
+    assert!(
+        IncrementalReportResolver::collect_scope_references_from_changes(&non_object).is_err(),
+        "Debe fallar si alcance_anterior no es un objeto JSON"
+    );
+
+    let bad_cid = vec![CambioAuditRecord {
+        tabla: "asignar_clientes".into(),
+        fila_id: "2".into(),
+        accion: "INSERT".into(),
+        alcance_anterior: None,
+        alcance_nuevo: Some(json!({
+            "cliente_cuenta_id": "not-an-integer",
+            "estado": "aprobada"
+        })),
+    }];
+    assert!(
+        IncrementalReportResolver::collect_scope_references_from_changes(&bad_cid).is_err(),
+        "Debe fallar ante cliente_cuenta_id no numérico"
+    );
+
+    let bad_user_id = vec![CambioAuditRecord {
+        tabla: "users".into(),
+        fila_id: "abc-not-u64".into(),
+        accion: "DELETE".into(),
+        alcance_anterior: Some(json!({"id": 1, "name": "Ana"})),
+        alcance_nuevo: None,
+    }];
+    assert!(
+        IncrementalReportResolver::collect_scope_references_from_changes(&bad_user_id).is_err(),
+        "Debe fallar ante fila_id inválido en users"
+    );
+
+    let missing_insert_scope = vec![CambioAuditRecord {
+        tabla: "clientes_cuentas".into(),
+        fila_id: "3".into(),
+        accion: "INSERT".into(),
+        alcance_anterior: None,
+        alcance_nuevo: None,
+    }];
+    assert!(
+        IncrementalReportResolver::collect_scope_references_from_changes(&missing_insert_scope)
+            .is_err(),
+        "INSERT sin alcance_nuevo debe detener el lote"
+    );
 }

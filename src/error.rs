@@ -179,6 +179,14 @@ pub enum ReportError {
 
     #[error("Fallo registrando reporte pendiente: {0}")]
     QueueFailed(String),
+
+    #[error("Datos inválidos en auditoría de cambios ({tabla}, fila '{fila_id}', columna '{column}'): {details}")]
+    InvalidAuditScope {
+        tabla: String,
+        fila_id: String,
+        column: String,
+        details: String,
+    },
 }
 
 #[allow(dead_code)]

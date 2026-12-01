@@ -303,6 +303,9 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
             }
 
             let is_dry_run = !args.apply;
+            if args.run_reports && config.execute_reports {
+                config.validate_reports_command(!is_dry_run)?;
+            }
             if is_dry_run {
                 tracing::info!("MODO SIMULACIÓN ACTIVO (--dry-run). No se aplicarán escrituras en MySQL ni ACK en Hostinger.");
             }
@@ -489,17 +492,13 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
         }
 
         Commands::Reports(args) => {
-            if args.apply {
-                config.validate_for_apply()?;
-                if !config.execute_reports {
-                    return Err(SyncAppError::Config(error::ConfigError::InvalidValue {
-                        key: "KP_SYNC_EXECUTE_REPORTS".into(),
-                        message:
-                            "KP_SYNC_EXECUTE_REPORTS debe ser true para aplicar reportes (--apply)"
-                                .into(),
-                    }));
-                }
+            if args.dry_run && args.apply {
+                return Err(SyncAppError::Config(error::ConfigError::InvalidValue {
+                    key: "reports".into(),
+                    message: "--dry-run y --apply son mutuamente excluyentes".into(),
+                }));
             }
+            config.validate_reports_command(args.apply)?;
 
             let is_dry_run = !args.apply;
             let periodo = args.periodo.unwrap_or(config.periodo_activo);

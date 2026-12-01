@@ -272,9 +272,12 @@ impl AppConfig {
                 }
                 .into());
             }
-            if execute_reports {
+            if execute_reports && reports_db != "kp_reportes_v16_test" {
                 return Err(ConfigError::PilotMisconfigured {
-                    message: "En modo pilot_v16 la ejecución de reportes debe estar deshabilitada (KP_SYNC_EXECUTE_REPORTS=false)".into(),
+                    message: format!(
+                        "En modo pilot_v16 con ejecución de reportes habilitada el esquema de reportes debe ser 'kp_reportes_v16_test' (configurado: '{}')",
+                        reports_db
+                    ),
                 }
                 .into());
             }
@@ -352,6 +355,77 @@ impl AppConfig {
         if !self.allow_apply {
             return Err(ConfigError::ApplyNotAllowed.into());
         }
+        Ok(())
+    }
+
+    /// Valida las condiciones estrictas de aislamiento y habilitación para el subcomando `reports`
+    /// o la ejecución de reportes en línea.
+    pub fn validate_reports_command(&self, apply: bool) -> Result<()> {
+        if self.environment == "pilot" {
+            return Err(ConfigError::PilotMisconfigured {
+                message: "El entorno 'pilot' (3 tablas) no soporta ejecución de reportes".into(),
+            }
+            .into());
+        }
+
+        if self.environment == "pilot_v16" {
+            if self.protocol != CdcProtocol::V3 {
+                return Err(ConfigError::PilotMisconfigured {
+                    message: "El entorno 'pilot_v16' requiere KP_SYNC_PROTOCOL=v3".into(),
+                }
+                .into());
+            }
+            if self.source_db_name != "u480021566_prueba" {
+                return Err(ConfigError::PilotMisconfigured {
+                    message: format!(
+                        "En modo pilot_v16 solo se autoriza el origen 'u480021566_prueba' (configurado: '{}')",
+                        self.source_db_name
+                    ),
+                }
+                .into());
+            }
+            if self.target_schema != "kp_crm_replica_v16_test" {
+                return Err(ConfigError::PilotMisconfigured {
+                    message: format!(
+                        "En modo pilot_v16 el esquema réplica debe ser 'kp_crm_replica_v16_test' (configurado: '{}')",
+                        self.target_schema
+                    ),
+                }
+                .into());
+            }
+            if self.control_db != "kp_control_v16_test" {
+                return Err(ConfigError::PilotMisconfigured {
+                    message: format!(
+                        "En modo pilot_v16 el esquema de control debe ser 'kp_control_v16_test' (configurado: '{}')",
+                        self.control_db
+                    ),
+                }
+                .into());
+            }
+            if self.reports_db != "kp_reportes_v16_test" {
+                return Err(ConfigError::PilotMisconfigured {
+                    message: format!(
+                        "En modo pilot_v16 el esquema de reportes debe ser 'kp_reportes_v16_test' (configurado: '{}')",
+                        self.reports_db
+                    ),
+                }
+                .into());
+            }
+        }
+
+        if apply {
+            self.validate_for_apply()?;
+            if !self.execute_reports {
+                return Err(ConfigError::InvalidValue {
+                    key: "KP_SYNC_EXECUTE_REPORTS".into(),
+                    message:
+                        "KP_SYNC_EXECUTE_REPORTS debe ser true para aplicar reportes (--apply)"
+                            .into(),
+                }
+                .into());
+            }
+        }
+
         Ok(())
     }
 

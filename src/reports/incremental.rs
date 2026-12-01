@@ -1,5 +1,4 @@
-use crate::database::DatabaseService;
-use crate::error::{DatabaseError, Result};
+use crate::error::{DatabaseError, ReportError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sqlx::{MySqlPool, Row};
@@ -46,27 +45,114 @@ pub struct IncrementalReportSummary {
 pub struct IncrementalReportResolver;
 
 impl IncrementalReportResolver {
-    /// Extrae referencias directas (grupos, cuentas, doc+operacion y usuarios)
+    /// Extrae y valida estrictamente referencias directas (grupos, cuentas, doc+operacion y usuarios)
     /// a partir de imágenes anteriores y posteriores registradas en `crm_sync_cambios`.
     pub fn collect_scope_references_from_changes(
         changes: &[CambioAuditRecord],
-    ) -> ResolvedScopeRefs {
+    ) -> Result<ResolvedScopeRefs> {
         let mut refs = ResolvedScopeRefs::default();
 
         for ch in changes {
+            let ant_obj = validate_scope_object(
+                &ch.alcance_anterior,
+                &ch.tabla,
+                &ch.fila_id,
+                "alcance_anterior",
+            )?;
+            let nue_obj =
+                validate_scope_object(&ch.alcance_nuevo, &ch.tabla, &ch.fila_id, "alcance_nuevo")?;
+
+            match ch.tabla.as_str() {
+                "clientes_cuentas" | "asignar_clientes" => match ch.accion.as_str() {
+                    "INSERT" => {
+                        if nue_obj.is_none() {
+                            return Err(invalid_scope(
+                                &ch.tabla,
+                                &ch.fila_id,
+                                "alcance_nuevo",
+                                "INSERT sin alcance_nuevo válido",
+                            ));
+                        }
+                    }
+                    "DELETE" => {
+                        if ant_obj.is_none() {
+                            return Err(invalid_scope(
+                                &ch.tabla,
+                                &ch.fila_id,
+                                "alcance_anterior",
+                                "DELETE sin alcance_anterior válido",
+                            ));
+                        }
+                    }
+                    "UPDATE" => {
+                        if ant_obj.is_none() && nue_obj.is_none() {
+                            return Err(invalid_scope(
+                                &ch.tabla,
+                                &ch.fila_id,
+                                "alcance_anterior/alcance_nuevo",
+                                "UPDATE sin imágenes anterior ni posterior",
+                            ));
+                        }
+                    }
+                    other => {
+                        return Err(invalid_scope(
+                            &ch.tabla,
+                            &ch.fila_id,
+                            "accion",
+                            format!("Acción de auditoría no soportada: '{other}'"),
+                        ));
+                    }
+                },
+                "users" if !matches!(ch.accion.as_str(), "INSERT" | "UPDATE" | "DELETE") => {
+                    return Err(invalid_scope(
+                        &ch.tabla,
+                        &ch.fila_id,
+                        "accion",
+                        format!("Acción de auditoría no soportada: '{}'", ch.accion),
+                    ));
+                }
+                _ => {}
+            }
+
             match ch.tabla.as_str() {
                 "clientes_cuentas" => {
-                    for scope_opt in [&ch.alcance_anterior, &ch.alcance_nuevo] {
-                        if let Some(Value::Object(obj)) = scope_opt {
-                            if let Some(numdoc) = extract_non_empty_str(obj, "numdoc") {
-                                let entidad = extract_opt_str(obj, "entidad");
-                                let cosecha = extract_opt_str(obj, "cosecha");
+                    for (col, scope_opt) in
+                        [("alcance_anterior", ant_obj), ("alcance_nuevo", nue_obj)]
+                    {
+                        if let Some(obj) = scope_opt {
+                            if let Some(numdoc) = extract_non_empty_str_strict(
+                                obj,
+                                "numdoc",
+                                &ch.tabla,
+                                &ch.fila_id,
+                                col,
+                            )? {
+                                let entidad = extract_opt_str_strict(
+                                    obj,
+                                    "entidad",
+                                    &ch.tabla,
+                                    &ch.fila_id,
+                                    col,
+                                )?;
+                                let cosecha = extract_opt_str_strict(
+                                    obj,
+                                    "cosecha",
+                                    &ch.tabla,
+                                    &ch.fila_id,
+                                    col,
+                                )?;
                                 refs.direct_groups.insert(AffectedClientGroup {
                                     numdoc: numdoc.clone(),
                                     entidad,
                                     cosecha,
                                 });
-                                if let Some(operacion) = extract_non_empty_str(obj, "operacion") {
+                                if let Some(operacion) = extract_non_empty_str_strict(
+                                    obj,
+                                    "operacion",
+                                    &ch.tabla,
+                                    &ch.fila_id,
+                                    col,
+                                )? {
                                     refs.doc_op_pairs.insert((numdoc, operacion));
                                 }
                             }
@@ -74,21 +160,42 @@ impl IncrementalReportResolver {
                     }
                 }
                 "asignar_clientes" => {
-                    for scope_opt in [&ch.alcance_anterior, &ch.alcance_nuevo] {
-                        if let Some(Value::Object(obj)) = scope_opt {
+                    for (col, scope_opt) in
+                        [("alcance_anterior", ant_obj), ("alcance_nuevo", nue_obj)]
+                    {
+                        if let Some(obj) = scope_opt {
                             // Incluir cambios aprobados o sin campo estado explícito (compatibilidad histórica)
-                            let relevant_estado = extract_opt_str(obj, "estado")
-                                .map(|e| e == "aprobada")
-                                .unwrap_or(true);
+                            let relevant_estado =
+                                extract_opt_str_strict(obj, "estado", &ch.tabla, &ch.fila_id, col)?
+                                    .map(|e| e == "aprobada")
+                                    .unwrap_or(true);
                             if !relevant_estado {
                                 continue;
                             }
-                            if let Some(cid) = extract_opt_u64(obj, "cliente_cuenta_id") {
+                            if let Some(cid) = extract_opt_u64_strict(
+                                obj,
+                                "cliente_cuenta_id",
+                                &ch.tabla,
+                                &ch.fila_id,
+                                col,
+                            )? {
                                 refs.cuenta_ids.insert(cid);
                             }
                             if let (Some(numdoc), Some(operacion)) = (
-                                extract_non_empty_str(obj, "numdoc"),
-                                extract_non_empty_str(obj, "operacion"),
+                                extract_non_empty_str_strict(
+                                    obj,
+                                    "numdoc",
+                                    &ch.tabla,
+                                    &ch.fila_id,
+                                    col,
+                                )?,
+                                extract_non_empty_str_strict(
+                                    obj,
+                                    "operacion",
+                                    &ch.tabla,
+                                    &ch.fila_id,
+                                    col,
+                                )?,
                             ) {
                                 refs.doc_op_pairs.insert((numdoc, operacion));
                             }
@@ -96,32 +203,50 @@ impl IncrementalReportResolver {
                     }
                 }
                 "users" => {
+                    let uid = ch.fila_id.trim().parse::<u64>().map_err(|e| {
+                        invalid_scope(
+                            &ch.tabla,
+                            &ch.fila_id,
+                            "fila_id",
+                            format!("fila_id numérico inválido para users: {e}"),
+                        )
+                    })?;
+
+                    let ant_name = match ant_obj {
+                        Some(m) => extract_opt_str_strict(
+                            m,
+                            "name",
+                            &ch.tabla,
+                            &ch.fila_id,
+                            "alcance_anterior",
+                        )?,
+                        None => None,
+                    };
+                    let nue_name = match nue_obj {
+                        Some(m) => extract_opt_str_strict(
+                            m,
+                            "name",
+                            &ch.tabla,
+                            &ch.fila_id,
+                            "alcance_nuevo",
+                        )?,
+                        None => None,
+                    };
+
                     if ch.accion == "UPDATE" {
-                        let ant_name = ch
-                            .alcance_anterior
-                            .as_ref()
-                            .and_then(|v| v.as_object())
-                            .and_then(|m| extract_opt_str(m, "name"));
-                        let nue_name = ch
-                            .alcance_nuevo
-                            .as_ref()
-                            .and_then(|v| v.as_object())
-                            .and_then(|m| extract_opt_str(m, "name"));
                         if let (Some(a), Some(n)) = (ant_name, nue_name) {
                             if a == n {
                                 continue;
                             }
                         }
                     }
-                    if let Ok(uid) = ch.fila_id.trim().parse::<u64>() {
-                        refs.user_ids.insert(uid);
-                    }
+                    refs.user_ids.insert(uid);
                 }
                 _ => {}
             }
         }
 
-        refs
+        Ok(refs)
     }
 
     /// Resuelve desde `crm_sync_cambios` e índices de réplica todos los grupos
@@ -175,17 +300,13 @@ impl IncrementalReportResolver {
                 })?;
 
             for row in rows {
-                let tabla = DatabaseService::decode_str_or_bytes(&row, "tabla");
-                let fila_id = DatabaseService::decode_str_or_bytes(&row, "fila_id");
-                let accion = DatabaseService::decode_str_or_bytes(&row, "accion");
-                let alcance_anterior: Option<Value> = row
-                    .try_get::<Option<Value>, _>("alcance_anterior")
-                    .ok()
-                    .flatten();
-                let alcance_nuevo: Option<Value> = row
-                    .try_get::<Option<Value>, _>("alcance_nuevo")
-                    .ok()
-                    .flatten();
+                let tabla = decode_required_str_or_bytes(&row, "tabla", control_db)?;
+                let fila_id = decode_required_str_or_bytes(&row, "fila_id", control_db)?;
+                let accion = decode_required_str_or_bytes(&row, "accion", control_db)?;
+                let alcance_anterior =
+                    decode_optional_scope_json(&row, "alcance_anterior", &tabla, &fila_id)?;
+                let alcance_nuevo =
+                    decode_optional_scope_json(&row, "alcance_nuevo", &tabla, &fila_id)?;
                 changes.push(CambioAuditRecord {
                     tabla,
                     fila_id,
@@ -200,7 +321,7 @@ impl IncrementalReportResolver {
             return Ok(Vec::new());
         }
 
-        let mut refs = Self::collect_scope_references_from_changes(&changes);
+        let mut refs = Self::collect_scope_references_from_changes(&changes)?;
 
         // 1. Expandir usuarios afectados hacia sus asignaciones aprobadas vigentes (índice asesor_destino_user_id)
         if !refs.user_ids.is_empty() {
@@ -225,11 +346,22 @@ impl IncrementalReportResolver {
                         source: e,
                     })?;
                 for r in rows {
-                    if let Ok(Some(cid)) = r.try_get::<Option<u64>, _>("cliente_cuenta_id") {
+                    if let Some(cid) =
+                        r.try_get::<Option<u64>, _>("cliente_cuenta_id")
+                            .map_err(|e| DatabaseError::QueryFailed {
+                                target: format!(
+                                    "{}.asignar_clientes.cliente_cuenta_id",
+                                    target_schema
+                                ),
+                                source: e,
+                            })?
+                    {
                         refs.cuenta_ids.insert(cid);
                     }
-                    let numdoc = DatabaseService::decode_str_or_bytes(&r, "numdoc");
-                    let operacion = DatabaseService::decode_str_or_bytes(&r, "operacion");
+                    let numdoc =
+                        decode_opt_str_strict(&r, "numdoc", target_schema)?.unwrap_or_default();
+                    let operacion =
+                        decode_opt_str_strict(&r, "operacion", target_schema)?.unwrap_or_default();
                     if !numdoc.is_empty() && !operacion.is_empty() {
                         refs.doc_op_pairs.insert((numdoc, operacion));
                     }
@@ -259,18 +391,20 @@ impl IncrementalReportResolver {
                         source: e,
                     })?;
                 for r in rows {
-                    let numdoc = decode_opt_str(&r, "numdoc").unwrap_or_default();
+                    let numdoc =
+                        decode_opt_str_strict(&r, "numdoc", target_schema)?.unwrap_or_default();
                     if numdoc.is_empty() {
                         continue;
                     }
-                    let entidad = decode_opt_str(&r, "entidad");
-                    let cosecha = decode_opt_str(&r, "cosecha");
+                    let entidad = decode_opt_str_strict(&r, "entidad", target_schema)?;
+                    let cosecha = decode_opt_str_strict(&r, "cosecha", target_schema)?;
                     refs.direct_groups.insert(AffectedClientGroup {
                         numdoc: numdoc.clone(),
                         entidad,
                         cosecha,
                     });
-                    if let Some(operacion) = decode_opt_str(&r, "operacion") {
+                    if let Some(operacion) = decode_opt_str_strict(&r, "operacion", target_schema)?
+                    {
                         if !operacion.is_empty() {
                             refs.doc_op_pairs.insert((numdoc, operacion));
                         }
@@ -302,12 +436,13 @@ impl IncrementalReportResolver {
                         source: e,
                     })?;
                 for r in rows {
-                    let numdoc = decode_opt_str(&r, "numdoc").unwrap_or_default();
+                    let numdoc =
+                        decode_opt_str_strict(&r, "numdoc", target_schema)?.unwrap_or_default();
                     if numdoc.is_empty() {
                         continue;
                     }
-                    let entidad = decode_opt_str(&r, "entidad");
-                    let cosecha = decode_opt_str(&r, "cosecha");
+                    let entidad = decode_opt_str_strict(&r, "entidad", target_schema)?;
+                    let cosecha = decode_opt_str_strict(&r, "cosecha", target_schema)?;
                     refs.direct_groups.insert(AffectedClientGroup {
                         numdoc,
                         entidad,
@@ -321,33 +456,208 @@ impl IncrementalReportResolver {
     }
 }
 
-fn extract_opt_str(obj: &Map<String, Value>, key: &str) -> Option<String> {
-    match obj.get(key) {
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(Value::Number(n)) => Some(n.to_string()),
-        _ => None,
+fn invalid_scope(
+    tabla: &str,
+    fila_id: &str,
+    column: &str,
+    details: impl Into<String>,
+) -> crate::error::SyncAppError {
+    ReportError::InvalidAuditScope {
+        tabla: tabla.to_string(),
+        fila_id: fila_id.to_string(),
+        column: column.to_string(),
+        details: details.into(),
+    }
+    .into()
+}
+
+fn validate_scope_object<'a>(
+    scope_opt: &'a Option<Value>,
+    tabla: &str,
+    fila_id: &str,
+    column: &str,
+) -> Result<Option<&'a Map<String, Value>>> {
+    match scope_opt {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(obj)) => Ok(Some(obj)),
+        Some(other) => Err(invalid_scope(
+            tabla,
+            fila_id,
+            column,
+            format!("Se esperaba objeto JSON, recibido: {other}"),
+        )),
     }
 }
 
-fn extract_non_empty_str(obj: &Map<String, Value>, key: &str) -> Option<String> {
-    extract_opt_str(obj, key).filter(|s| !s.is_empty())
-}
-
-fn extract_opt_u64(obj: &Map<String, Value>, key: &str) -> Option<u64> {
-    match obj.get(key) {
-        Some(Value::Number(n)) => n.as_u64(),
-        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
-        _ => None,
-    }
-}
-
-fn decode_opt_str(row: &sqlx::mysql::MySqlRow, col: &str) -> Option<String> {
-    match row.try_get::<Option<String>, _>(col) {
+fn decode_optional_scope_json(
+    row: &sqlx::mysql::MySqlRow,
+    col: &str,
+    tabla: &str,
+    fila_id: &str,
+) -> Result<Option<Value>> {
+    let val = match row.try_get::<Option<Value>, _>(col) {
         Ok(v) => v,
-        Err(_) => row
-            .try_get::<Option<Vec<u8>>, _>(col)
-            .ok()
-            .flatten()
-            .map(|b| String::from_utf8_lossy(&b).into_owned()),
+        Err(val_err) => match row.try_get::<Option<String>, _>(col) {
+            Ok(None) => None,
+            Ok(Some(s)) => {
+                let parsed = serde_json::from_str::<Value>(&s).map_err(|e| {
+                    invalid_scope(
+                        tabla,
+                        fila_id,
+                        col,
+                        format!("JSON inválido al decodificar texto: {e}"),
+                    )
+                })?;
+                Some(parsed)
+            }
+            Err(_) => match row.try_get::<Option<Vec<u8>>, _>(col) {
+                Ok(None) => None,
+                Ok(Some(bytes)) => {
+                    let parsed = serde_json::from_slice::<Value>(&bytes).map_err(|e| {
+                        invalid_scope(
+                            tabla,
+                            fila_id,
+                            col,
+                            format!("JSON inválido al decodificar bytes: {e}"),
+                        )
+                    })?;
+                    Some(parsed)
+                }
+                Err(_) => {
+                    return Err(invalid_scope(
+                        tabla,
+                        fila_id,
+                        col,
+                        format!("Error decodificando columna SQL: {val_err}"),
+                    ));
+                }
+            },
+        },
+    };
+
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(v @ Value::Object(_)) => Ok(Some(v)),
+        Some(other) => Err(invalid_scope(
+            tabla,
+            fila_id,
+            col,
+            format!("Valor JSON inesperado (se esperaba objeto o NULL): {other}"),
+        )),
+    }
+}
+
+fn decode_required_str_or_bytes(
+    row: &sqlx::mysql::MySqlRow,
+    col: &str,
+    control_db: &str,
+) -> Result<String> {
+    match row.try_get::<String, _>(col) {
+        Ok(s) => Ok(s),
+        Err(_) => match row.try_get::<Vec<u8>, _>(col) {
+            Ok(b) => String::from_utf8(b).map_err(|e| {
+                invalid_scope(
+                    control_db,
+                    "?",
+                    col,
+                    format!("Secuencia UTF-8 inválida en {col}: {e}"),
+                )
+            }),
+            Err(e) => Err(DatabaseError::QueryFailed {
+                target: format!("{}.crm_sync_cambios.{}", control_db, col),
+                source: e,
+            }
+            .into()),
+        },
+    }
+}
+
+fn extract_opt_str_strict(
+    obj: &Map<String, Value>,
+    key: &str,
+    tabla: &str,
+    fila_id: &str,
+    column: &str,
+) -> Result<Option<String>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(Value::Number(n)) => Ok(Some(n.to_string())),
+        Some(other) => Err(invalid_scope(
+            tabla,
+            fila_id,
+            column,
+            format!("Campo '{key}' inválido (se esperaba cadena/número): {other}"),
+        )),
+    }
+}
+
+fn extract_non_empty_str_strict(
+    obj: &Map<String, Value>,
+    key: &str,
+    tabla: &str,
+    fila_id: &str,
+    column: &str,
+) -> Result<Option<String>> {
+    Ok(extract_opt_str_strict(obj, key, tabla, fila_id, column)?.filter(|s| !s.is_empty()))
+}
+
+fn extract_opt_u64_strict(
+    obj: &Map<String, Value>,
+    key: &str,
+    tabla: &str,
+    fila_id: &str,
+    column: &str,
+) -> Result<Option<u64>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n.as_u64().map(Some).ok_or_else(|| {
+            invalid_scope(
+                tabla,
+                fila_id,
+                column,
+                format!("Campo numérico '{key}' fuera de rango u64: {n}"),
+            )
+        }),
+        Some(Value::String(s)) => s.trim().parse::<u64>().map(Some).map_err(|e| {
+            invalid_scope(
+                tabla,
+                fila_id,
+                column,
+                format!("Campo '{key}' no numérico ('{s}'): {e}"),
+            )
+        }),
+        Some(other) => Err(invalid_scope(
+            tabla,
+            fila_id,
+            column,
+            format!("Campo '{key}' inválido (se esperaba entero positivo): {other}"),
+        )),
+    }
+}
+
+fn decode_opt_str_strict(
+    row: &sqlx::mysql::MySqlRow,
+    col: &str,
+    target_schema: &str,
+) -> Result<Option<String>> {
+    match row.try_get::<Option<String>, _>(col) {
+        Ok(v) => Ok(v),
+        Err(_) => match row.try_get::<Option<Vec<u8>>, _>(col) {
+            Ok(Some(b)) => String::from_utf8(b).map(Some).map_err(|e| {
+                invalid_scope(
+                    target_schema,
+                    "?",
+                    col,
+                    format!("Secuencia UTF-8 inválida en {col}: {e}"),
+                )
+            }),
+            Ok(None) => Ok(None),
+            Err(e) => Err(DatabaseError::QueryFailed {
+                target: format!("{}.{}", target_schema, col),
+                source: e,
+            }
+            .into()),
+        },
     }
 }
