@@ -191,3 +191,268 @@ fn test_scope_extraction() {
     assert_eq!(scope["cosecha"], "2025-01");
     assert_eq!(scope["name"], "Carlos Asesor");
 }
+
+#[test]
+fn rust16_manifest_exact_16_tables_194_columns_and_exclusions() {
+    use kp_crm_sync::domain::manifest::{
+        ManifestV3, EXPECTED_REPLICA_DUMP_SHA256, EXPECTED_SOURCE_DUMP_SHA256,
+    };
+    let manifest = ManifestV3::get();
+    assert_eq!(manifest.raw.version, 3);
+    assert_eq!(manifest.raw.source_sha256, EXPECTED_SOURCE_DUMP_SHA256);
+    assert_eq!(manifest.raw.replica_sha256, EXPECTED_REPLICA_DUMP_SHA256);
+    assert_eq!(manifest.ordered_tables.len(), 16);
+    assert_eq!(manifest.raw.relationships.len(), 16);
+
+    let total_cols: usize = manifest
+        .ordered_tables
+        .iter()
+        .map(|t| {
+            let mut rust_cols: Vec<&str> = t.replicated_columns().to_vec();
+            let specs = manifest.columns_for(*t);
+            let mut spec_names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+            let count = rust_cols.len();
+            assert_eq!(
+                rust_cols[0],
+                manifest.raw.tables[t.table_name()].key.column.as_str()
+            );
+            rust_cols.sort_unstable();
+            spec_names.sort_unstable();
+            assert_eq!(
+                rust_cols,
+                spec_names,
+                "Proyección exacta difiere de manifest-v3.json para {}",
+                t.table_name()
+            );
+            count
+        })
+        .sum();
+    assert_eq!(
+        total_cols, 194,
+        "Deben autorizarse exactamente 194 columnas"
+    );
+
+    for (tbl, excluded) in &manifest.raw.excluded_columns {
+        let t = CrmTable::from_name(tbl).unwrap();
+        let cols = t.replicated_columns();
+        for ex in excluded {
+            assert!(
+                !cols.contains(&ex.as_str()),
+                "Columna excluida '{}.{}' presente en proyección",
+                tbl,
+                ex
+            );
+        }
+    }
+    for ex_table in &manifest.raw.excluded_tables {
+        assert!(
+            CrmTable::from_name(ex_table).is_none(),
+            "Tabla excluida '{}' no debe autorizarse",
+            ex_table
+        );
+    }
+}
+
+#[test]
+fn rust16_cdc_key_validation_and_lossless_text_identity() {
+    use kp_crm_sync::domain::key::CdcKey;
+
+    assert!(CdcKey::parse_and_validate(CrmTable::Migrations, "uint", "0").is_ok());
+    assert!(CdcKey::parse_and_validate(CrmTable::Migrations, "uint", "4294967295").is_ok());
+    assert!(CdcKey::parse_and_validate(CrmTable::Migrations, "uint", "4294967296").is_err());
+    assert!(CdcKey::parse_and_validate(CrmTable::Users, "uint", "0001").is_err());
+    assert!(
+        CdcKey::parse_and_validate(CrmTable::CcdArchivos, "uint", "18446744073709551615").is_ok()
+    );
+    assert!(
+        CdcKey::parse_and_validate(CrmTable::CcdArchivos, "uint", "18446744073709551616").is_err()
+    );
+    assert!(CdcKey::parse_and_validate(CrmTable::Users, "text", "1").is_err());
+
+    let a = CdcKey::parse_and_validate(CrmTable::Notifications, "text", "Avisó-😀").unwrap();
+    let b = CdcKey::parse_and_validate(CrmTable::Notifications, "text", "AVISO-😀").unwrap();
+    assert_ne!(a, b, "Identidades text deben ser exactas por bytes");
+    assert!(CdcKey::parse_and_validate(CrmTable::Notifications, "text", "abc ").is_err());
+    assert!(CdcKey::parse_and_validate(CrmTable::Notifications, "text", "").is_err());
+    assert!(CdcKey::parse_and_validate(CrmTable::Notifications, "uint", "1").is_err());
+}
+
+#[test]
+fn rust16_spec_row_digest_preserves_decimal_json_null_and_leading_zeros() {
+    use chrono::TimeZone;
+    use kp_crm_sync::domain::manifest::{compute_spec_row_digest, TableDigestAccumulator};
+
+    let mut row1 = DatabaseRow::new();
+    for &c in CrmTable::ClientesCuentas.replicated_columns() {
+        row1.insert(c.to_string(), RowValue::Null);
+    }
+    row1.insert("id".into(), RowValue::Unsigned(101));
+    row1.insert("numdoc".into(), RowValue::Text("00012345".into()));
+    row1.insert("operacion".into(), RowValue::Text("000007".into()));
+    row1.insert(
+        "deuda_total".into(),
+        RowValue::Decimal(Decimal::from_str("9999999999999999.98").unwrap()),
+    );
+    row1.insert(
+        "deuda_capital".into(),
+        RowValue::Decimal(Decimal::from_str("12.3").unwrap()),
+    );
+    row1.insert(
+        "fecha_compra".into(),
+        RowValue::Date(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()),
+    );
+    row1.insert(
+        "created_at".into(),
+        RowValue::DateTime(chrono::Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap()),
+    );
+
+    let mut row2 = row1.clone();
+    row2.insert(
+        "deuda_capital".into(),
+        RowValue::Decimal(Decimal::from_str("12.30").unwrap()),
+    );
+    let d1 = compute_spec_row_digest(CrmTable::ClientesCuentas, &row1).unwrap();
+    let d2 = compute_spec_row_digest(CrmTable::ClientesCuentas, &row2).unwrap();
+    assert_eq!(d1, d2, "DECIMAL de escala fija debe coincidir 12.3 y 12.30");
+
+    let mut row_float = row1.clone();
+    row_float.insert("deuda_total".into(), RowValue::Float(12.3));
+    assert!(compute_spec_row_digest(CrmTable::ClientesCuentas, &row_float).is_err());
+
+    let mut run_a = DatabaseRow::new();
+    for &c in CrmTable::CcdAssociationRuns.replicated_columns() {
+        run_a.insert(c.to_string(), RowValue::Null);
+    }
+    run_a.insert("id".into(), RowValue::Unsigned(1));
+    run_a.insert(
+        "execution_id".into(),
+        RowValue::Text("00000000-0000-0000-0000-000000000001".into()),
+    );
+    run_a.insert("mode".into(), RowValue::Text("preview".into()));
+    run_a.insert("status".into(), RowValue::Text("running".into()));
+    run_a.insert(
+        "filters".into(),
+        RowValue::Text(r#"{ "id": "0007" }"#.into()),
+    );
+    run_a.insert("batch_size".into(), RowValue::Unsigned(10));
+    for c in [
+        "last_ccd_id",
+        "processed",
+        "eligible",
+        "confirmed",
+        "already_confirmed",
+        "not_eligible",
+        "reviews",
+        "conflicts",
+        "errors",
+        "last_query_count",
+        "peak_memory_bytes",
+    ] {
+        run_a.insert(c.into(), RowValue::Unsigned(0));
+    }
+    run_a.insert(
+        "elapsed_seconds".into(),
+        RowValue::Decimal(Decimal::from_str("0.000").unwrap()),
+    );
+    run_a.insert(
+        "documents_per_second".into(),
+        RowValue::Decimal(Decimal::from_str("0.0000").unwrap()),
+    );
+    run_a.insert(
+        "started_at".into(),
+        RowValue::DateTime(chrono::Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap()),
+    );
+
+    let mut run_b = run_a.clone();
+    run_b.insert("filters".into(), RowValue::Text(r#"{"id":"0007"}"#.into()));
+    assert_ne!(
+        compute_spec_row_digest(CrmTable::CcdAssociationRuns, &run_a).unwrap(),
+        compute_spec_row_digest(CrmTable::CcdAssociationRuns, &run_b).unwrap(),
+        "JSON como texto debe conservar bytes exactos sin reserializar"
+    );
+
+    let mut acc1 = TableDigestAccumulator::new();
+    acc1.push_row_digest(&d1);
+    let (cnt, hex_digest) = acc1.finish_hex();
+    assert_eq!(cnt, 1);
+    assert_eq!(hex_digest.len(), 64);
+}
+
+#[test]
+fn rust16_ack_batch_v3_strict_payload_and_response_validation() {
+    use kp_crm_sync::audit::logger::AckResolution;
+    use kp_crm_sync::cdc::ack_batch_v3::{
+        build_ack_v3_payload, validate_v3_response, AckBatchV3Item,
+    };
+    use kp_crm_sync::cdc::contract::CdcV3Record;
+    use kp_crm_sync::domain::key::CdcKey;
+
+    let epoch = "11111111-1111-1111-1111-111111111111";
+    let rev1 = "22222222-2222-2222-2222-222222222222";
+    let rev2 = "33333333-3333-3333-3333-333333333333";
+
+    let rec_num = CdcV3Record {
+        tabla: "ccd_archivos".into(),
+        key: CdcKey::uint(u64::MAX),
+        revision: rev1.into(),
+        fecha_utc: chrono::Utc::now(),
+    };
+    let rec_txt = CdcV3Record {
+        tabla: "notifications".into(),
+        key: CdcKey::text("Avisó-😀"),
+        revision: rev1.into(),
+        fecha_utc: chrono::Utc::now(),
+    };
+
+    assert!(build_ack_v3_payload(&[]).is_err());
+    let payload = build_ack_v3_payload(&[rec_num.clone(), rec_txt.clone()]).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(parsed[0]["fila_id"], "18446744073709551615");
+    assert_eq!(parsed[1]["tipo_clave"], "text");
+    assert_eq!(parsed[1]["fila_id"], "Avisó-😀");
+
+    // Alias lógico duplicado en el mismo lote debe rechazarse
+    let rec_alias = CdcV3Record {
+        tabla: "notifications".into(),
+        key: CdcKey::text("AVISO-😀"),
+        revision: rev2.into(),
+        fecha_utc: chrono::Utc::now(),
+    };
+    assert!(build_ack_v3_payload(&[rec_txt.clone(), rec_alias]).is_err());
+
+    let resp = vec![
+        AckBatchV3Item {
+            contract_version: 3,
+            idx: 1,
+            epoch: epoch.into(),
+            tabla: "ccd_archivos".into(),
+            tipo_clave: "uint".into(),
+            fila_id: u64::MAX.to_string(),
+            revision: rev1.into(),
+            status: "confirmed".into(),
+            current_revision: Some(rev1.into()),
+            current_fila_id: Some(u64::MAX.to_string()),
+        },
+        AckBatchV3Item {
+            contract_version: 3,
+            idx: 2,
+            epoch: epoch.into(),
+            tabla: "notifications".into(),
+            tipo_clave: "text".into(),
+            fila_id: "Avisó-😀".into(),
+            revision: rev1.into(),
+            status: "superseded".into(),
+            current_revision: Some(rev2.into()),
+            current_fila_id: Some("AVISO-😀".into()),
+        },
+    ];
+
+    let outcomes = validate_v3_response(epoch, &[rec_num.clone(), rec_txt.clone()], &resp).unwrap();
+    assert_eq!(outcomes[0].resolution, AckResolution::Confirmed);
+    assert_eq!(outcomes[1].resolution, AckResolution::Superseded);
+
+    // Alteración case-only en el eco de fila_id debe rechazarse
+    let mut bad_echo = resp.clone();
+    bad_echo[1].fila_id = "AVISO-😀".into();
+    assert!(validate_v3_response(epoch, &[rec_num, rec_txt], &bad_echo).is_err());
+}

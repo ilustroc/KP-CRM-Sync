@@ -1,8 +1,9 @@
+use crate::domain::key::CdcKey;
 use crate::domain::row::DatabaseRow;
 use crate::error::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CdcAction {
@@ -37,8 +38,7 @@ impl CdcAction {
     }
 }
 
-/// Registro pendiente en la cola crm_sync_dirty de MariaDB Hostinger
-/// Contrato definitivo Laravel: PRIMARY KEY (tabla, fila_id), revision CHAR(36), fecha_utc DATETIME(6)
+/// Registro pendiente en la cola heredada crm_sync_dirty (piloto v1/v2 de 3 tablas)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CdcRecord {
     pub tabla: String,
@@ -47,11 +47,38 @@ pub struct CdcRecord {
     pub fecha_utc: DateTime<Utc>,
 }
 
-/// Estado de la captura CDC en MariaDB Hostinger (tabla crm_sync_state)
+/// Estado de la captura CDC heredada en MariaDB Hostinger (tabla crm_sync_state)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CdcState {
     pub epoch: String,
     pub capture_active: bool,
+}
+
+/// Registro pendiente en la cola CDC-16 `crm_sync_dirty_v3` (claves `uint` y `text`)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdcV3Record {
+    pub tabla: String,
+    pub key: CdcKey,
+    pub revision: String,
+    pub fecha_utc: DateTime<Utc>,
+}
+
+/// Estado de captura CDC-16 v3 en MariaDB Hostinger (`crm_sync_state_v3`)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdcV3State {
+    pub epoch: String,
+    pub capture_active: bool,
+    pub manifest_sha256: String,
+}
+
+/// Lote consistente CDC-16 v3 bajo un único snapshot REPEATABLE READ en origen.
+#[derive(Debug, Clone)]
+pub struct CdcV3SnapshotBatch {
+    pub state: CdcV3State,
+    pub records: Vec<CdcV3Record>,
+    pub source_rows: HashMap<(String, CdcKey), DatabaseRow>,
+    /// Relaciones `(child_table, deleted_parent_key, fk_column)` confirmadas como vacías en el snapshot de origen.
+    pub empty_fk_refs: HashSet<(String, CdcKey, String)>,
 }
 
 /// Resultado de confirmación mediante stored procedure crm_sync_ack_v1
@@ -70,7 +97,7 @@ pub enum AckDiagnosis {
     SameRevisionStillPending { current_revision: String },
 }
 
-/// Lote consistente de captura: estado, claves pendientes y proyecciones leídas en la misma transacción
+/// Lote consistente de captura heredado (v1/v2)
 #[derive(Debug, Clone)]
 pub struct CdcSnapshotBatch {
     pub state: CdcState,
@@ -78,13 +105,11 @@ pub struct CdcSnapshotBatch {
     pub source_rows: HashMap<(String, u64), DatabaseRow>,
 }
 
-/// Interfaz desacoplada para la lectura y confirmación de eventos CDC
+/// Interfaz desacoplada para la lectura y confirmación de eventos CDC heredados (v1/v2)
 #[async_trait::async_trait]
 pub trait CdcSourceReader: Send + Sync {
-    /// Lee un snapshot consistente: época, capture_active, claves pendientes y filas de negocio
     async fn fetch_snapshot_batch(&self, limit: usize) -> Result<CdcSnapshotBatch>;
 
-    /// Confirma en origen mediante CALL crm_sync_ack_v1(epoch, tabla, fila_id, revision)
     async fn acknowledge_revision(
         &self,
         epoch: &str,
@@ -93,7 +118,6 @@ pub trait CdcSourceReader: Send + Sync {
         revision: &str,
     ) -> Result<AckStatus>;
 
-    /// Diagnostica la causa exacta cuando acknowledge_revision devuelve Rejected
     async fn diagnose_rejected_ack(
         &self,
         expected_epoch: &str,

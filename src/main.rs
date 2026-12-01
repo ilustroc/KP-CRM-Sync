@@ -14,7 +14,7 @@ mod sync;
 
 use clap::Parser;
 use cli::{Cli, Commands};
-use config::AppConfig;
+use config::{AppConfig, CdcProtocol};
 use database::{DatabaseService, DbPools};
 use domain::table::CrmTable;
 use error::{Result, SyncAppError};
@@ -74,11 +74,11 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
             println!("  [OK] Destino (MySQL 8.0 VPS):       {}", target_ver);
 
             println!(
-                "\n--- 2. ESQUEMA RÉPLICA TRANSACCIONAL ({}) ---",
-                config.target_schema
+                "\n--- 2. ESQUEMA RÉPLICA TRANSACCIONAL ({} | {:?}) ---",
+                config.target_schema, config.protocol
             );
             for table in CrmTable::all_in_dependency_order() {
-                if !table.is_pilot() {
+                if config.protocol == CdcProtocol::LegacyV2 && !table.is_pilot() {
                     continue;
                 }
                 let exists = DatabaseService::table_exists(
@@ -94,6 +94,19 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
                     config.target_schema,
                     table.table_name()
                 );
+            }
+            if config.protocol == CdcProtocol::V3 {
+                match DatabaseService::verify_replica_v3_schema(
+                    &pools.target,
+                    &config.target_schema,
+                )
+                .await
+                {
+                    Ok(()) => println!(
+                        "  [OK] Auditoría de esquema CDC-16 (16 tablas / 194 columnas): sin deriva"
+                    ),
+                    Err(e) => println!("  [ALERTA] Deriva de esquema CDC-16: {}", e),
+                }
             }
 
             println!("\n--- 3. CONTROL Y AUDITORÍA ({}) ---", config.control_db);
@@ -136,45 +149,89 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
             }
 
             println!("\n--- 5. ESTADO DE COLA CDC Y ÉPOCA EN ORIGEN ---");
-            let dirty_reader = cdc::MariaDbDirtyTableReader::new(pools.source.clone());
-            match dirty_reader.get_state().await {
-                Ok(state) => {
-                    println!(
-                        "  [OK] Estado CDC:       captura activa = {}, época = {}",
-                        state.capture_active, state.epoch
-                    );
-                    let local_epoch =
-                        audit::AuditLogger::get_local_epoch(&pools.target, &config.control_db)
-                            .await
-                            .unwrap_or(None);
-                    match local_epoch {
-                        Some(loc_ep) => {
-                            if loc_ep == state.epoch {
+            if config.protocol == CdcProtocol::V3 {
+                let reader = cdc::MariaDbCdcV3Reader::new(pools.source.clone());
+                match reader.get_state_v3().await {
+                    Ok(state) => {
+                        println!(
+                            "  [OK] Estado CDC-16: captura activa = {}, época = {}, manifest = {}",
+                            state.capture_active, state.epoch, state.manifest_sha256
+                        );
+                        match audit::AuditLogger::get_local_state_v3(
+                            &pools.target,
+                            &config.control_db,
+                        )
+                        .await
+                        .unwrap_or(None)
+                        {
+                            Some((loc_ep, loc_manifest)) => {
+                                if loc_ep == state.epoch && loc_manifest == state.manifest_sha256 {
+                                    println!(
+                                        "  [OK] Baseline VPS:  coincide exactamente ({})",
+                                        loc_ep
+                                    );
+                                } else {
+                                    println!(
+                                        "  [ALERTA] Baseline VPS: DISCREPANCIA (local_epoch={}, origen_epoch={}, local_manifest={}, origen_manifest={})",
+                                        loc_ep, state.epoch, loc_manifest, state.manifest_sha256
+                                    );
+                                }
+                            }
+                            None => println!(
+                                "  [ALERTA] Baseline VPS: no inicializado aún en {}. Ejecute bootstrap.",
+                                config.control_db
+                            ),
+                        }
+                    }
+                    Err(e) => println!("  [ALERTA] No se pudo leer crm_sync_state_v3: {}", e),
+                }
+                match reader.count_pending_v3().await {
+                    Ok(cnt) => println!("  [OK] Pendientes dirty v3: {}", cnt),
+                    Err(e) => println!("  [ALERTA] No se pudo leer crm_sync_dirty_v3: {}", e),
+                }
+            } else {
+                let dirty_reader = cdc::MariaDbDirtyTableReader::new(pools.source.clone());
+                match dirty_reader.get_state().await {
+                    Ok(state) => {
+                        println!(
+                            "  [OK] Estado CDC:       captura activa = {}, época = {}",
+                            state.capture_active, state.epoch
+                        );
+                        let local_epoch =
+                            audit::AuditLogger::get_local_epoch(&pools.target, &config.control_db)
+                                .await
+                                .unwrap_or(None);
+                        match local_epoch {
+                            Some(loc_ep) => {
+                                if loc_ep == state.epoch {
+                                    println!(
+                                        "  [OK] Época en VPS:     coincide exactamente ({})",
+                                        loc_ep
+                                    );
+                                } else {
+                                    println!(
+                                        "  [ALERTA] Época en VPS: DISCREPANCIA (local: {}, origen: {})",
+                                        loc_ep, state.epoch
+                                    );
+                                }
+                            }
+                            None => {
                                 println!(
-                                    "  [OK] Época en VPS:     coincide exactamente ({})",
-                                    loc_ep
-                                );
-                            } else {
-                                println!(
-                                    "  [ALERTA] Época en VPS: DISCREPANCIA (local: {}, origen: {})",
-                                    loc_ep, state.epoch
+                                    "  [ALERTA] Época en VPS: no inicializada aún en {}. Ejecute bootstrap.",
+                                    config.control_db
                                 );
                             }
                         }
-                        None => {
-                            println!(
-                                "  [ALERTA] Época en VPS: no inicializada aún en {}. Ejecute bootstrap.",
-                                config.control_db
-                            );
-                        }
+                    }
+                    Err(e) => {
+                        println!("  [ALERTA] No se pudo leer crm_sync_state en origen: {}", e)
                     }
                 }
-                Err(e) => println!("  [ALERTA] No se pudo leer crm_sync_state en origen: {}", e),
-            }
 
-            match dirty_reader.count_pending().await {
-                Ok(cnt) => println!("  [OK] Pendientes dirty: {}", cnt),
-                Err(e) => println!("  [ALERTA] No se pudo leer crm_sync_dirty: {}", e),
+                match dirty_reader.count_pending().await {
+                    Ok(cnt) => println!("  [OK] Pendientes dirty: {}", cnt),
+                    Err(e) => println!("  [ALERTA] No se pudo leer crm_sync_dirty: {}", e),
+                }
             }
 
             println!("\nDiagnóstico completado exitosamente.\n");
@@ -183,13 +240,32 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
 
         Commands::Status => {
             let pools = DbPools::init(config).await?;
-            let dirty_reader = cdc::MariaDbDirtyTableReader::new(pools.source.clone());
-            let pending_cdc = dirty_reader.count_pending().await.unwrap_or(-1);
-            let state_opt = dirty_reader.get_state().await.ok();
-            let local_epoch =
-                audit::AuditLogger::get_local_epoch(&pools.target, &config.control_db)
+            let (pending_cdc, origin_state, local_epoch) = if config.protocol == CdcProtocol::V3 {
+                let r = cdc::MariaDbCdcV3Reader::new(pools.source.clone());
+                let cnt = r.count_pending_v3().await.unwrap_or(-1);
+                let st = r
+                    .get_state_v3()
+                    .await
+                    .ok()
+                    .map(|s| (s.epoch, s.capture_active));
+                let loc = audit::AuditLogger::get_local_state_v3(&pools.target, &config.control_db)
+                    .await
+                    .unwrap_or(None)
+                    .map(|(e, _)| e);
+                (cnt, st, loc)
+            } else {
+                let r = cdc::MariaDbDirtyTableReader::new(pools.source.clone());
+                let cnt = r.count_pending().await.unwrap_or(-1);
+                let st = r
+                    .get_state()
+                    .await
+                    .ok()
+                    .map(|s| (s.epoch, s.capture_active));
+                let loc = audit::AuditLogger::get_local_epoch(&pools.target, &config.control_db)
                     .await
                     .unwrap_or(None);
+                (cnt, st, loc)
+            };
 
             let pending_reps =
                 reports::ReportQueue::fetch_pending(&pools.target, &config.control_db, 100)
@@ -198,20 +274,17 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
                     .unwrap_or(0);
 
             println!("\n=== ESTADO DEL SISTEMA KP CRM SYNC V3 ===");
+            println!("  Protocolo:           {:?}", config.protocol);
             println!("  Entorno:             {}", config.environment);
             println!("  Origen autorizado:   {}", config.source_db_name);
             println!("  Esquema réplica:     {}", config.target_schema);
             println!("  Esquema control:     {}", config.control_db);
             println!("  Periodo activo:      {}", config.periodo_activo);
-            if let Some(st) = state_opt {
+            if let Some((epoch, active)) = origin_state {
                 println!(
                     "  Época en origen:     {} (captura: {})",
-                    st.epoch,
-                    if st.capture_active {
-                        "activa"
-                    } else {
-                        "INACTIVA"
-                    }
+                    epoch,
+                    if active { "activa" } else { "INACTIVA" }
                 );
             }
             if let Some(loc_ep) = local_epoch {
@@ -300,6 +373,7 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
             }
 
             let pools = DbPools::init(config).await?;
+            let has_explicit_tables = args.tables.is_some();
             let tables_str = args
                 .tables
                 .unwrap_or_else(|| config.enabled_tables.join(","));
@@ -319,21 +393,45 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
             );
 
             println!("\n=== RESULTADOS DE RECONCILIACIÓN ===");
-            for table in selected_tables {
-                let stats = engine
-                    .reconcile_table(table, batch_size, args.allow_deletes, is_dry_run)
+            if config.protocol == CdcProtocol::V3 && !has_explicit_tables {
+                let stats_list = engine
+                    .reconcile_manifest_v3(batch_size, args.allow_deletes, is_dry_run)
                     .await?;
+                for stats in stats_list {
+                    println!(
+                        "  Tabla {:<22} | Origen: {:<7} | Destino: {:<7} | HashMatch: {:<5} | I: {:<4} | U: {:<4} | D: {:<4}",
+                        stats.table_name,
+                        stats.total_source,
+                        stats.total_target,
+                        stats.hashes_match,
+                        stats.inserts,
+                        stats.updates,
+                        stats.deletes
+                    );
+                }
+            } else {
+                for table in selected_tables {
+                    let stats = if config.protocol == CdcProtocol::V3 {
+                        engine
+                            .reconcile_table_v3(table, batch_size, args.allow_deletes, is_dry_run)
+                            .await?
+                    } else {
+                        engine
+                            .reconcile_table(table, batch_size, args.allow_deletes, is_dry_run)
+                            .await?
+                    };
 
-                println!(
-                    "  Tabla {:<20} | Origen: {:<7} | Destino: {:<7} | Coinciden: {:<7} | Faltan (Inserts): {:<5} | Diferencias (Updates): {:<5} | Huérfanas (Deletes): {:<5}",
-                    stats.table_name,
-                    stats.total_source,
-                    stats.total_target,
-                    stats.matched,
-                    stats.inserts,
-                    stats.updates,
-                    stats.deletes
-                );
+                    println!(
+                        "  Tabla {:<22} | Origen: {:<7} | Destino: {:<7} | Coinciden: {:<7} | Faltan (Inserts): {:<5} | Diferencias (Updates): {:<5} | Huérfanas (Deletes): {:<5}",
+                        stats.table_name,
+                        stats.total_source,
+                        stats.total_target,
+                        stats.matched,
+                        stats.inserts,
+                        stats.updates,
+                        stats.deletes
+                    );
+                }
             }
             println!("====================================\n");
 
@@ -361,6 +459,9 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
             println!("\n=== RESUMEN DE BOOTSTRAP DE BASELINE ===");
             println!("  Run ID:              {}", summary.run_id);
             println!("  Época validada:      {}", summary.epoch);
+            if !summary.manifest_sha256.is_empty() {
+                println!("  Manifest SHA-256:    {}", summary.manifest_sha256);
+            }
             println!(
                 "  Modo:                {}",
                 if is_dry_run {
@@ -370,9 +471,15 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
                 }
             );
             println!("  Duración:            {} ms", summary.duration_ms);
-            println!("  Usuarios:            {}", summary.users_count);
-            println!("  Clientes Cuentas:    {}", summary.clientes_cuentas_count);
-            println!("  Asignar Clientes:    {}", summary.asignar_clientes_count);
+            if summary.table_counts.is_empty() {
+                println!("  Usuarios:            {}", summary.users_count);
+                println!("  Clientes Cuentas:    {}", summary.clientes_cuentas_count);
+                println!("  Asignar Clientes:    {}", summary.asignar_clientes_count);
+            } else {
+                for (tbl, cnt) in &summary.table_counts {
+                    println!("  Tabla {:<22}: {}", tbl, cnt);
+                }
+            }
             println!("  Total registros:     {}", summary.total_rows);
             println!("  Esquema réplica:     {}", config.target_schema);
             println!("  Esquema control:     {}", config.control_db);

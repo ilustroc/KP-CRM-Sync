@@ -45,7 +45,9 @@ jobs:
         run: cargo fmt --check
 
       - name: Run Clippy linter
-        run: cargo clippy --all-targets -- -D warnings
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --features test-fault-injection -- -D warnings
 
   unit-and-integration-tests:
     name: Test Suite with Docker Services
@@ -89,9 +91,13 @@ jobs:
             mariadb -h 127.0.0.1 -P 13306 -u root -proot_source_pass \
             -e "source /workspace/docker/source-init/01_source_schema.sql; source /workspace/docker/source-init/02_synthetic_seed.sql; source /workspace/sql/contracts/crm_sync_ack_batch_v2.sql; source /workspace/docker/source-init/04_ack_consumer_grants.sql;"
 
+          docker run --rm --network host -v ${{ github.workspace }}:/workspace mariadb:11.8.9 \
+            mariadb -h 127.0.0.1 -P 13306 -u root -proot_source_pass \
+            -e "CREATE DATABASE IF NOT EXISTS kp_crm_cdc16_testing CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; USE kp_crm_cdc16_testing; source /workspace/tests/fixtures/cdc16/source.sql; source /workspace/sql/contracts/cdc16_source_v3_install.sql; source /workspace/sql/contracts/crm_sync_ack_batch_v3.sql; GRANT ALL PRIVILEGES ON kp_crm_cdc16_testing.* TO 'kp_sync_source'@'%'; CREATE USER IF NOT EXISTS 'kp_lab_v16'@'%' IDENTIFIED BY 'lab_v16_fixture_only'; GRANT SELECT, INSERT, UPDATE, DELETE, EXECUTE ON kp_crm_cdc16_testing.* TO 'kp_lab_v16'@'%'; FLUSH PRIVILEGES;"
+
           docker run --rm --network host -v ${{ github.workspace }}:/workspace mysql:8.0 \
             mysql -h 127.0.0.1 -P 23306 -u root -proot_target_pass \
-            -e "source /workspace/docker/target-init/01_kp_crm_replica.sql; source /workspace/docker/target-init/02_kp_control.sql; source /workspace/docker/target-init/03_kp_reportes.sql; source /workspace/docker/target-init/04_grants.sql; source /workspace/sql/pilot/01_pilot_target_schema.sql; source /workspace/sql/pilot/02_pilot_control_schema.sql; source /workspace/sql/pilot/04_pilot_v3_integrity_and_contract_migration.sql;"
+            -e "source /workspace/docker/target-init/01_kp_crm_replica.sql; source /workspace/docker/target-init/02_kp_control.sql; source /workspace/docker/target-init/03_kp_reportes.sql; source /workspace/sql/pilot/01_pilot_target_schema.sql; source /workspace/sql/pilot/02_pilot_control_schema.sql; source /workspace/sql/pilot/04_pilot_v3_integrity_and_contract_migration.sql; source /workspace/sql/pilot_v16/01_pilot_v16_target_schema.sql; source /workspace/sql/pilot_v16/02_pilot_v16_control_schema.sql; source /workspace/docker/target-init/04_grants.sql;"
 
       - name: Run Unit Tests
         run: cargo test --test unit_tests
@@ -114,8 +120,14 @@ jobs:
           KP_SYNC_TARGET_URL: "mysql://kp_sync_target:target_secret_pass@127.0.0.1:23306/kp_crm_replica"
         run: cargo test --features test-fault-injection --test integration_tests -- --test-threads=1 --nocapture
 
+      - name: Run CDC-16 integration and fault-injection tests
+        run: cargo test --features test-fault-injection --test cdc16_integration_tests -- --test-threads=1 --nocapture
+
       - name: Benchmark baseline and optimized release with network latency
         run: bash scripts/benchmark_opt01.sh
+
+      - name: Run CDC-16 100/500/1000/10000 benchmark suite
+        run: bash scripts/benchmark_cdc16.sh
 
       - name: Upload reproducible benchmark measurements
         if: always()
@@ -123,6 +135,14 @@ jobs:
         with:
           name: rust-opt-01-benchmark-results
           path: target/opt01-results/
+          retention-days: 30
+
+      - name: Upload CDC-16 benchmark measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cdc16-benchmark-results
+          path: target/cdc16-results/
           retention-days: 30
 
   build-linux-binary:

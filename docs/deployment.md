@@ -136,3 +136,15 @@ systemctl start kp-crm-sync-v3.timer
 systemctl list-timers --all | grep kp-crm-sync
 systemctl status kp-crm-sync-v3.timer
 ```
+
+## 9. Entorno Piloto Candidato CDC-16 (`kp_crm_replica_v16_test`)
+
+Para validar la fase `RUST-16` (16 tablas / 194 columnas) sin interferir con el piloto histórico de 3 tablas (`kp_crm_replica_v3_test`) ni con Python V2.1 (`kp_crm_replica`):
+
+1. Provisionar en MySQL destino los esquemas aislados:
+   - [`sql/pilot_v16/01_pilot_v16_target_schema.sql`](../sql/pilot_v16/01_pilot_v16_target_schema.sql) (`kp_crm_replica_v16_test`)
+   - [`sql/pilot_v16/02_pilot_v16_control_schema.sql`](../sql/pilot_v16/02_pilot_v16_control_schema.sql) (`kp_control_v16_test`)
+   - [`sql/pilot_v16/03_pilot_v16_grants.sql`](../sql/pilot_v16/03_pilot_v16_grants.sql) (usuario acotado `kp_sync_pilot_v16`)
+2. Utilizar [`../.env.pilot16.example`](../.env.pilot16.example) (`KP_SYNC_PROTOCOL=v3`, `KP_SYNC_EXECUTE_REPORTS=false`).
+3. Ejecutar `bootstrap --dry-run`, luego `bootstrap --apply`, y finalmente `sync --apply` / `reconcile --repair`.
+4. Para revertir por completo el piloto candidato v16 sin afectar otros esquemas, ejecutar [`sql/pilot_v16/04_pilot_v16_rollback.sql`](../sql/pilot_v16/04_pilot_v16_rollback.sql) (y en origen, si aplica al entorno de pruebas, [`sql/contracts/cdc16_source_v3_rollback.sql`](../sql/contracts/cdc16_source_v3_rollback.sql)).

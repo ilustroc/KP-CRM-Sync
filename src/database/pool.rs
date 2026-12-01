@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::error::{DatabaseError, Result};
 use sqlx::mysql::MySqlPoolOptions;
-use sqlx::MySqlPool;
+use sqlx::{Executor, MySqlPool};
 use std::time::Duration;
 
 #[derive(Clone)]
@@ -27,6 +27,14 @@ impl DbPools {
             .min_connections(config.source_min_connections)
             .acquire_timeout(source_timeout)
             .idle_timeout(Duration::from_secs(60))
+            .after_connect(|conn, _meta| {
+                Box::pin(async move {
+                    conn.execute("SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci")
+                        .await?;
+                    conn.execute("SET SESSION time_zone = '+00:00'").await?;
+                    Ok(())
+                })
+            })
             .connect(&config.source_url)
             .await
             .map_err(|e| DatabaseError::ConnectionFailed {
@@ -45,6 +53,14 @@ impl DbPools {
             .min_connections(config.target_min_connections)
             .acquire_timeout(target_timeout)
             .idle_timeout(Duration::from_secs(60))
+            .after_connect(|conn, _meta| {
+                Box::pin(async move {
+                    conn.execute("SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci")
+                        .await?;
+                    conn.execute("SET SESSION time_zone = '+00:00'").await?;
+                    Ok(())
+                })
+            })
             .connect(&config.target_url)
             .await
             .map_err(|e| DatabaseError::ConnectionFailed {

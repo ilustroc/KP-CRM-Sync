@@ -26,18 +26,25 @@ pub async fn authorize_lab(
         return Ok(false);
     }
     let reject = || crate::error::SyncAppError::Internal("Lab isolation rejected".into());
-    if config.environment != "integration_test"
-        || config.source_db_name != "u480021566_prueba"
-        || config.target_schema != "kp_crm_replica_v3_test"
-        || config.control_db != "kp_control_v3_test"
-        || config.execute_reports
-    {
+    let allowed_lab_pair = (config.source_db_name == "u480021566_prueba"
+        && config.target_schema == "kp_crm_replica_v3_test"
+        && config.control_db == "kp_control_v3_test")
+        || ((config.source_db_name == "u480021566_prueba"
+            || config.source_db_name == "kp_crm_cdc16_testing")
+            && (config.target_schema == "kp_crm_replica_v16_test"
+                || config.target_schema == "kp_crm_cdc16_replica_testing")
+            && (config.control_db == "kp_control_v16_test"
+                || config.control_db == "kp_cdc16_control_testing"));
+    if config.environment != "integration_test" || !allowed_lab_pair || config.execute_reports {
         return Err(reject());
     }
     use sqlx::Row;
     for (pool, allowed) in [
-        (source, vec!["u480021566_prueba"]),
-        (target, vec!["kp_crm_replica_v3_test", "kp_control_v3_test"]),
+        (source, vec![config.source_db_name.as_str()]),
+        (
+            target,
+            vec![config.target_schema.as_str(), config.control_db.as_str()],
+        ),
     ] {
         let grants = sqlx::query("SHOW GRANTS")
             .fetch_all(pool)

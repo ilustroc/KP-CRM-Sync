@@ -1,4 +1,5 @@
 use crate::domain::hash::RowHasher;
+use crate::domain::key::CdcKey;
 use crate::domain::row::DatabaseRow;
 
 #[derive(Debug, Clone)]
@@ -18,6 +19,23 @@ pub enum RowDifference {
     },
 }
 
+#[derive(Debug, Clone)]
+pub enum RowDifferenceV3 {
+    Insert {
+        key: CdcKey,
+        source_row: DatabaseRow,
+    },
+    Update {
+        key: CdcKey,
+        source_row: DatabaseRow,
+        target_row: DatabaseRow,
+    },
+    Delete {
+        key: CdcKey,
+        target_row: DatabaseRow,
+    },
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct TableReconciliationStats {
     pub table_name: String,
@@ -28,6 +46,9 @@ pub struct TableReconciliationStats {
     pub updates: usize,
     pub deletes: usize,
     pub duration_ms: u128,
+    pub source_digest: String,
+    pub target_digest: String,
+    pub hashes_match: bool,
 }
 
 pub struct RowComparator;

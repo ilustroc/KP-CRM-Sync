@@ -1,0 +1,514 @@
+{
+  "version": 3,
+  "source_sha256": "8dadf3f40746bced8e2d14749a4b10ba3a9f8b704ec8585c004022bc17e9a56d",
+  "replica_sha256": "ea0fe59c3263d7960185c6ae8484a5d2208aa7f33121a09fa0168696ed4004f8",
+  "tables": {
+    "migrations": {
+      "key": {
+        "column": "id",
+        "kind": "uint",
+        "bits": 32
+      },
+      "columns": {
+        "id": {"source": "int(10) UNSIGNED NOT NULL", "replica": "int unsigned NOT NULL"},
+        "migration": {"source": "varchar(255) NOT NULL", "replica": "varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "batch": {"source": "int(11) NOT NULL", "replica": "int NOT NULL"}
+      }
+    },
+    "users": {
+      "key": {
+        "column": "id",
+        "kind": "uint",
+        "bits": 64
+      },
+      "columns": {
+        "id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "name": {"source": "varchar(255) NOT NULL", "replica": "varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "role": {"source": "enum('administrador','supervisor','asesor','soporte') NOT NULL", "replica": "enum('administrador','supervisor','asesor','soporte') CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "supervisor_id": {"source": "bigint(20) UNSIGNED DEFAULT NULL", "replica": "bigint unsigned DEFAULT NULL"},
+        "active": {"source": "tinyint(1) NOT NULL DEFAULT 1", "replica": "tinyint(1) NOT NULL"},
+        "created_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"},
+        "updated_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"}
+      }
+    },
+    "clientes_cuentas": {
+      "key": {
+        "column": "id",
+        "kind": "uint",
+        "bits": 64
+      },
+      "columns": {
+        "id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "numdoc": {"source": "varchar(30) DEFAULT NULL", "replica": "varchar(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "cuenta": {"source": "varchar(50) DEFAULT NULL", "replica": "varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "nombre": {"source": "varchar(180) DEFAULT NULL", "replica": "varchar(180) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "dpto": {"source": "varchar(80) DEFAULT NULL", "replica": "varchar(80) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "operacion": {"source": "varchar(50) DEFAULT NULL", "replica": "varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "entidad": {"source": "varchar(120) DEFAULT NULL", "replica": "varchar(120) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "producto": {"source": "varchar(120) DEFAULT NULL", "replica": "varchar(120) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "cosecha": {"source": "varchar(120) DEFAULT NULL", "replica": "varchar(120) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "moneda": {"source": "varchar(10) DEFAULT NULL", "replica": "varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "fecha_compra": {"source": "date DEFAULT NULL", "replica": "date DEFAULT NULL"},
+        "fecha_castigo": {"source": "date DEFAULT NULL", "replica": "date DEFAULT NULL"},
+        "deuda_capital": {"source": "decimal(18,2) DEFAULT NULL", "replica": "decimal(18,2) DEFAULT NULL"},
+        "interes": {"source": "decimal(18,2) DEFAULT NULL", "replica": "decimal(18,2) DEFAULT NULL"},
+        "deuda_total": {"source": "decimal(18,2) DEFAULT NULL", "replica": "decimal(18,2) DEFAULT NULL"},
+        "direccion": {"source": "varchar(200) DEFAULT NULL", "replica": "varchar(200) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "provincia": {"source": "varchar(80) DEFAULT NULL", "replica": "varchar(80) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "distrito": {"source": "varchar(80) DEFAULT NULL", "replica": "varchar(80) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "created_at": {"source": "timestamp NULL DEFAULT current_timestamp()", "replica": "timestamp NULL DEFAULT NULL"},
+        "updated_at": {"source": "timestamp NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()", "replica": "timestamp NULL DEFAULT NULL"}
+      }
+    },
+    "ccd_archivos": {
+      "key": {
+        "column": "id",
+        "kind": "uint",
+        "bits": 64
+      },
+      "columns": {
+        "id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "disk": {"source": "varchar(64) NOT NULL", "replica": "varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "path": {"source": "varchar(500) NOT NULL", "replica": "varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "sha256": {"source": "char(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL", "replica": "char(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL"},
+        "size_bytes": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "mime_type": {"source": "varchar(100) NOT NULL", "replica": "varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "nombre_original": {"source": "varchar(500) NOT NULL", "replica": "varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "verified_at": {"source": "timestamp NOT NULL", "replica": "timestamp NOT NULL"},
+        "created_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"},
+        "updated_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"}
+      }
+    },
+    "pagos_lotes": {
+      "key": {
+        "column": "id",
+        "kind": "uint",
+        "bits": 64
+      },
+      "columns": {
+        "id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "archivo": {"source": "varchar(255) DEFAULT NULL", "replica": "varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "usuario_id": {"source": "bigint(20) UNSIGNED DEFAULT NULL", "replica": "bigint unsigned DEFAULT NULL"},
+        "total_registros": {"source": "int(10) UNSIGNED NOT NULL DEFAULT 0", "replica": "int unsigned NOT NULL"},
+        "created_at": {"source": "timestamp NULL DEFAULT current_timestamp()", "replica": "timestamp NULL DEFAULT NULL"},
+        "updated_at": {"source": "timestamp NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()", "replica": "timestamp NULL DEFAULT NULL"}
+      }
+    },
+    "ccd_association_runs": {
+      "key": {
+        "column": "id",
+        "kind": "uint",
+        "bits": 64
+      },
+      "columns": {
+        "id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "execution_id": {"source": "char(36) NOT NULL", "replica": "char(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "mode": {"source": "varchar(20) NOT NULL", "replica": "varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "status": {"source": "varchar(30) NOT NULL DEFAULT 'running'", "replica": "varchar(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "filters": {"source": "longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL CHECK (json_valid(`filters`))", "replica": "longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"},
+        "batch_size": {"source": "int(10) UNSIGNED NOT NULL", "replica": "int unsigned NOT NULL"},
+        "last_ccd_id": {"source": "int(10) UNSIGNED NOT NULL DEFAULT 0", "replica": "int unsigned NOT NULL"},
+        "processed": {"source": "bigint(20) UNSIGNED NOT NULL DEFAULT 0", "replica": "bigint unsigned NOT NULL"},
+        "eligible": {"source": "bigint(20) UNSIGNED NOT NULL DEFAULT 0", "replica": "bigint unsigned NOT NULL"},
+        "confirmed": {"source": "bigint(20) UNSIGNED NOT NULL DEFAULT 0", "replica": "bigint unsigned NOT NULL"},
+        "already_confirmed": {"source": "bigint(20) UNSIGNED NOT NULL DEFAULT 0", "replica": "bigint unsigned NOT NULL"},
+        "not_eligible": {"source": "bigint(20) UNSIGNED NOT NULL DEFAULT 0", "replica": "bigint unsigned NOT NULL"},
+        "reviews": {"source": "bigint(20) UNSIGNED NOT NULL DEFAULT 0", "replica": "bigint unsigned NOT NULL"},
+        "conflicts": {"source": "bigint(20) UNSIGNED NOT NULL DEFAULT 0", "replica": "bigint unsigned NOT NULL"},
+        "errors": {"source": "bigint(20) UNSIGNED NOT NULL DEFAULT 0", "replica": "bigint unsigned NOT NULL"},
+        "elapsed_seconds": {"source": "decimal(14,3) NOT NULL DEFAULT 0.000", "replica": "decimal(14,3) NOT NULL"},
+        "documents_per_second": {"source": "decimal(12,4) NOT NULL DEFAULT 0.0000", "replica": "decimal(12,4) NOT NULL"},
+        "last_query_count": {"source": "bigint(20) UNSIGNED NOT NULL DEFAULT 0", "replica": "bigint unsigned NOT NULL"},
+        "peak_memory_bytes": {"source": "bigint(20) UNSIGNED NOT NULL DEFAULT 0", "replica": "bigint unsigned NOT NULL"},
+        "last_report_path": {"source": "varchar(500) DEFAULT NULL", "replica": "varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "stop_reason": {"source": "varchar(150) DEFAULT NULL", "replica": "varchar(150) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "started_at": {"source": "timestamp NOT NULL", "replica": "timestamp NOT NULL"},
+        "last_heartbeat_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"},
+        "finished_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"},
+        "created_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"},
+        "updated_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"}
+      }
+    },
+    "asignar_clientes": {
+      "key": {
+        "column": "id",
+        "kind": "uint",
+        "bits": 64
+      },
+      "columns": {
+        "id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "numdoc": {"source": "varchar(30) NOT NULL", "replica": "varchar(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "operacion": {"source": "varchar(50) NOT NULL", "replica": "varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "cliente_cuenta_id": {"source": "bigint(20) UNSIGNED DEFAULT NULL", "replica": "bigint unsigned DEFAULT NULL"},
+        "name": {"source": "varchar(150) DEFAULT NULL", "replica": "varchar(150) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "solicitante_user_id": {"source": "bigint(20) UNSIGNED DEFAULT NULL", "replica": "bigint unsigned DEFAULT NULL"},
+        "asesor_destino_user_id": {"source": "bigint(20) UNSIGNED DEFAULT NULL", "replica": "bigint unsigned DEFAULT NULL"},
+        "fecha_solicitud": {"source": "datetime DEFAULT NULL", "replica": "datetime DEFAULT NULL"},
+        "motivo": {"source": "text DEFAULT NULL", "replica": "text CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"},
+        "estado": {"source": "enum('pendiente','aprobada','rechazada') NOT NULL DEFAULT 'aprobada'", "replica": "enum('pendiente','aprobada','rechazada') CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "aprobado_por_user_id": {"source": "bigint(20) UNSIGNED DEFAULT NULL", "replica": "bigint unsigned DEFAULT NULL"},
+        "fecha_aprobacion": {"source": "datetime DEFAULT NULL", "replica": "datetime DEFAULT NULL"},
+        "observacion_resolucion": {"source": "text DEFAULT NULL", "replica": "text CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"},
+        "origen": {"source": "varchar(30) NOT NULL DEFAULT 'carga_masiva'", "replica": "varchar(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "created_at": {"source": "timestamp NULL DEFAULT current_timestamp()", "replica": "timestamp NULL DEFAULT NULL"},
+        "updated_at": {"source": "timestamp NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()", "replica": "timestamp NULL DEFAULT NULL"}
+      }
+    },
+    "cliente_bloqueos": {
+      "key": {
+        "column": "id",
+        "kind": "uint",
+        "bits": 64
+      },
+      "columns": {
+        "id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "user_id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "numdoc": {"source": "varchar(30) NOT NULL", "replica": "varchar(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "motivo": {"source": "varchar(255) DEFAULT NULL", "replica": "varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "created_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"},
+        "updated_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"}
+      }
+    },
+    "cna_solicitudes": {
+      "key": {
+        "column": "id",
+        "kind": "uint",
+        "bits": 64
+      },
+      "columns": {
+        "id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "correlativo": {"source": "bigint(20) UNSIGNED DEFAULT NULL", "replica": "bigint unsigned DEFAULT NULL"},
+        "nro_carta": {"source": "varchar(255) NOT NULL", "replica": "varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "fecha_pago_realizado": {"source": "date DEFAULT NULL", "replica": "date DEFAULT NULL"},
+        "monto_pagado": {"source": "decimal(12,2) DEFAULT NULL", "replica": "decimal(12,2) DEFAULT NULL"},
+        "observacion": {"source": "text DEFAULT NULL", "replica": "text CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"},
+        "numdoc": {"source": "varchar(30) NOT NULL", "replica": "varchar(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "titular": {"source": "varchar(255) DEFAULT NULL", "replica": "varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "producto": {"source": "varchar(255) DEFAULT NULL", "replica": "varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "operaciones": {"source": "longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL CHECK (json_valid(`operaciones`))", "replica": "longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL"},
+        "nota": {"source": "text DEFAULT NULL", "replica": "text CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"},
+        "workflow_estado": {"source": "varchar(255) NOT NULL DEFAULT 'pendiente'", "replica": "varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "user_id": {"source": "bigint(20) UNSIGNED DEFAULT NULL", "replica": "bigint unsigned DEFAULT NULL"},
+        "pre_aprobado_por": {"source": "bigint(20) UNSIGNED DEFAULT NULL", "replica": "bigint unsigned DEFAULT NULL"},
+        "pre_aprobado_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"},
+        "aprobado_por": {"source": "bigint(20) UNSIGNED DEFAULT NULL", "replica": "bigint unsigned DEFAULT NULL"},
+        "aprobado_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"},
+        "rechazado_por": {"source": "bigint(20) UNSIGNED DEFAULT NULL", "replica": "bigint unsigned DEFAULT NULL"},
+        "rechazado_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"},
+        "motivo_rechazo": {"source": "text DEFAULT NULL", "replica": "text CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"},
+        "docx_path": {"source": "varchar(255) DEFAULT NULL", "replica": "varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "pdf_path": {"source": "varchar(255) DEFAULT NULL", "replica": "varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "created_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"},
+        "updated_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"}
+      }
+    },
+    "ccd_clientes": {
+      "key": {
+        "column": "id",
+        "kind": "uint",
+        "bits": 64
+      },
+      "columns": {
+        "id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "numdoc": {"source": "varchar(30) NOT NULL", "replica": "varchar(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "pdf": {"source": "varchar(500) DEFAULT NULL", "replica": "varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "cosecha": {"source": "varchar(100) DEFAULT NULL", "replica": "varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "link": {"source": "varchar(500) DEFAULT NULL", "replica": "varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "ccd_archivo_id": {"source": "bigint(20) UNSIGNED DEFAULT NULL", "replica": "bigint unsigned DEFAULT NULL"}
+      }
+    },
+    "pagos": {
+      "key": {
+        "column": "id",
+        "kind": "uint",
+        "bits": 64
+      },
+      "columns": {
+        "id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "lote_id": {"source": "bigint(20) UNSIGNED DEFAULT NULL", "replica": "bigint unsigned DEFAULT NULL"},
+        "numdoc": {"source": "varchar(32) DEFAULT NULL", "replica": "varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "operacion": {"source": "varchar(64) DEFAULT NULL", "replica": "varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "entidad": {"source": "varchar(150) DEFAULT NULL", "replica": "varchar(150) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "nombre_cliente": {"source": "varchar(255) DEFAULT NULL", "replica": "varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "monto_pagado": {"source": "decimal(15,2) DEFAULT NULL", "replica": "decimal(15,2) DEFAULT NULL"},
+        "fecha": {"source": "date DEFAULT NULL", "replica": "date DEFAULT NULL"},
+        "gestor": {"source": "varchar(120) DEFAULT NULL", "replica": "varchar(120) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "cosecha": {"source": "varchar(100) DEFAULT NULL", "replica": "varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "cuenta_recaudo": {"source": "varchar(100) DEFAULT NULL", "replica": "varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "created_at": {"source": "timestamp NULL DEFAULT current_timestamp()", "replica": "timestamp NULL DEFAULT NULL"},
+        "updated_at": {"source": "timestamp NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()", "replica": "timestamp NULL DEFAULT NULL"}
+      }
+    },
+    "promesas_pago": {
+      "key": {
+        "column": "id",
+        "kind": "uint",
+        "bits": 64
+      },
+      "columns": {
+        "id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "numdoc": {"source": "varchar(30) NOT NULL", "replica": "varchar(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "telefono": {"source": "varchar(30) DEFAULT NULL", "replica": "varchar(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "operacion": {"source": "varchar(255) DEFAULT NULL", "replica": "varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "fecha_promesa": {"source": "date NOT NULL", "replica": "date NOT NULL"},
+        "fecha_pago": {"source": "date DEFAULT NULL", "replica": "date DEFAULT NULL"},
+        "monto": {"source": "decimal(18,2) NOT NULL DEFAULT 0.00", "replica": "decimal(18,2) NOT NULL"},
+        "workflow_estado": {"source": "varchar(20) NOT NULL DEFAULT 'pendiente'", "replica": "varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "tipo": {"source": "varchar(20) NOT NULL DEFAULT 'parcial'", "replica": "varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "nro_cuotas": {"source": "int(10) UNSIGNED DEFAULT NULL", "replica": "int unsigned DEFAULT NULL"},
+        "monto_convenio": {"source": "decimal(18,2) DEFAULT NULL", "replica": "decimal(18,2) DEFAULT NULL"},
+        "monto_cuota": {"source": "decimal(18,2) DEFAULT NULL", "replica": "decimal(18,2) DEFAULT NULL"},
+        "cuota_dia": {"source": "tinyint(3) UNSIGNED DEFAULT NULL", "replica": "tinyint unsigned DEFAULT NULL"},
+        "estado": {"source": "varchar(20) NOT NULL DEFAULT 'pendiente'", "replica": "varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "nota": {"source": "varchar(500) DEFAULT NULL", "replica": "varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "user_id": {"source": "bigint(20) UNSIGNED DEFAULT NULL", "replica": "bigint unsigned DEFAULT NULL"},
+        "created_at": {"source": "timestamp NULL DEFAULT current_timestamp()", "replica": "timestamp NULL DEFAULT NULL"},
+        "updated_at": {"source": "timestamp NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()", "replica": "timestamp NULL DEFAULT NULL"},
+        "pre_aprobado_por": {"source": "bigint(20) UNSIGNED DEFAULT NULL", "replica": "bigint unsigned DEFAULT NULL"},
+        "pre_aprobado_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"},
+        "nota_preaprobacion": {"source": "text DEFAULT NULL", "replica": "text CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"},
+        "aprobado_por": {"source": "bigint(20) UNSIGNED DEFAULT NULL", "replica": "bigint unsigned DEFAULT NULL"},
+        "aprobado_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"},
+        "nota_aprobacion": {"source": "text DEFAULT NULL", "replica": "text CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"},
+        "rechazado_por": {"source": "bigint(20) UNSIGNED DEFAULT NULL", "replica": "bigint unsigned DEFAULT NULL"},
+        "rechazado_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"},
+        "nota_rechazo": {"source": "varchar(500) DEFAULT NULL", "replica": "varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"}
+      }
+    },
+    "notifications": {
+      "key": {
+        "column": "id",
+        "kind": "text",
+        "collation": "utf8mb4_unicode_ci",
+        "characters": 36
+      },
+      "columns": {
+        "id": {"source": "char(36) NOT NULL", "replica": "char(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "type": {"source": "varchar(255) NOT NULL", "replica": "varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "notifiable_type": {"source": "varchar(255) NOT NULL", "replica": "varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "notifiable_id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "read_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"},
+        "created_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"},
+        "updated_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"}
+      }
+    },
+    "ccd_cliente_cuenta": {
+      "key": {
+        "column": "id",
+        "kind": "uint",
+        "bits": 64
+      },
+      "columns": {
+        "id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "ccd_cliente_id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "cliente_cuenta_id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "estado": {"source": "enum('candidata','confirmada','en_revision') NOT NULL DEFAULT 'candidata'", "replica": "enum('candidata','confirmada','en_revision') CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "metodo_verificacion": {"source": "varchar(100) DEFAULT NULL", "replica": "varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "evidencia": {"source": "text DEFAULT NULL", "replica": "text CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"},
+        "confirmado_por_user_id": {"source": "bigint(20) UNSIGNED DEFAULT NULL", "replica": "bigint unsigned DEFAULT NULL"},
+        "confirmado_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"},
+        "created_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"},
+        "updated_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"}
+      }
+    },
+    "promesa_cuotas": {
+      "key": {
+        "column": "id",
+        "kind": "uint",
+        "bits": 64
+      },
+      "columns": {
+        "id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "promesa_id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "nro": {"source": "int(10) UNSIGNED NOT NULL", "replica": "int unsigned NOT NULL"},
+        "fecha": {"source": "date NOT NULL", "replica": "date NOT NULL"},
+        "monto": {"source": "decimal(12,2) NOT NULL", "replica": "decimal(12,2) NOT NULL"},
+        "es_balon": {"source": "tinyint(1) NOT NULL DEFAULT 0", "replica": "tinyint(1) NOT NULL"},
+        "created_at": {"source": "timestamp NULL DEFAULT current_timestamp()", "replica": "timestamp NULL DEFAULT NULL"},
+        "updated_at": {"source": "timestamp NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()", "replica": "timestamp NULL DEFAULT NULL"}
+      }
+    },
+    "promesa_operaciones": {
+      "key": {
+        "column": "id",
+        "kind": "uint",
+        "bits": 64
+      },
+      "columns": {
+        "id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "promesa_id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "operacion": {"source": "varchar(50) NOT NULL", "replica": "varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "created_at": {"source": "timestamp NULL DEFAULT current_timestamp()", "replica": "timestamp NULL DEFAULT NULL"},
+        "updated_at": {"source": "timestamp NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()", "replica": "timestamp NULL DEFAULT NULL"}
+      }
+    }
+  },
+  "relationships": [
+    {
+      "name": "asignar_clientes_aprobado_por_user_id_foreign",
+      "child": "asignar_clientes",
+      "column": "aprobado_por_user_id",
+      "parent": "users",
+      "parent_column": "id",
+      "on_delete": "SET NULL",
+      "on_update": "RESTRICT"
+    },
+    {
+      "name": "asignar_clientes_asesor_destino_user_id_foreign",
+      "child": "asignar_clientes",
+      "column": "asesor_destino_user_id",
+      "parent": "users",
+      "parent_column": "id",
+      "on_delete": "SET NULL",
+      "on_update": "RESTRICT"
+    },
+    {
+      "name": "asignar_clientes_cliente_cuenta_id_foreign",
+      "child": "asignar_clientes",
+      "column": "cliente_cuenta_id",
+      "parent": "clientes_cuentas",
+      "parent_column": "id",
+      "on_delete": "SET NULL",
+      "on_update": "RESTRICT"
+    },
+    {
+      "name": "asignar_clientes_solicitante_user_id_foreign",
+      "child": "asignar_clientes",
+      "column": "solicitante_user_id",
+      "parent": "users",
+      "parent_column": "id",
+      "on_delete": "SET NULL",
+      "on_update": "RESTRICT"
+    },
+    {
+      "name": "ccd_clientes_ccd_archivo_id_foreign",
+      "child": "ccd_clientes",
+      "column": "ccd_archivo_id",
+      "parent": "ccd_archivos",
+      "parent_column": "id",
+      "on_delete": "RESTRICT",
+      "on_update": "RESTRICT"
+    },
+    {
+      "name": "ccd_cliente_cuenta_ccd_cliente_id_foreign",
+      "child": "ccd_cliente_cuenta",
+      "column": "ccd_cliente_id",
+      "parent": "ccd_clientes",
+      "parent_column": "id",
+      "on_delete": "RESTRICT",
+      "on_update": "RESTRICT"
+    },
+    {
+      "name": "ccd_cliente_cuenta_cliente_cuenta_id_foreign",
+      "child": "ccd_cliente_cuenta",
+      "column": "cliente_cuenta_id",
+      "parent": "clientes_cuentas",
+      "parent_column": "id",
+      "on_delete": "RESTRICT",
+      "on_update": "RESTRICT"
+    },
+    {
+      "name": "ccd_cliente_cuenta_confirmado_por_user_id_foreign",
+      "child": "ccd_cliente_cuenta",
+      "column": "confirmado_por_user_id",
+      "parent": "users",
+      "parent_column": "id",
+      "on_delete": "SET NULL",
+      "on_update": "RESTRICT"
+    },
+    {
+      "name": "cliente_bloqueos_user_id_foreign",
+      "child": "cliente_bloqueos",
+      "column": "user_id",
+      "parent": "users",
+      "parent_column": "id",
+      "on_delete": "CASCADE",
+      "on_update": "RESTRICT"
+    },
+    {
+      "name": "fk_pagos_propia_lote",
+      "child": "pagos",
+      "column": "lote_id",
+      "parent": "pagos_lotes",
+      "parent_column": "id",
+      "on_delete": "SET NULL",
+      "on_update": "RESTRICT"
+    },
+    {
+      "name": "promesas_pago_aprobado_por_foreign",
+      "child": "promesas_pago",
+      "column": "aprobado_por",
+      "parent": "users",
+      "parent_column": "id",
+      "on_delete": "SET NULL",
+      "on_update": "RESTRICT"
+    },
+    {
+      "name": "promesas_pago_pre_aprobado_por_foreign",
+      "child": "promesas_pago",
+      "column": "pre_aprobado_por",
+      "parent": "users",
+      "parent_column": "id",
+      "on_delete": "SET NULL",
+      "on_update": "RESTRICT"
+    },
+    {
+      "name": "promesas_pago_rechazado_por_foreign",
+      "child": "promesas_pago",
+      "column": "rechazado_por",
+      "parent": "users",
+      "parent_column": "id",
+      "on_delete": "SET NULL",
+      "on_update": "RESTRICT"
+    },
+    {
+      "name": "promesas_pago_user_id_foreign",
+      "child": "promesas_pago",
+      "column": "user_id",
+      "parent": "users",
+      "parent_column": "id",
+      "on_delete": "SET NULL",
+      "on_update": "RESTRICT"
+    },
+    {
+      "name": "promesa_cuotas_promesa_id_foreign",
+      "child": "promesa_cuotas",
+      "column": "promesa_id",
+      "parent": "promesas_pago",
+      "parent_column": "id",
+      "on_delete": "CASCADE",
+      "on_update": "RESTRICT"
+    },
+    {
+      "name": "promesa_operaciones_promesa_id_foreign",
+      "child": "promesa_operaciones",
+      "column": "promesa_id",
+      "parent": "promesas_pago",
+      "parent_column": "id",
+      "on_delete": "CASCADE",
+      "on_update": "RESTRICT"
+    }
+  ],
+  "excluded_columns": {
+    "users": [
+      "email",
+      "email_verified_at",
+      "password",
+      "remember_token"
+    ],
+    "notifications": [
+      "data"
+    ]
+  },
+  "excluded_tables": [
+    "backup_pagos_compartamos_20261126",
+    "backup_pagos_final_20261126",
+    "backup_pagos_nd_20261126",
+    "bk_fix_20261125_asignaciones",
+    "bk_fix_20261125_ccd",
+    "bk_fix_20261125_cuentas",
+    "crm_sync_dirty",
+    "crm_sync_state",
+    "personal_access_tokens"
+  ]
+}

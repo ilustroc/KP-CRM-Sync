@@ -1,9 +1,10 @@
 use crate::audit::logger::{AckResolution, AuditLogger};
-use crate::cdc::consumer::MariaDbDirtyTableReader;
-use crate::cdc::contract::{CdcRecord, CdcSourceReader};
-use crate::config::AppConfig;
+use crate::cdc::consumer::{MariaDbCdcV3Reader, MariaDbDirtyTableReader};
+use crate::cdc::contract::{CdcRecord, CdcSourceReader, CdcV3Record};
+use crate::config::{AppConfig, CdcProtocol};
+use crate::database::DatabaseService;
 use crate::domain::table::CrmTable;
-use crate::error::{CdcError, Result};
+use crate::error::{CdcError, Result, SyncError};
 use crate::reports::ReportExecutor;
 use crate::sync::batch::BatchProcessor;
 use crate::sync::lock::DistributedSyncLock;
@@ -119,6 +120,229 @@ impl SyncEngine {
         Ok(())
     }
 
+    async fn resolve_ack_v3_batches(
+        &self,
+        reader: &MariaDbCdcV3Reader,
+        lock: &mut DistributedSyncLock,
+        epoch: &str,
+        records: &[CdcV3Record],
+    ) -> Result<()> {
+        for chunk in records.chunks(crate::cdc::ack_batch_v3::ACK_V3_BATCH_LIMIT) {
+            lock.verify_connection().await?;
+            let outcomes = match reader.acknowledge_batch_v3(epoch, chunk).await {
+                Ok(o) => o,
+                Err(original) => {
+                    if let Err(audit) = AuditLogger::mark_batch_ack_resolution_v3(
+                        &self.target_pool,
+                        &self.config.control_db,
+                        &self.config.source_db_name,
+                        epoch,
+                        chunk,
+                        &vec![AckResolution::PendingRetry; chunk.len()],
+                    )
+                    .await
+                    {
+                        tracing::error!(error=%audit, original_error=%original, "ACK v3 retry audit failed");
+                    }
+                    return Err(original);
+                }
+            };
+            crate::sync::fault::interrupt_if_requested(
+                crate::sync::fault::FaultPoint::AfterAckBeforeLocalResolution,
+            )?;
+            let resolutions: Vec<AckResolution> = outcomes.iter().map(|o| o.resolution).collect();
+            AuditLogger::mark_batch_ack_resolution_v3(
+                &self.target_pool,
+                &self.config.control_db,
+                &self.config.source_db_name,
+                epoch,
+                chunk,
+                &resolutions,
+            )
+            .await?;
+            if resolutions.contains(&AckResolution::PendingEpochCheck) {
+                return Err(CdcError::AckFailed(
+                    "ACK v3: epoch changed or capture inactive".into(),
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_v3_measured(
+        &self,
+        run_id: Uuid,
+        start_time: Instant,
+        batch_size: usize,
+        max_budget_secs: u64,
+        run_reports: bool,
+        is_dry_run: bool,
+        sync_lock: &mut DistributedSyncLock,
+        summary: &mut SyncEngineSummary,
+    ) -> Result<()> {
+        DatabaseService::verify_replica_v3_schema(&self.target_pool, &self.config.target_schema)
+            .await?;
+
+        let reader = MariaDbCdcV3Reader::new(self.source_pool.clone());
+        let source_state = reader.get_state_v3().await?;
+        if !source_state.capture_active {
+            return Err(CdcError::CaptureInactive.into());
+        }
+
+        let local_state_opt =
+            AuditLogger::get_local_state_v3(&self.target_pool, &self.config.control_db).await?;
+        match local_state_opt {
+            Some((ref local_epoch, ref local_manifest)) => {
+                if local_epoch != &source_state.epoch {
+                    return Err(CdcError::EpochMismatch {
+                        source_epoch: source_state.epoch,
+                        local_epoch: local_epoch.clone(),
+                    }
+                    .into());
+                }
+                if local_manifest != &source_state.manifest_sha256 {
+                    return Err(SyncError::IntegrityValidationFailed(format!(
+                        "Deriva de manifest_sha256 local: esperado {}, guardado {}",
+                        source_state.manifest_sha256, local_manifest
+                    ))
+                    .into());
+                }
+            }
+            None => {
+                return Err(CdcError::BaselineMissing.into());
+            }
+        }
+
+        if !is_dry_run {
+            while start_time.elapsed().as_secs() < max_budget_secs {
+                let unconfirmed = AuditLogger::get_unconfirmed_revisions_v3(
+                    &self.target_pool,
+                    &self.config.control_db,
+                    &self.config.source_db_name,
+                    &source_state.epoch,
+                )
+                .await?;
+                if unconfirmed.is_empty() {
+                    break;
+                }
+                self.resolve_ack_v3_batches(&reader, sync_lock, &source_state.epoch, &unconfirmed)
+                    .await?;
+            }
+        }
+
+        let mut loop_error: Option<String> = None;
+        loop {
+            let elapsed_secs = start_time.elapsed().as_secs();
+            if elapsed_secs >= max_budget_secs {
+                tracing::warn!(
+                    elapsed_secs,
+                    budget_secs = max_budget_secs,
+                    "Presupuesto de ejecución CDC-16 v3 alcanzado"
+                );
+                break;
+            }
+
+            if !is_dry_run {
+                sync_lock.verify_connection().await?;
+                sync_lock.heartbeat().await?;
+            }
+
+            let snapshot = match reader
+                .fetch_snapshot_batch_v3(batch_size, &self.target_pool, &self.config.target_schema)
+                .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::error!(error = %e, "Error leyendo snapshot CDC-16 v3 de origen");
+                    loop_error = Some(e.to_string());
+                    break;
+                }
+            };
+
+            if snapshot.state.epoch != source_state.epoch {
+                loop_error = Some(format!(
+                    "Época rotada durante el lote v3: esperada {}, obtenida {}",
+                    source_state.epoch, snapshot.state.epoch
+                ));
+                break;
+            }
+            if !snapshot.state.capture_active {
+                loop_error = Some("Captura CDC-16 v3 desactivada durante el procesamiento".into());
+                break;
+            }
+            if snapshot.records.is_empty() {
+                break;
+            }
+
+            summary.total_leidos += snapshot.records.len();
+
+            if !is_dry_run {
+                sync_lock.verify_connection().await?;
+            }
+
+            let batch_res = match BatchProcessor::process_v3_snapshot_batch(
+                &self.target_pool,
+                &self.config.target_schema,
+                &self.config.control_db,
+                &self.config.source_db_name,
+                &snapshot,
+                run_id,
+                self.config.periodo_activo,
+                is_dry_run,
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(e) => {
+                    tracing::error!(error = %e, "Fallo al procesar lote CDC-16 v3 en destino");
+                    loop_error = Some(e.to_string());
+                    break;
+                }
+            };
+
+            summary.inserts += batch_res.inserts;
+            summary.updates += batch_res.updates;
+            summary.deletes += batch_res.deletes;
+            summary.no_ops += batch_res.no_ops;
+
+            if !is_dry_run && !batch_res.confirmed_revisions.is_empty() {
+                self.resolve_ack_v3_batches(
+                    &reader,
+                    sync_lock,
+                    &snapshot.state.epoch,
+                    &batch_res.confirmed_revisions,
+                )
+                .await?;
+            }
+        }
+
+        if run_reports && loop_error.is_none() {
+            match ReportExecutor::process_pending_reports(
+                &self.target_pool,
+                &self.config.control_db,
+                &self.config.reports_db,
+                &self.config.enabled_periods,
+                self.config.execute_reports,
+                !is_dry_run,
+            )
+            .await
+            {
+                Ok(reps) => summary.reportes_procesados = reps,
+                Err(e) => {
+                    tracing::warn!(error = %e, "Fallo durante refresco de reportes pendientes v3");
+                }
+            }
+        }
+
+        summary.duracion_ms = start_time.elapsed().as_millis();
+        if let Some(err) = loop_error {
+            return Err(crate::error::SyncAppError::Internal(err));
+        }
+        Ok(())
+    }
+
     async fn run_measured(
         &self,
         _tables: &[CrmTable],
@@ -182,6 +406,21 @@ impl SyncEngine {
             sqlx::query(&format!("UPDATE `{}`.crm_sync_runs SET detalles_json=JSON_OBJECT('source',?) WHERE run_id=?", self.config.control_db))
                 .bind(&self.config.source_db_name).bind(run_id.to_string())
                 .execute(&self.target_pool).await.map_err(|e| crate::error::SyncAppError::Internal(format!("Run scope audit: {e}")))?;
+        }
+
+        if self.config.protocol == CdcProtocol::V3 {
+            return self
+                .run_v3_measured(
+                    run_id,
+                    start_time,
+                    batch_size,
+                    max_budget_secs,
+                    run_reports,
+                    is_dry_run,
+                    &mut sync_lock,
+                    &mut summary,
+                )
+                .await;
         }
 
         let reader = MariaDbDirtyTableReader::new(self.source_pool.clone());

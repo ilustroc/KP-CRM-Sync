@@ -1,11 +1,19 @@
+use crate::domain::table::CrmTable;
 use crate::error::{ConfigError, Result};
 use crate::reports::period::PeriodManager;
 use std::fmt;
 use std::fs;
 use std::path::Path;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CdcProtocol {
+    LegacyV2,
+    V3,
+}
+
 #[derive(Clone)]
 pub struct AppConfig {
+    pub protocol: CdcProtocol,
     pub environment: String,
     pub allow_apply: bool,
     pub log_format: String,
@@ -40,6 +48,7 @@ pub struct AppConfig {
 impl fmt::Debug for AppConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AppConfig")
+            .field("protocol", &self.protocol)
             .field("environment", &self.environment)
             .field("allow_apply", &self.allow_apply)
             .field("log_format", &self.log_format)
@@ -130,6 +139,33 @@ impl AppConfig {
         let reports_db =
             validate_sql_identifier(&get_env_or_default("KP_SYNC_REPORTS_DB", "kp_reportes"))?;
 
+        let protocol = match std::env::var("KP_SYNC_PROTOCOL") {
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "v3" | "cdc16" | "cdc-16" => CdcProtocol::V3,
+                "v2" | "legacy" | "pilot" => CdcProtocol::LegacyV2,
+                other => {
+                    return Err(ConfigError::InvalidValue {
+                        key: "KP_SYNC_PROTOCOL".into(),
+                        message: format!("Protocolo no soportado '{}'", other),
+                    }
+                    .into());
+                }
+            },
+            Err(_) => {
+                if environment == "pilot_v16"
+                    || target_schema == "kp_crm_replica_v16_test"
+                    || control_db == "kp_control_v16_test"
+                    || target_schema == "kp_crm_cdc16_replica_testing"
+                {
+                    CdcProtocol::V3
+                } else if environment == "pilot" || target_schema == "kp_crm_replica_v3_test" {
+                    CdcProtocol::LegacyV2
+                } else {
+                    CdcProtocol::V3
+                }
+            }
+        };
+
         // Validar base de datos de origen autorizada
         let authorized_source_dbs_str = get_env_or_default(
             "KP_SYNC_AUTHORIZED_SOURCE_DBS",
@@ -152,9 +188,14 @@ impl AppConfig {
             .into());
         }
 
-        // Validación estricta de aislamiento del modo piloto cuando se activa KP_SYNC_ENVIRONMENT=pilot
-        let is_pilot_mode = environment == "pilot";
-        if is_pilot_mode {
+        // Validación estricta de aislamiento del modo piloto v1/v2 (3 tablas)
+        if environment == "pilot" {
+            if protocol != CdcProtocol::LegacyV2 {
+                return Err(ConfigError::PilotMisconfigured {
+                    message: "El entorno 'pilot' (3 tablas) requiere KP_SYNC_PROTOCOL=v2".into(),
+                }
+                .into());
+            }
             if source_db_name != "u480021566_prueba" {
                 return Err(ConfigError::PilotMisconfigured {
                     message: format!(
@@ -164,7 +205,6 @@ impl AppConfig {
                 }
                 .into());
             }
-
             if target_schema != "kp_crm_replica_v3_test" {
                 return Err(ConfigError::PilotMisconfigured {
                     message: format!(
@@ -174,7 +214,6 @@ impl AppConfig {
                 }
                 .into());
             }
-
             if control_db != "kp_control_v3_test" {
                 return Err(ConfigError::PilotMisconfigured {
                     message: format!(
@@ -184,13 +223,65 @@ impl AppConfig {
                 }
                 .into());
             }
-
             if execute_reports {
                 return Err(ConfigError::PilotMisconfigured {
                     message: "En modo piloto la ejecución de reportes debe estar deshabilitada (KP_SYNC_EXECUTE_REPORTS=false)".into(),
                 }
                 .into());
             }
+        }
+
+        // Validación estricta de aislamiento del nuevo piloto candidato CDC-16 (pilot_v16)
+        if environment == "pilot_v16" {
+            if protocol != CdcProtocol::V3 {
+                return Err(ConfigError::PilotMisconfigured {
+                    message: "El entorno 'pilot_v16' requiere KP_SYNC_PROTOCOL=v3".into(),
+                }
+                .into());
+            }
+            if source_db_name != "u480021566_prueba" {
+                return Err(ConfigError::PilotMisconfigured {
+                    message: format!(
+                        "En modo pilot_v16 solo se autoriza el origen 'u480021566_prueba' (configurado: '{}')",
+                        source_db_name
+                    ),
+                }
+                .into());
+            }
+            if target_schema != "kp_crm_replica_v16_test" {
+                return Err(ConfigError::PilotMisconfigured {
+                    message: format!(
+                        "En modo pilot_v16 el esquema réplica debe ser 'kp_crm_replica_v16_test' (configurado: '{}')",
+                        target_schema
+                    ),
+                }
+                .into());
+            }
+            if control_db != "kp_control_v16_test" {
+                return Err(ConfigError::PilotMisconfigured {
+                    message: format!(
+                        "En modo pilot_v16 el esquema de control debe ser 'kp_control_v16_test' (configurado: '{}')",
+                        control_db
+                    ),
+                }
+                .into());
+            }
+            if execute_reports {
+                return Err(ConfigError::PilotMisconfigured {
+                    message: "En modo pilot_v16 la ejecución de reportes debe estar deshabilitada (KP_SYNC_EXECUTE_REPORTS=false)".into(),
+                }
+                .into());
+            }
+        }
+
+        // Aislamiento cruzado: impedir ejecutar CDC-16 v3 sobre el piloto de 3 tablas o sobre la réplica Python activa en modo no-productivo
+        if protocol == CdcProtocol::V3
+            && (target_schema == "kp_crm_replica_v3_test" || control_db == "kp_control_v3_test")
+        {
+            return Err(ConfigError::PilotMisconfigured {
+                message: "El protocolo CDC-16 v3 no puede ejecutarse sobre los esquemas del piloto v1/v2 (kp_crm_replica_v3_test / kp_control_v3_test)".into(),
+            }
+            .into());
         }
 
         let batch_size = get_env_or_default("KP_SYNC_BATCH_SIZE", "500")
@@ -206,11 +297,15 @@ impl AppConfig {
             .parse::<u64>()
             .unwrap_or(500);
 
-        // Piloto CDC: solo asignar_clientes, clientes_cuentas y users
-        let enabled_tables_str = get_env_or_default(
-            "KP_SYNC_ENABLED_TABLES",
-            "asignar_clientes,clientes_cuentas,users",
-        );
+        let default_tables = match protocol {
+            CdcProtocol::V3 => CrmTable::all_in_dependency_order()
+                .iter()
+                .map(|t| t.table_name())
+                .collect::<Vec<_>>()
+                .join(","),
+            CdcProtocol::LegacyV2 => "asignar_clientes,clientes_cuentas,users".to_string(),
+        };
+        let enabled_tables_str = get_env_or_default("KP_SYNC_ENABLED_TABLES", &default_tables);
         let enabled_tables = enabled_tables_str
             .split(',')
             .map(|s| s.trim().to_string())
@@ -218,6 +313,7 @@ impl AppConfig {
             .collect();
 
         Ok(Self {
+            protocol,
             environment,
             allow_apply,
             log_format,

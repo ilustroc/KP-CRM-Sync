@@ -1,13 +1,19 @@
+use crate::cdc::ack_batch_v3::{
+    build_ack_v3_payload, validate_v3_response, AckBatchV3Item, AckV3Outcome,
+};
 use crate::cdc::contract::{
-    AckDiagnosis, AckStatus, CdcRecord, CdcSnapshotBatch, CdcSourceReader, CdcState,
+    AckDiagnosis, AckStatus, CdcRecord, CdcSnapshotBatch, CdcSourceReader, CdcState, CdcV3Record,
+    CdcV3SnapshotBatch, CdcV3State,
 };
 use crate::database::DatabaseService;
+use crate::domain::key::{is_valid_uuid_v4_lower, CdcKey, CdcKeyKind};
+use crate::domain::manifest::{FkOnDelete, ManifestV3};
 use crate::domain::row::DatabaseRow;
 use crate::domain::table::CrmTable;
 use crate::error::{CdcError, DatabaseError, Result};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use sqlx::{MySqlPool, Row};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub struct MariaDbDirtyTableReader {
     pool: MySqlPool,
@@ -581,4 +587,515 @@ impl CdcSourceReader for MariaDbDirtyTableReader {
             None => Ok(AckDiagnosis::AlreadyAbsent),
         }
     }
+}
+
+/// Consumidor CDC-16 v3 (`crm_sync_dirty_v3`, `crm_sync_state_v3`, `crm_sync_ack_batch_v3`).
+/// Soporta las 16 tablas, 194 columnas exactas, identidades `uint` y `text`, cierre de grafo DAG
+/// y validación estricta de `manifest_sha256`.
+pub struct MariaDbCdcV3Reader {
+    pool: MySqlPool,
+    dirty_table_name: String,
+    state_table_name: String,
+}
+
+impl MariaDbCdcV3Reader {
+    pub fn new(pool: MySqlPool) -> Self {
+        Self {
+            pool,
+            dirty_table_name: "crm_sync_dirty_v3".to_string(),
+            state_table_name: "crm_sync_state_v3".to_string(),
+        }
+    }
+
+    pub async fn count_pending_v3(&self) -> Result<i64> {
+        let query_str = format!("SELECT COUNT(*) AS cnt FROM `{}`", self.dirty_table_name);
+        let row = sqlx::query(&query_str)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| CdcError::ReadFailed(e.to_string()))?;
+        Ok(row.try_get("cnt").unwrap_or(0))
+    }
+
+    pub async fn get_state_v3(&self) -> Result<CdcV3State> {
+        let query_str = format!(
+            "SELECT epoch, capture_active, manifest_sha256 FROM `{}` WHERE id = 1",
+            self.state_table_name
+        );
+        let row = sqlx::query(&query_str)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| CdcError::ReadFailed(e.to_string()))?;
+
+        match row {
+            Some(r) => {
+                let epoch = DatabaseService::decode_str_or_bytes(&r, "epoch");
+                let capture_active: u8 = r.try_get("capture_active").unwrap_or(0);
+                let manifest_sha256 = DatabaseService::decode_str_or_bytes(&r, "manifest_sha256");
+                let expected_sha = &ManifestV3::get().sha256;
+                if &manifest_sha256 != expected_sha {
+                    return Err(CdcError::ReadFailed(format!(
+                        "Deriva de manifest_sha256 en origen: esperado {}, obtenido {}",
+                        expected_sha, manifest_sha256
+                    ))
+                    .into());
+                }
+                Ok(CdcV3State {
+                    epoch,
+                    capture_active: capture_active == 1,
+                    manifest_sha256,
+                })
+            }
+            None => Err(CdcError::StateMissing.into()),
+        }
+    }
+
+    pub async fn fetch_snapshot_batch_v3(
+        &self,
+        limit: usize,
+        target_pool: &MySqlPool,
+        target_schema: &str,
+    ) -> Result<CdcV3SnapshotBatch> {
+        let limit = limit.clamp(1, 500);
+        let manifest = ManifestV3::get();
+
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| DatabaseError::ConnectionFailed {
+                target: "Origen MariaDB Hostinger (Snapshot v3)".into(),
+                source: e,
+            })?;
+
+        let setup_timing = crate::metrics::collector::StageTimer::start("source_snapshot", 1);
+        sqlx::query("SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| CdcError::ReadFailed(format!("Error estableciendo NAMES v3: {}", e)))?;
+        sqlx::query("SET SESSION time_zone = '+00:00'")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| {
+                CdcError::ReadFailed(format!("Error estableciendo time_zone v3: {}", e))
+            })?;
+        drop(setup_timing);
+
+        let isolation_timing = crate::metrics::collector::StageTimer::start("source_snapshot", 1);
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| {
+                CdcError::ReadFailed(format!("Error configurando aislamiento v3: {}", e))
+            })?;
+        drop(isolation_timing);
+
+        let snap_timing = crate::metrics::collector::StageTimer::start("source_snapshot", 1);
+        let mut snapshot_tx = sqlx::Connection::begin_with(
+            &mut *conn,
+            "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
+        )
+        .await
+        .map_err(|e| {
+            CdcError::ReadFailed(format!("Error iniciando consistent snapshot v3: {}", e))
+        })?;
+        drop(snap_timing);
+
+        let state_timing = crate::metrics::collector::StageTimer::start("source_snapshot", 1);
+        let state_sql = format!(
+            "SELECT epoch, capture_active, manifest_sha256 FROM `{}` WHERE id = 1",
+            self.state_table_name
+        );
+        let state_row = sqlx::query(&state_sql)
+            .fetch_optional(&mut *snapshot_tx)
+            .await
+            .map_err(|e| CdcError::ReadFailed(format!("Error leyendo crm_sync_state_v3: {}", e)))?;
+        let state = match state_row {
+            Some(r) => {
+                let epoch = DatabaseService::decode_str_or_bytes(&r, "epoch");
+                let capture_active: u8 = r.try_get("capture_active").unwrap_or(0);
+                let manifest_sha256 = DatabaseService::decode_str_or_bytes(&r, "manifest_sha256");
+                if manifest_sha256 != manifest.sha256 {
+                    return Err(CdcError::ReadFailed(format!(
+                        "Deriva de manifest_sha256 en snapshot origen: esperado {}, obtenido {}",
+                        manifest.sha256, manifest_sha256
+                    ))
+                    .into());
+                }
+                CdcV3State {
+                    epoch,
+                    capture_active: capture_active == 1,
+                    manifest_sha256,
+                }
+            }
+            None => return Err(CdcError::StateMissing.into()),
+        };
+        drop(state_timing);
+
+        let dirty_timing = crate::metrics::collector::StageTimer::start("dirty_read", 1);
+        let dirty_sql = format!(
+            "SELECT tabla, tipo_clave, fila_id, revision, fecha_utc \
+             FROM `{}` FORCE INDEX (crm_sync_poll_v3) \
+             ORDER BY fecha_utc, tabla, tipo_clave, fila_id \
+             LIMIT ?",
+            self.dirty_table_name
+        );
+        let dirty_rows = sqlx::query(&dirty_sql)
+            .bind(limit as u64)
+            .fetch_all(&mut *snapshot_tx)
+            .await
+            .map_err(|e| CdcError::ReadFailed(format!("Error leyendo crm_sync_dirty_v3: {}", e)))?;
+        drop(dirty_timing);
+
+        let mut records = Vec::with_capacity(dirty_rows.len());
+        let mut keys_by_table: HashMap<CrmTable, Vec<CdcKey>> = HashMap::new();
+        let mut queried_keys: HashSet<(String, CdcKey)> = HashSet::new();
+        let mut seen_revisions: HashSet<(String, CdcKey, String)> = HashSet::new();
+
+        for row in dirty_rows {
+            let tabla = DatabaseService::decode_str_or_bytes(&row, "tabla");
+            let tipo_clave = DatabaseService::decode_str_or_bytes(&row, "tipo_clave");
+            let fila_id = DatabaseService::decode_str_or_bytes(&row, "fila_id");
+            let revision = DatabaseService::decode_str_or_bytes(&row, "revision");
+            if !is_valid_uuid_v4_lower(&revision) {
+                return Err(CdcError::ReadFailed(format!(
+                    "Revisión UUID inválida en dirty v3: '{}'",
+                    revision
+                ))
+                .into());
+            }
+            let crm_table = CrmTable::from_name(&tabla).ok_or_else(|| {
+                CdcError::ReadFailed(format!("Tabla no autorizada en dirty v3: '{}'", tabla))
+            })?;
+            let key = CdcKey::parse_and_validate(crm_table, &tipo_clave, &fila_id)?;
+            let fecha_utc: DateTime<Utc> = row
+                .try_get::<DateTime<Utc>, _>("fecha_utc")
+                .or_else(|_| {
+                    row.try_get::<NaiveDateTime, _>("fecha_utc")
+                        .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
+                })
+                .map_err(|e| CdcError::ReadFailed(format!("fecha_utc inválida: {}", e)))?;
+
+            seen_revisions.insert((tabla.clone(), key.clone(), revision.clone()));
+            queried_keys.insert((tabla.clone(), key.clone()));
+            keys_by_table
+                .entry(crm_table)
+                .or_default()
+                .push(key.clone());
+            records.push(CdcV3Record {
+                tabla,
+                key,
+                revision,
+                fecha_utc,
+            });
+        }
+
+        let mut source_rows: HashMap<(String, CdcKey), DatabaseRow> = HashMap::new();
+        for (table, keys) in keys_by_table {
+            let fetched =
+                DatabaseService::fetch_rows_by_cdc_keys_conn(&mut snapshot_tx, None, table, &keys)
+                    .await?;
+            for (k, r) in fetched {
+                source_rows.insert((table.table_name().to_string(), k), r);
+            }
+        }
+
+        // Cierre iterativo multi-nivel del grafo de dependencias (hasta cubrir las 16 relaciones)
+        let mut probed_restrict_deletes: HashSet<(String, CdcKey)> = HashSet::new();
+        for _hop in 0..8 {
+            let mut to_expand: HashMap<CrmTable, Vec<CdcKey>> = HashMap::new();
+
+            // 1. Padres faltantes referenciados por filas activas en el snapshot
+            for ((tname, _), row) in &source_rows {
+                let Some(table) = CrmTable::from_name(tname) else {
+                    continue;
+                };
+                for rel in manifest.outgoing(table) {
+                    let Some(fk_id) = row.get(&rel.column).and_then(|v| v.as_u64()) else {
+                        continue;
+                    };
+                    let Some(parent_table) = CrmTable::from_name(&rel.parent) else {
+                        continue;
+                    };
+                    let parent_key = CdcKey::uint(fk_id);
+                    if !queried_keys.contains(&(rel.parent.clone(), parent_key.clone())) {
+                        queried_keys.insert((rel.parent.clone(), parent_key.clone()));
+                        to_expand.entry(parent_table).or_default().push(parent_key);
+                    }
+                }
+            }
+
+            // 2. Hijos RESTRICT existentes en destino cuyos padres están ausentes en origen
+            let candidate_deletes: Vec<(CrmTable, CdcKey)> = records
+                .iter()
+                .filter_map(|r| {
+                    if !source_rows.contains_key(&(r.tabla.clone(), r.key.clone())) {
+                        CrmTable::from_name(&r.tabla).map(|t| (t, r.key.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            for (parent_table, parent_key) in candidate_deletes {
+                let p_tuple = (parent_table.table_name().to_string(), parent_key.clone());
+                if !probed_restrict_deletes.insert(p_tuple) {
+                    continue;
+                }
+                let Some(parent_u64) = parent_key.as_u64() else {
+                    continue;
+                };
+                for rel in manifest.incoming(parent_table) {
+                    if rel.on_delete_action() != FkOnDelete::Restrict {
+                        continue;
+                    }
+                    let Some(child_table) = CrmTable::from_name(&rel.child) else {
+                        continue;
+                    };
+                    let sql = format!(
+                        "SELECT id FROM `{}`.`{}` WHERE `{}` = ? ORDER BY id ASC LIMIT 500",
+                        target_schema, rel.child, rel.column
+                    );
+                    let child_rows = sqlx::query(&sql)
+                        .bind(parent_u64)
+                        .fetch_all(target_pool)
+                        .await
+                        .map_err(|e| DatabaseError::QueryFailed {
+                            target: format!(
+                                "{}.{} restrict child lookup",
+                                target_schema, rel.child
+                            ),
+                            source: e,
+                        })?;
+                    for cr in child_rows {
+                        let cid: u64 =
+                            cr.try_get("id").map_err(|e| DatabaseError::QueryFailed {
+                                target: "restrict child id".into(),
+                                source: e,
+                            })?;
+                        let ckey = CdcKey::uint(cid);
+                        if !queried_keys.contains(&(rel.child.clone(), ckey.clone())) {
+                            queried_keys.insert((rel.child.clone(), ckey.clone()));
+                            to_expand.entry(child_table).or_default().push(ckey);
+                        }
+                    }
+                }
+            }
+
+            if to_expand.is_empty() {
+                break;
+            }
+
+            for (tbl, mut keys) in to_expand {
+                keys.sort();
+                keys.dedup();
+                let fetched = DatabaseService::fetch_rows_by_cdc_keys_conn(
+                    &mut snapshot_tx,
+                    None,
+                    tbl,
+                    &keys,
+                )
+                .await?;
+                for (k, r) in fetched {
+                    source_rows.insert((tbl.table_name().to_string(), k), r);
+                }
+
+                // Traer también revisiones reales en crm_sync_dirty_v3 sin fabricar ACKs para filas limpias
+                for chunk in keys.chunks(200) {
+                    let _timing =
+                        crate::metrics::collector::StageTimer::start("records_dependencies", 1);
+                    let placeholders = vec!["?"; chunk.len()].join(",");
+                    let dirty_expand_sql = format!(
+                        "SELECT tabla, tipo_clave, fila_id, revision, fecha_utc \
+                         FROM `{}` WHERE tabla = ? AND tipo_clave = ? AND fila_id IN ({})",
+                        self.dirty_table_name, placeholders
+                    );
+                    let mut q = sqlx::query(&dirty_expand_sql)
+                        .bind(tbl.table_name())
+                        .bind(tbl.key_kind().as_str());
+                    for k in chunk {
+                        q = q.bind(&k.value);
+                    }
+                    let extra_rows = q
+                        .fetch_all(&mut *snapshot_tx)
+                        .await
+                        .map_err(|e| CdcError::ReadFailed(e.to_string()))?;
+                    for row in extra_rows {
+                        let fila_id = DatabaseService::decode_str_or_bytes(&row, "fila_id");
+                        let revision = DatabaseService::decode_str_or_bytes(&row, "revision");
+                        let key =
+                            CdcKey::parse_and_validate(tbl, tbl.key_kind().as_str(), &fila_id)?;
+                        if seen_revisions.insert((
+                            tbl.table_name().to_string(),
+                            key.clone(),
+                            revision.clone(),
+                        )) {
+                            let fecha_utc: DateTime<Utc> = row
+                                .try_get::<DateTime<Utc>, _>("fecha_utc")
+                                .or_else(|_| {
+                                    row.try_get::<NaiveDateTime, _>("fecha_utc").map(|ndt| {
+                                        DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc)
+                                    })
+                                })
+                                .map_err(|e| {
+                                    CdcError::ReadFailed(format!("fecha_utc inválida: {}", e))
+                                })?;
+                            records.push(CdcV3Record {
+                                tabla: tbl.table_name().to_string(),
+                                key,
+                                revision,
+                                fecha_utc,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Confirmar en el mismo snapshot si el origen tiene 0 referencias entrantes hacia los padres a eliminar
+        let mut empty_fk_refs: HashSet<(String, CdcKey, String)> = HashSet::new();
+        for rec in &records {
+            if source_rows.contains_key(&(rec.tabla.clone(), rec.key.clone())) {
+                continue;
+            }
+            let Some(parent_table) = CrmTable::from_name(&rec.tabla) else {
+                continue;
+            };
+            let Some(parent_u64) = rec.key.as_u64() else {
+                continue;
+            };
+            for rel in manifest.incoming(parent_table) {
+                let probe_sql = format!(
+                    "SELECT 1 FROM `{}` WHERE `{}` = ? LIMIT 1",
+                    rel.child, rel.column
+                );
+                let exists = sqlx::query(&probe_sql)
+                    .bind(parent_u64)
+                    .fetch_optional(&mut *snapshot_tx)
+                    .await
+                    .map_err(|e| {
+                        CdcError::ReadFailed(format!(
+                            "Error verificando referencias entrantes {}.{}: {}",
+                            rel.child, rel.column, e
+                        ))
+                    })?;
+                if exists.is_none() {
+                    empty_fk_refs.insert((rel.child.clone(), rec.key.clone(), rel.column.clone()));
+                }
+            }
+        }
+
+        let _commit_timing = crate::metrics::collector::StageTimer::start("source_snapshot", 1);
+        snapshot_tx.commit().await.map_err(|e| {
+            CdcError::ReadFailed(format!("Error cerrando snapshot v3 COMMIT: {}", e))
+        })?;
+
+        Ok(CdcV3SnapshotBatch {
+            state,
+            records,
+            source_rows,
+            empty_fk_refs,
+        })
+    }
+
+    pub async fn acknowledge_batch_v3(
+        &self,
+        epoch: &str,
+        records: &[CdcV3Record],
+    ) -> Result<Vec<AckV3Outcome>> {
+        if !is_valid_uuid_v4_lower(epoch) {
+            return Err(CdcError::AckFailed("Epoch UUID inválido para ACK v3".into()).into());
+        }
+        let payload = build_ack_v3_payload(records)?;
+        let mut attempt = 0;
+
+        let rows = loop {
+            attempt += 1;
+            let timing = crate::metrics::collector::StageTimer::start("remote_ack", 1);
+            let result = sqlx::query("CALL crm_sync_ack_batch_v3(?, ?)")
+                .bind(epoch)
+                .bind(&payload)
+                .fetch_all(&self.pool)
+                .await;
+            drop(timing);
+            match result {
+                Ok(rows) => break rows,
+                Err(e) => {
+                    let transient = e
+                        .as_database_error()
+                        .and_then(|d| d.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
+                        .is_some_and(|d| matches!(d.number(), 1020 | 1205 | 1213));
+                    if !transient || attempt >= 3 {
+                        return Err(
+                            CdcError::AckFailed(format!("crm_sync_ack_batch_v3: {e}")).into()
+                        );
+                    }
+                    tracing::warn!(attempt, error = %e, "Reintentando ACK batch v3 tras error transitorio");
+                    tokio::time::sleep(std::time::Duration::from_millis(25 * attempt)).await;
+                }
+            }
+        };
+
+        let mut items = Vec::with_capacity(rows.len());
+        let expected_cols = [
+            "contract_version",
+            "idx",
+            "epoch",
+            "tabla",
+            "tipo_clave",
+            "fila_id",
+            "revision",
+            "status",
+            "current_revision",
+            "current_fila_id",
+        ];
+
+        for row in rows {
+            let decode = |e: sqlx::Error| CdcError::AckFailed(format!("ACK v3 decode: {e}"));
+            if !row
+                .columns()
+                .iter()
+                .map(sqlx::Column::name)
+                .eq(expected_cols)
+            {
+                return Err(CdcError::AckFailed("Unexpected ACK v3 result schema".into()).into());
+            }
+            items.push(AckBatchV3Item {
+                contract_version: row.try_get::<i32, _>(0).map_err(decode)? as u32,
+                idx: row.try_get::<i32, _>(1).map_err(decode)? as usize,
+                epoch: decode_ordinal_req_str(&row, 2).map_err(decode)?,
+                tabla: decode_ordinal_req_str(&row, 3).map_err(decode)?,
+                tipo_clave: decode_ordinal_req_str(&row, 4).map_err(decode)?,
+                fila_id: decode_ordinal_req_str(&row, 5).map_err(decode)?,
+                revision: decode_ordinal_req_str(&row, 6).map_err(decode)?,
+                status: decode_ordinal_req_str(&row, 7).map_err(decode)?,
+                current_revision: decode_ordinal_opt_str(&row, 8).map_err(decode)?,
+                current_fila_id: decode_ordinal_opt_str(&row, 9).map_err(decode)?,
+            });
+        }
+
+        validate_v3_response(epoch, records, &items)
+    }
+}
+
+fn decode_ordinal_opt_str(
+    row: &sqlx::mysql::MySqlRow,
+    idx: usize,
+) -> std::result::Result<Option<String>, sqlx::Error> {
+    match row.try_get::<Option<String>, _>(idx) {
+        Ok(v) => Ok(v),
+        Err(_) => match row.try_get::<Option<Vec<u8>>, _>(idx)? {
+            Some(b) => Ok(Some(
+                String::from_utf8(b).map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
+            )),
+            None => Ok(None),
+        },
+    }
+}
+
+fn decode_ordinal_req_str(
+    row: &sqlx::mysql::MySqlRow,
+    idx: usize,
+) -> std::result::Result<String, sqlx::Error> {
+    decode_ordinal_opt_str(row, idx)?
+        .ok_or_else(|| sqlx::Error::Decode("Valor NULL inesperado en ACK v3".into()))
 }

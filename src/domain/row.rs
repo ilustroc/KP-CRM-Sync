@@ -1,3 +1,6 @@
+use crate::domain::key::{CdcKey, CdcKeyKind};
+use crate::domain::table::CrmTable;
+use crate::error::{CdcError, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -93,10 +96,49 @@ impl DatabaseRow {
     }
 
     pub fn get_primary_key_string(&self, pk_col: &str) -> Option<String> {
-        self.values.get(pk_col).map(|v| v.to_canonical_string())
+        self.values.get(pk_col).map(|v| match v {
+            RowValue::Text(s) => s.clone(),
+            RowValue::Unsigned(u) => u.to_string(),
+            RowValue::Integer(i) => i.to_string(),
+            other => other.to_canonical_string(),
+        })
     }
 
-    /// Extrae el alcance operativo relevante para trazabilidad y reportes
+    pub fn get_cdc_key(&self, table: CrmTable) -> Result<CdcKey> {
+        let pk_val = self.get(table.primary_key()).ok_or_else(|| {
+            CdcError::ReadFailed(format!(
+                "Columna PK '{}' ausente en fila '{}'",
+                table.primary_key(),
+                table.table_name()
+            ))
+        })?;
+        let key = match table.key_kind() {
+            CdcKeyKind::Uint => {
+                let id = pk_val.as_u64().ok_or_else(|| {
+                    CdcError::ReadFailed(format!(
+                        "PK uint inválida {:?} en tabla '{}'",
+                        pk_val,
+                        table.table_name()
+                    ))
+                })?;
+                CdcKey::uint(id)
+            }
+            CdcKeyKind::Text => {
+                let s = pk_val.as_str().ok_or_else(|| {
+                    CdcError::ReadFailed(format!(
+                        "PK text inválida {:?} en tabla '{}'",
+                        pk_val,
+                        table.table_name()
+                    ))
+                })?;
+                CdcKey::text(s)
+            }
+        };
+        key.validate_for_table(table)?;
+        Ok(key)
+    }
+
+    /// Extrae el alcance operativo relevante para trazabilidad y reportes (sin secretos ni datos privados).
     pub fn extract_scope(&self) -> serde_json::Value {
         let mut scope = serde_json::Map::new();
 
@@ -109,25 +151,49 @@ impl DatabaseRow {
             "fecha_aprobacion",
             "observacion_resolucion",
             "numdoc",
-            "dni",
             "operacion",
             "cuenta",
             "nombre",
             "entidad",
             "producto",
             "cosecha",
+            "moneda",
+            "deuda_capital",
+            "deuda_total",
             "cliente_cuenta_id",
             "solicitante_user_id",
             "asesor_destino_user_id",
             "aprobado_por_user_id",
+            "ccd_archivo_id",
+            "ccd_cliente_id",
+            "confirmado_por_user_id",
             "user_id",
+            "supervisor_id",
             "promesa_id",
             "lote_id",
+            "usuario_id",
+            "pre_aprobado_por",
+            "aprobado_por",
+            "rechazado_por",
+            "monto",
+            "monto_pagado",
+            "fecha",
+            "fecha_promesa",
+            "fecha_pago",
+            "workflow_estado",
+            "type",
+            "notifiable_type",
+            "notifiable_id",
+            "read_at",
             "name",
             "role",
             "active",
             "estado",
             "motivo",
+            "migration",
+            "batch",
+            "execution_id",
+            "status",
         ];
 
         for key in &candidate_keys {
