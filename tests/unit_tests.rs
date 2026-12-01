@@ -456,3 +456,31 @@ fn rust16_ack_batch_v3_strict_payload_and_response_validation() {
     bad_echo[1].fila_id = "AVISO-😀".into();
     assert!(validate_v3_response(epoch, &[rec_num, rec_txt], &bad_echo).is_err());
 }
+
+#[test]
+fn rust16_extract_authorized_scope_preserves_all_columns_and_excludes_secrets() {
+    use kp_crm_sync::domain::row::{DatabaseRow, RowValue};
+    let mut prom = DatabaseRow::new();
+    for col in CrmTable::PromesasPago.replicated_columns() {
+        prom.insert((*col).into(), RowValue::Text(format!("val_{col}")));
+    }
+    let scope = prom.extract_authorized_scope(CrmTable::PromesasPago);
+    let obj = scope.as_object().unwrap();
+    assert_eq!(obj.len(), CrmTable::PromesasPago.replicated_columns().len());
+    for col in CrmTable::PromesasPago.replicated_columns() {
+        assert_eq!(obj[*col], format!("val_{col}"));
+    }
+
+    let mut usr = DatabaseRow::new();
+    usr.insert("id".into(), RowValue::Unsigned(1));
+    usr.insert("email".into(), RowValue::Text("secret@x.test".into()));
+    usr.insert("password".into(), RowValue::Text("hash".into()));
+    usr.insert("remember_token".into(), RowValue::Text("tok".into()));
+    usr.insert("data".into(), RowValue::Text("priv".into()));
+    let uscope = usr.extract_scope();
+    let uobj = uscope.as_object().unwrap();
+    assert!(!uobj.contains_key("email"));
+    assert!(!uobj.contains_key("password"));
+    assert!(!uobj.contains_key("remember_token"));
+    assert!(!uobj.contains_key("data"));
+}

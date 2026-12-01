@@ -551,7 +551,7 @@ impl BatchProcessor {
         is_dry_run: bool,
     ) -> Result<V3BatchResult> {
         let mut result = V3BatchResult::default();
-        if snapshot.records.is_empty() {
+        if snapshot.records.is_empty() && snapshot.dependent_child_keys.is_empty() {
             return Ok(result);
         }
 
@@ -599,6 +599,11 @@ impl BatchProcessor {
                 keys_by_table.entry(tbl).or_default().push(rec.key.clone());
             }
         }
+        for &(tbl, ref key) in &snapshot.dependent_child_keys {
+            if !latest_records_by_row.contains_key(&(tbl.table_name().to_string(), key.clone())) {
+                keys_by_table.entry(tbl).or_default().push(key.clone());
+            }
+        }
 
         let mut targets: HashMap<(String, CdcKey), DatabaseRow> = HashMap::new();
         for (table, keys) in keys_by_table {
@@ -614,7 +619,18 @@ impl BatchProcessor {
             }
         }
 
-        let mut planned = Vec::with_capacity(latest_records_by_row.len());
+        struct PlannedV3Op {
+            table: CrmTable,
+            key: CdcKey,
+            record: Option<CdcV3Record>,
+            action: CdcAction,
+            target_row: Option<DatabaseRow>,
+            already_applied: bool,
+        }
+
+        let mut planned: Vec<PlannedV3Op> =
+            Vec::with_capacity(latest_records_by_row.len() + snapshot.dependent_child_keys.len());
+
         for record in latest_records_by_row.values() {
             let Some(table) = CrmTable::from_name(&record.tabla) else {
                 continue;
@@ -625,7 +641,14 @@ impl BatchProcessor {
                 record.key.as_bytes().to_vec(),
                 record.revision.clone(),
             )) {
-                planned.push((record.clone(), table, CdcAction::NoOp, None, true));
+                planned.push(PlannedV3Op {
+                    table,
+                    key: record.key.clone(),
+                    record: Some(record.clone()),
+                    action: CdcAction::NoOp,
+                    target_row: None,
+                    already_applied: true,
+                });
                 continue;
             }
             let target = targets.remove(&(record.tabla.clone(), record.key.clone()));
@@ -648,13 +671,56 @@ impl BatchProcessor {
                 (None, Some(_)) => CdcAction::Delete,
             };
             drop(hash_timing);
-            planned.push((record.clone(), table, action, target, false));
+            planned.push(PlannedV3Op {
+                table,
+                key: record.key.clone(),
+                record: Some(record.clone()),
+                action,
+                target_row: target,
+                already_applied: false,
+            });
+        }
+
+        // Incorporar dependencias descubiertas por cierre sin revisión dirty propia (p. ej. hijos reasignados o padres faltantes)
+        for (table, key) in &snapshot.dependent_child_keys {
+            let tname = table.table_name().to_string();
+            if latest_records_by_row.contains_key(&(tname.clone(), key.clone())) {
+                continue;
+            }
+            let target = targets.remove(&(tname.clone(), key.clone()));
+            let source = snapshot.source_rows.get(&(tname, key.clone()));
+            let hash_timing = crate::metrics::collector::StageTimer::start("hash_compare", 0);
+            let action = match (source, &target) {
+                (Some(_), None) => CdcAction::Insert,
+                (Some(src), Some(tgt)) => {
+                    if compute_spec_row_digest(*table, src)?
+                        != compute_spec_row_digest(*table, tgt)?
+                    {
+                        CdcAction::Update
+                    } else {
+                        CdcAction::NoOp
+                    }
+                }
+                (None, Some(_)) => CdcAction::Delete,
+                (None, None) => CdcAction::NoOp,
+            };
+            drop(hash_timing);
+            if action != CdcAction::NoOp {
+                planned.push(PlannedV3Op {
+                    table: *table,
+                    key: key.clone(),
+                    record: None,
+                    action,
+                    target_row: target,
+                    already_applied: false,
+                });
+            }
         }
 
         // Orden topológico estricto: Insert/Update de padres a hijos; Delete de hijos a padres
-        planned.sort_by_key(|(_, table, action, _, _)| {
-            let order = table.dependency_order();
-            match action {
+        planned.sort_by_key(|op| {
+            let order = op.table.dependency_order();
+            match op.action {
                 CdcAction::Delete => 100 - order,
                 _ => order,
             }
@@ -663,76 +729,84 @@ impl BatchProcessor {
         let mut upserted_to_validate: Vec<(CrmTable, DatabaseRow)> = Vec::new();
         let mut deleted_parents_to_validate: Vec<(CrmTable, CdcKey)> = Vec::new();
 
-        for (record, table, action, target_row_opt, already_applied) in planned {
+        for op in planned {
+            let tname = op.table.table_name();
             let source_row_opt = snapshot
                 .source_rows
-                .get(&(record.tabla.clone(), record.key.clone()));
+                .get(&(tname.to_string(), op.key.clone()));
 
-            match action {
+            match op.action {
                 CdcAction::NoOp => {
-                    if let Some(ref mut transaction) = tx {
-                        if !already_applied {
-                            AuditLogger::log_cdc_revision_v3(
-                                transaction,
-                                control_db,
-                                origen,
-                                &snapshot.state.epoch,
-                                &snapshot.state.manifest_sha256,
-                                &record,
-                                CdcAction::NoOp,
-                                run_id,
-                            )
-                            .await?;
+                    if let Some(ref record) = op.record {
+                        if let Some(ref mut transaction) = tx {
+                            if !op.already_applied {
+                                AuditLogger::log_cdc_revision_v3(
+                                    transaction,
+                                    control_db,
+                                    origen,
+                                    &snapshot.state.epoch,
+                                    &snapshot.state.manifest_sha256,
+                                    record,
+                                    CdcAction::NoOp,
+                                    run_id,
+                                )
+                                .await?;
+                            }
                         }
+                        result.no_ops += 1;
+                        result.confirmed_revisions.push(record.clone());
                     }
-                    result.no_ops += 1;
-                    result.confirmed_revisions.push(record.clone());
                 }
 
                 CdcAction::Delete => {
-                    let alcance_ant = target_row_opt.as_ref().map(|r| r.extract_scope());
+                    let alcance_ant = op
+                        .target_row
+                        .as_ref()
+                        .map(|r| r.extract_authorized_scope(op.table));
                     if let Some(ref mut transaction) = tx {
                         Self::propagate_parent_delete_v3(
                             transaction,
                             target_schema,
                             control_db,
                             run_id,
-                            table,
-                            &record.key,
-                            &snapshot.empty_fk_refs,
+                            op.table,
+                            &op.key,
+                            snapshot,
                         )
                         .await?;
 
-                        Self::apply_delete_v3(transaction, target_schema, table, &record.key)
+                        Self::apply_delete_v3(transaction, target_schema, op.table, &op.key)
                             .await?;
 
                         AuditLogger::log_change_v3(
                             transaction,
                             control_db,
                             run_id,
-                            table.table_name(),
-                            &record.key,
+                            tname,
+                            &op.key,
                             CdcAction::Delete,
                             alcance_ant.as_ref(),
                             None,
                         )
                         .await?;
 
-                        AuditLogger::log_cdc_revision_v3(
-                            transaction,
-                            control_db,
-                            origen,
-                            &snapshot.state.epoch,
-                            &snapshot.state.manifest_sha256,
-                            &record,
-                            CdcAction::Delete,
-                            run_id,
-                        )
-                        .await?;
+                        if let Some(ref record) = op.record {
+                            AuditLogger::log_cdc_revision_v3(
+                                transaction,
+                                control_db,
+                                origen,
+                                &snapshot.state.epoch,
+                                &snapshot.state.manifest_sha256,
+                                record,
+                                CdcAction::Delete,
+                                run_id,
+                            )
+                            .await?;
+                        }
 
-                        if table == CrmTable::AsignarClientes
-                            || table == CrmTable::ClientesCuentas
-                            || table == CrmTable::Users
+                        if op.table == CrmTable::AsignarClientes
+                            || op.table == CrmTable::ClientesCuentas
+                            || op.table == CrmTable::Users
                         {
                             ReportQueue::enqueue(
                                 transaction,
@@ -745,48 +819,55 @@ impl BatchProcessor {
                             .await?;
                         }
                     }
-                    deleted_parents_to_validate.push((table, record.key.clone()));
+                    deleted_parents_to_validate.push((op.table, op.key.clone()));
                     result.deletes += 1;
-                    result.confirmed_revisions.push(record.clone());
+                    if let Some(record) = op.record {
+                        result.confirmed_revisions.push(record);
+                    }
                 }
 
                 CdcAction::Insert | CdcAction::Update => {
                     let source_row =
                         source_row_opt.expect("Fila origen debe existir para insert/update v3");
-                    let alcance_ant = target_row_opt.as_ref().map(|r| r.extract_scope());
-                    let alcance_nue = source_row.extract_scope();
+                    let alcance_ant = op
+                        .target_row
+                        .as_ref()
+                        .map(|r| r.extract_authorized_scope(op.table));
+                    let alcance_nue = source_row.extract_authorized_scope(op.table);
 
                     if let Some(ref mut transaction) = tx {
-                        Self::apply_upsert_v3(transaction, target_schema, table, source_row)
+                        Self::apply_upsert_v3(transaction, target_schema, op.table, source_row)
                             .await?;
 
                         AuditLogger::log_change_v3(
                             transaction,
                             control_db,
                             run_id,
-                            table.table_name(),
-                            &record.key,
-                            action,
+                            tname,
+                            &op.key,
+                            op.action,
                             alcance_ant.as_ref(),
                             Some(&alcance_nue),
                         )
                         .await?;
 
-                        AuditLogger::log_cdc_revision_v3(
-                            transaction,
-                            control_db,
-                            origen,
-                            &snapshot.state.epoch,
-                            &snapshot.state.manifest_sha256,
-                            &record,
-                            action,
-                            run_id,
-                        )
-                        .await?;
+                        if let Some(ref record) = op.record {
+                            AuditLogger::log_cdc_revision_v3(
+                                transaction,
+                                control_db,
+                                origen,
+                                &snapshot.state.epoch,
+                                &snapshot.state.manifest_sha256,
+                                record,
+                                op.action,
+                                run_id,
+                            )
+                            .await?;
+                        }
 
-                        if table == CrmTable::AsignarClientes
-                            || table == CrmTable::ClientesCuentas
-                            || table == CrmTable::Users
+                        if op.table == CrmTable::AsignarClientes
+                            || op.table == CrmTable::ClientesCuentas
+                            || op.table == CrmTable::Users
                         {
                             ReportQueue::enqueue(
                                 transaction,
@@ -800,13 +881,15 @@ impl BatchProcessor {
                         }
                     }
 
-                    upserted_to_validate.push((table, source_row.clone()));
-                    if action == CdcAction::Insert {
+                    upserted_to_validate.push((op.table, source_row.clone()));
+                    if op.action == CdcAction::Insert {
                         result.inserts += 1;
                     } else {
                         result.updates += 1;
                     }
-                    result.confirmed_revisions.push(record.clone());
+                    if let Some(record) = op.record {
+                        result.confirmed_revisions.push(record);
+                    }
                 }
             }
         }
@@ -851,6 +934,7 @@ impl BatchProcessor {
         Ok(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn propagate_parent_delete_v3<'a>(
         tx: &mut Transaction<'a, MySql>,
         schema: &str,
@@ -858,7 +942,7 @@ impl BatchProcessor {
         run_id: Uuid,
         parent: CrmTable,
         parent_key: &CdcKey,
-        empty_fk_refs: &HashSet<(String, CdcKey, String)>,
+        snapshot: &CdcV3SnapshotBatch,
     ) -> Result<()> {
         let Some(parent_id) = parent_key.as_u64() else {
             return Ok(());
@@ -877,7 +961,7 @@ impl BatchProcessor {
         for rel in incoming {
             match rel.on_delete_action() {
                 FkOnDelete::SetNull => {
-                    if !empty_fk_refs.contains(&(
+                    if !snapshot.empty_fk_refs.contains(&(
                         rel.child.clone(),
                         parent_key.clone(),
                         rel.column.clone(),
@@ -894,7 +978,7 @@ impl BatchProcessor {
                         .push(rel.column.clone());
                 }
                 FkOnDelete::Cascade => {
-                    if !empty_fk_refs.contains(&(
+                    if !snapshot.empty_fk_refs.contains(&(
                         rel.child.clone(),
                         parent_key.clone(),
                         rel.column.clone(),
@@ -945,88 +1029,159 @@ impl BatchProcessor {
             }
         }
 
-        // 2. Propagar CASCADE (auditar DELETE en crm_sync_cambios y eliminar hijos en SQL)
+        // 2. Propagar CASCADE verificando individualmente en snapshot_tx que cada hijo no esté vivo/reasignado
         for (child_name, fk_cols) in cascade_by_child {
             let Some(child_table) = CrmTable::from_name(&child_name) else {
                 continue;
             };
-            let cols = child_table.replicated_columns();
-            let scope_cols: Vec<&str> = cols.iter().copied().take(8).collect();
-            let old_pairs = scope_cols
-                .iter()
-                .map(|c| format!("'{c}', `{c}`"))
-                .collect::<Vec<_>>()
-                .join(", ");
             let predicate = fk_cols
                 .iter()
                 .map(|c| format!("`{c}` = ?"))
                 .collect::<Vec<_>>()
                 .join(" OR ");
-
-            let audit_sql = format!(
-                "INSERT INTO `{control}`.`crm_sync_cambios` \
-                 (run_id, tabla, fila_id, accion, alcance_anterior, alcance_nuevo, fecha_utc) \
-                 SELECT ?, ?, CAST(id AS CHAR), 'DELETE', JSON_OBJECT({old_pairs}), NULL, UTC_TIMESTAMP(6) \
-                 FROM `{schema}`.`{child_name}` WHERE {predicate} \
-                 ON DUPLICATE KEY UPDATE accion = 'DELETE', alcance_nuevo = NULL, fecha_utc = VALUES(fecha_utc)",
-                control = control_db
-            );
-            let mut aq = sqlx::query(&audit_sql)
-                .bind(run_id.to_string())
-                .bind(&child_name);
-            for _ in &fk_cols {
-                aq = aq.bind(parent_id);
-            }
-            aq.execute(&mut **tx)
-                .await
-                .map_err(|e| DatabaseError::QueryFailed {
-                    target: format!("{control_db}.crm_sync_cambios cascade"),
-                    source: e,
-                })?;
-
-            let del_sql = format!("DELETE FROM `{schema}`.`{child_name}` WHERE {predicate}");
-            let mut dq = sqlx::query(&del_sql);
-            for _ in &fk_cols {
-                dq = dq.bind(parent_id);
-            }
-            dq.execute(&mut **tx)
-                .await
-                .map_err(|e| DatabaseError::QueryFailed {
-                    target: format!("{schema}.{child_name} ON DELETE CASCADE"),
-                    source: e,
-                })?;
-        }
-
-        // 3. Propagar SET NULL (auditar UPDATE coalescido en crm_sync_cambios y actualizar FK a NULL)
-        for (child_name, fk_cols) in set_null_by_child {
-            let Some(child_table) = CrmTable::from_name(&child_name) else {
+            let matching_ids = Self::fetch_matching_child_ids_tx(
+                tx,
+                schema,
+                &child_name,
+                &predicate,
+                &fk_cols,
+                parent_id,
+            )
+            .await?;
+            if matching_ids.is_empty() {
                 continue;
-            };
+            }
+            for &cid in &matching_ids {
+                let ckey = CdcKey::uint(cid);
+                if !snapshot
+                    .inspected_children
+                    .contains(&(child_name.clone(), ckey.clone()))
+                {
+                    return Err(SyncError::IntegrityValidationFailed(format!(
+                        "CASCADE rechazado para {}.{}: no fue inspeccionado en snapshot de origen",
+                        child_name, cid
+                    ))
+                    .into());
+                }
+                if snapshot
+                    .source_rows
+                    .contains_key(&(child_name.clone(), ckey))
+                {
+                    return Err(SyncError::IntegrityValidationFailed(format!(
+                        "CASCADE rechazado para {}.{}: el hijo sigue activo o fue reasignado en origen",
+                        child_name, cid
+                    ))
+                    .into());
+                }
+            }
+
             let cols = child_table.replicated_columns();
-            let has_updated_at = cols.contains(&"updated_at");
-            // Usar columnas de alcance (o toda la proyección si <= 16 cols) dentro del límite práctico de JSON_OBJECT
-            let scope_cols: Vec<&str> = if cols.len() <= 16 {
-                cols.to_vec()
-            } else {
-                cols.iter()
-                    .copied()
-                    .filter(|c| {
-                        *c == "id"
-                            || fk_cols.iter().any(|f| f == c)
-                            || *c == "numdoc"
-                            || *c == "operacion"
-                            || *c == "estado"
-                            || *c == "workflow_estado"
-                            || *c == "updated_at"
-                    })
-                    .collect()
-            };
-            let old_pairs = scope_cols
+            let old_pairs = cols
                 .iter()
                 .map(|c| format!("'{c}', `{c}`"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let new_pairs = scope_cols
+
+            for chunk in matching_ids.chunks(200) {
+                let in_ph = vec!["?"; chunk.len()].join(",");
+                let audit_sql = format!(
+                    "INSERT INTO `{control}`.`crm_sync_cambios` \
+                     (run_id, tabla, fila_id, accion, alcance_anterior, alcance_nuevo, fecha_utc) \
+                     SELECT ?, ?, CAST(id AS CHAR), 'DELETE', JSON_OBJECT({old_pairs}), NULL, UTC_TIMESTAMP(6) \
+                     FROM `{schema}`.`{child_name}` WHERE id IN ({in_ph}) \
+                     ON DUPLICATE KEY UPDATE accion = 'DELETE', alcance_nuevo = NULL, fecha_utc = VALUES(fecha_utc)",
+                    control = control_db
+                );
+                let mut aq = sqlx::query(&audit_sql)
+                    .bind(run_id.to_string())
+                    .bind(&child_name);
+                for cid in chunk {
+                    aq = aq.bind(*cid);
+                }
+                aq.execute(&mut **tx)
+                    .await
+                    .map_err(|e| DatabaseError::QueryFailed {
+                        target: format!("{control_db}.crm_sync_cambios cascade"),
+                        source: e,
+                    })?;
+
+                let del_sql =
+                    format!("DELETE FROM `{schema}`.`{child_name}` WHERE id IN ({in_ph})");
+                let mut dq = sqlx::query(&del_sql);
+                for cid in chunk {
+                    dq = dq.bind(*cid);
+                }
+                dq.execute(&mut **tx)
+                    .await
+                    .map_err(|e| DatabaseError::QueryFailed {
+                        target: format!("{schema}.{child_name} ON DELETE CASCADE"),
+                        source: e,
+                    })?;
+            }
+        }
+
+        // 3. Propagar SET NULL verificando individualmente cada hijo en source_rows antes de nulificar
+        for (child_name, fk_cols) in set_null_by_child {
+            let Some(child_table) = CrmTable::from_name(&child_name) else {
+                continue;
+            };
+            let predicate = fk_cols
+                .iter()
+                .map(|c| format!("`{c}` = ?"))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            let matching_ids = Self::fetch_matching_child_ids_tx(
+                tx,
+                schema,
+                &child_name,
+                &predicate,
+                &fk_cols,
+                parent_id,
+            )
+            .await?;
+            if matching_ids.is_empty() {
+                continue;
+            }
+            for &cid in &matching_ids {
+                let ckey = CdcKey::uint(cid);
+                if !snapshot
+                    .inspected_children
+                    .contains(&(child_name.clone(), ckey.clone()))
+                {
+                    return Err(SyncError::IntegrityValidationFailed(format!(
+                        "SET NULL rechazado para {}.{}: no fue inspeccionado en snapshot de origen",
+                        child_name, cid
+                    ))
+                    .into());
+                }
+                let src_row = snapshot
+                    .source_rows
+                    .get(&(child_name.clone(), ckey))
+                    .ok_or_else(|| {
+                        SyncError::IntegrityValidationFailed(format!(
+                            "SET NULL rechazado para {}.{}: el hijo no existe en origen (debió eliminarse)",
+                            child_name, cid
+                        ))
+                    })?;
+                for fk_col in &fk_cols {
+                    if let Some(src_fk) = src_row.get(fk_col).and_then(|v| v.as_u64()) {
+                        return Err(SyncError::IntegrityValidationFailed(format!(
+                            "SET NULL rechazado para {}.{} ({}={}): reasignado o activo en origen",
+                            child_name, cid, fk_col, src_fk
+                        ))
+                        .into());
+                    }
+                }
+            }
+
+            let cols = child_table.replicated_columns();
+            let has_updated_at = cols.contains(&"updated_at");
+            let old_pairs = cols
+                .iter()
+                .map(|c| format!("'{c}', `{c}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let new_pairs = cols
                 .iter()
                 .map(|c| {
                     if fk_cols.iter().any(|f| f == c) {
@@ -1037,11 +1192,6 @@ impl BatchProcessor {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            let predicate = fk_cols
-                .iter()
-                .map(|c| format!("`{c}` = ?"))
-                .collect::<Vec<_>>()
-                .join(" OR ");
             let mut assignments = fk_cols
                 .iter()
                 .map(|c| format!("`{c}` = IF(`{c}` = {parent_id}, NULL, `{c}`)"))
@@ -1051,42 +1201,90 @@ impl BatchProcessor {
             }
             let assign_sql = assignments.join(", ");
 
-            let audit_sql = format!(
-                "INSERT INTO `{control}`.`crm_sync_cambios` \
-                 (run_id, tabla, fila_id, accion, alcance_anterior, alcance_nuevo, fecha_utc) \
-                 SELECT ?, ?, CAST(id AS CHAR), 'UPDATE', JSON_OBJECT({old_pairs}), JSON_OBJECT({new_pairs}), UTC_TIMESTAMP(6) \
-                 FROM `{schema}`.`{child_name}` WHERE {predicate} \
-                 ON DUPLICATE KEY UPDATE alcance_nuevo = VALUES(alcance_nuevo), fecha_utc = VALUES(fecha_utc)",
-                control = control_db
-            );
-            let mut aq = sqlx::query(&audit_sql)
-                .bind(run_id.to_string())
-                .bind(&child_name);
-            for _ in &fk_cols {
-                aq = aq.bind(parent_id);
-            }
-            aq.execute(&mut **tx)
-                .await
-                .map_err(|e| DatabaseError::QueryFailed {
-                    target: format!("{control_db}.crm_sync_cambios set null"),
-                    source: e,
-                })?;
+            for chunk in matching_ids.chunks(200) {
+                let in_ph = vec!["?"; chunk.len()].join(",");
+                let audit_sql = format!(
+                    "INSERT INTO `{control}`.`crm_sync_cambios` \
+                     (run_id, tabla, fila_id, accion, alcance_anterior, alcance_nuevo, fecha_utc) \
+                     SELECT ?, ?, CAST(id AS CHAR), 'UPDATE', JSON_OBJECT({old_pairs}), JSON_OBJECT({new_pairs}), UTC_TIMESTAMP(6) \
+                     FROM `{schema}`.`{child_name}` WHERE id IN ({in_ph}) \
+                     ON DUPLICATE KEY UPDATE \
+                       accion = CASE WHEN accion = 'INSERT' THEN 'INSERT' ELSE 'UPDATE' END, \
+                       alcance_nuevo = VALUES(alcance_nuevo), \
+                       fecha_utc = VALUES(fecha_utc)",
+                    control = control_db
+                );
+                let mut aq = sqlx::query(&audit_sql)
+                    .bind(run_id.to_string())
+                    .bind(&child_name);
+                for cid in chunk {
+                    aq = aq.bind(*cid);
+                }
+                aq.execute(&mut **tx)
+                    .await
+                    .map_err(|e| DatabaseError::QueryFailed {
+                        target: format!("{control_db}.crm_sync_cambios set null"),
+                        source: e,
+                    })?;
 
-            let upd_sql =
-                format!("UPDATE `{schema}`.`{child_name}` SET {assign_sql} WHERE {predicate}");
-            let mut uq = sqlx::query(&upd_sql);
-            for _ in &fk_cols {
-                uq = uq.bind(parent_id);
+                let upd_sql = format!(
+                    "UPDATE `{schema}`.`{child_name}` SET {assign_sql} WHERE id IN ({in_ph})"
+                );
+                let mut uq = sqlx::query(&upd_sql);
+                for cid in chunk {
+                    uq = uq.bind(*cid);
+                }
+                uq.execute(&mut **tx)
+                    .await
+                    .map_err(|e| DatabaseError::QueryFailed {
+                        target: format!("{schema}.{child_name} ON DELETE SET NULL"),
+                        source: e,
+                    })?;
             }
-            uq.execute(&mut **tx)
-                .await
-                .map_err(|e| DatabaseError::QueryFailed {
-                    target: format!("{schema}.{child_name} ON DELETE SET NULL"),
-                    source: e,
-                })?;
         }
 
         Ok(())
+    }
+
+    async fn fetch_matching_child_ids_tx<'a>(
+        tx: &mut Transaction<'a, MySql>,
+        schema: &str,
+        child_name: &str,
+        predicate: &str,
+        fk_cols: &[String],
+        parent_id: u64,
+    ) -> Result<Vec<u64>> {
+        let mut ids = Vec::new();
+        let mut last_id: u64 = 0;
+        loop {
+            let sql = format!(
+                "SELECT id FROM `{schema}`.`{child_name}` WHERE ({predicate}) AND id > ? ORDER BY id ASC LIMIT 1000"
+            );
+            let mut q = sqlx::query(&sql);
+            for _ in fk_cols {
+                q = q.bind(parent_id);
+            }
+            q = q.bind(last_id);
+            let rows = q
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("{schema}.{child_name} child id lookup"),
+                    source: e,
+                })?;
+            if rows.is_empty() {
+                break;
+            }
+            for r in rows {
+                let cid: u64 = r.try_get("id").map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("{schema}.{child_name} child id decode"),
+                    source: e,
+                })?;
+                last_id = last_id.max(cid);
+                ids.push(cid);
+            }
+        }
+        Ok(ids)
     }
 
     async fn apply_upsert_v3<'a>(

@@ -7,7 +7,7 @@ use crate::cdc::contract::{
 };
 use crate::database::DatabaseService;
 use crate::domain::key::{is_valid_uuid_v4_lower, CdcKey, CdcKeyKind};
-use crate::domain::manifest::{FkOnDelete, ManifestV3};
+use crate::domain::manifest::ManifestV3;
 use crate::domain::row::DatabaseRow;
 use crate::domain::table::CrmTable;
 use crate::error::{CdcError, DatabaseError, Result};
@@ -799,9 +799,11 @@ impl MariaDbCdcV3Reader {
             }
         }
 
-        // Cierre iterativo multi-nivel del grafo de dependencias (hasta cubrir las 16 relaciones)
-        let mut probed_restrict_deletes: HashSet<(String, CdcKey)> = HashSet::new();
-        for _hop in 0..8 {
+        // Cierre iterativo multi-nivel del grafo de dependencias (cubriendo RESTRICT, SET NULL y CASCADE)
+        let mut probed_delete_parents: HashSet<(String, CdcKey)> = HashSet::new();
+        let mut inspected_children: HashSet<(String, CdcKey)> = HashSet::new();
+        let mut dependent_candidates: HashSet<(CrmTable, CdcKey)> = HashSet::new();
+        for _hop in 0..16 {
             let mut to_expand: HashMap<CrmTable, Vec<CdcKey>> = HashMap::new();
 
             // 1. Padres faltantes referenciados por filas activas en el snapshot
@@ -819,17 +821,18 @@ impl MariaDbCdcV3Reader {
                     let parent_key = CdcKey::uint(fk_id);
                     if !queried_keys.contains(&(rel.parent.clone(), parent_key.clone())) {
                         queried_keys.insert((rel.parent.clone(), parent_key.clone()));
+                        dependent_candidates.insert((parent_table, parent_key.clone()));
                         to_expand.entry(parent_table).or_default().push(parent_key);
                     }
                 }
             }
 
-            // 2. Hijos RESTRICT existentes en destino cuyos padres están ausentes en origen
-            let candidate_deletes: Vec<(CrmTable, CdcKey)> = records
+            // 2. Todos los hijos existentes en destino (RESTRICT, SET NULL y CASCADE) cuyos padres están ausentes en origen
+            let candidate_deletes: Vec<(CrmTable, CdcKey)> = queried_keys
                 .iter()
-                .filter_map(|r| {
-                    if !source_rows.contains_key(&(r.tabla.clone(), r.key.clone())) {
-                        CrmTable::from_name(&r.tabla).map(|t| (t, r.key.clone()))
+                .filter_map(|(tname, key)| {
+                    if !source_rows.contains_key(&(tname.clone(), key.clone())) {
+                        CrmTable::from_name(tname).map(|t| (t, key.clone()))
                     } else {
                         None
                     }
@@ -838,44 +841,52 @@ impl MariaDbCdcV3Reader {
 
             for (parent_table, parent_key) in candidate_deletes {
                 let p_tuple = (parent_table.table_name().to_string(), parent_key.clone());
-                if !probed_restrict_deletes.insert(p_tuple) {
+                if !probed_delete_parents.insert(p_tuple) {
                     continue;
                 }
                 let Some(parent_u64) = parent_key.as_u64() else {
                     continue;
                 };
                 for rel in manifest.incoming(parent_table) {
-                    if rel.on_delete_action() != FkOnDelete::Restrict {
-                        continue;
-                    }
                     let Some(child_table) = CrmTable::from_name(&rel.child) else {
                         continue;
                     };
-                    let sql = format!(
-                        "SELECT id FROM `{}`.`{}` WHERE `{}` = ? ORDER BY id ASC LIMIT 500",
-                        target_schema, rel.child, rel.column
-                    );
-                    let child_rows = sqlx::query(&sql)
-                        .bind(parent_u64)
-                        .fetch_all(target_pool)
-                        .await
-                        .map_err(|e| DatabaseError::QueryFailed {
-                            target: format!(
-                                "{}.{} restrict child lookup",
-                                target_schema, rel.child
-                            ),
-                            source: e,
-                        })?;
-                    for cr in child_rows {
-                        let cid: u64 =
-                            cr.try_get("id").map_err(|e| DatabaseError::QueryFailed {
-                                target: "restrict child id".into(),
+                    // Paginación secuencial completa por PK (sin tope de 500 ni OFFSET)
+                    let mut last_cid: u64 = 0;
+                    loop {
+                        let sql = format!(
+                            "SELECT id FROM `{}`.`{}` WHERE `{}` = ? AND id > ? ORDER BY id ASC LIMIT 1000",
+                            target_schema, rel.child, rel.column
+                        );
+                        let child_rows = sqlx::query(&sql)
+                            .bind(parent_u64)
+                            .bind(last_cid)
+                            .fetch_all(target_pool)
+                            .await
+                            .map_err(|e| DatabaseError::QueryFailed {
+                                target: format!(
+                                    "{}.{} dependency child lookup",
+                                    target_schema, rel.child
+                                ),
                                 source: e,
                             })?;
-                        let ckey = CdcKey::uint(cid);
-                        if !queried_keys.contains(&(rel.child.clone(), ckey.clone())) {
-                            queried_keys.insert((rel.child.clone(), ckey.clone()));
-                            to_expand.entry(child_table).or_default().push(ckey);
+                        if child_rows.is_empty() {
+                            break;
+                        }
+                        for cr in child_rows {
+                            let cid: u64 =
+                                cr.try_get("id").map_err(|e| DatabaseError::QueryFailed {
+                                    target: "dependency child id".into(),
+                                    source: e,
+                                })?;
+                            last_cid = last_cid.max(cid);
+                            let ckey = CdcKey::uint(cid);
+                            inspected_children.insert((rel.child.clone(), ckey.clone()));
+                            dependent_candidates.insert((child_table, ckey.clone()));
+                            if !queried_keys.contains(&(rel.child.clone(), ckey.clone())) {
+                                queried_keys.insert((rel.child.clone(), ckey.clone()));
+                                to_expand.entry(child_table).or_default().push(ckey);
+                            }
                         }
                     }
                 }
@@ -953,14 +964,14 @@ impl MariaDbCdcV3Reader {
 
         // 3. Confirmar en el mismo snapshot si el origen tiene 0 referencias entrantes hacia los padres a eliminar
         let mut empty_fk_refs: HashSet<(String, CdcKey, String)> = HashSet::new();
-        for rec in &records {
-            if source_rows.contains_key(&(rec.tabla.clone(), rec.key.clone())) {
+        for (tname, key) in &queried_keys {
+            if source_rows.contains_key(&(tname.clone(), key.clone())) {
                 continue;
             }
-            let Some(parent_table) = CrmTable::from_name(&rec.tabla) else {
+            let Some(parent_table) = CrmTable::from_name(tname) else {
                 continue;
             };
-            let Some(parent_u64) = rec.key.as_u64() else {
+            let Some(parent_u64) = key.as_u64() else {
                 continue;
             };
             for rel in manifest.incoming(parent_table) {
@@ -979,10 +990,24 @@ impl MariaDbCdcV3Reader {
                         ))
                     })?;
                 if exists.is_none() {
-                    empty_fk_refs.insert((rel.child.clone(), rec.key.clone(), rel.column.clone()));
+                    empty_fk_refs.insert((rel.child.clone(), key.clone(), rel.column.clone()));
                 }
             }
         }
+
+        let record_key_set: HashSet<(String, CdcKey)> = records
+            .iter()
+            .map(|r| (r.tabla.clone(), r.key.clone()))
+            .collect();
+        let mut dependent_child_keys: Vec<(CrmTable, CdcKey)> = dependent_candidates
+            .into_iter()
+            .filter(|(t, k)| !record_key_set.contains(&(t.table_name().to_string(), k.clone())))
+            .collect();
+        dependent_child_keys.sort_by(|(ta, ka), (tb, kb)| {
+            ta.dependency_order()
+                .cmp(&tb.dependency_order())
+                .then_with(|| ka.cmp(kb))
+        });
 
         let _commit_timing = crate::metrics::collector::StageTimer::start("source_snapshot", 1);
         snapshot_tx.commit().await.map_err(|e| {
@@ -994,6 +1019,8 @@ impl MariaDbCdcV3Reader {
             records,
             source_rows,
             empty_fk_refs,
+            inspected_children,
+            dependent_child_keys,
         })
     }
 

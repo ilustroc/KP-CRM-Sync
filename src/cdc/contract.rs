@@ -1,5 +1,6 @@
 use crate::domain::key::CdcKey;
 use crate::domain::row::DatabaseRow;
+use crate::domain::table::CrmTable;
 use crate::error::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -79,6 +80,10 @@ pub struct CdcV3SnapshotBatch {
     pub source_rows: HashMap<(String, CdcKey), DatabaseRow>,
     /// Relaciones `(child_table, deleted_parent_key, fk_column)` confirmadas como vacías en el snapshot de origen.
     pub empty_fk_refs: HashSet<(String, CdcKey, String)>,
+    /// Hijos `(child_table, child_key)` descubiertos en destino y verificados individualmente contra `snapshot_tx`.
+    pub inspected_children: HashSet<(String, CdcKey)>,
+    /// Filas dependientes `(table, key)` incluidas por cierre de grafo sin revisión propia en `records` (no se ACKean).
+    pub dependent_child_keys: Vec<(CrmTable, CdcKey)>,
 }
 
 /// Resultado de confirmación mediante stored procedure crm_sync_ack_v1

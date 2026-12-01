@@ -138,73 +138,39 @@ impl DatabaseRow {
         Ok(key)
     }
 
-    /// Extrae el alcance operativo relevante para trazabilidad y reportes (sin secretos ni datos privados).
+    /// Extrae el alcance operativo completo para auditoría y reportes preservando
+    /// todas las columnas autorizadas presentes (excluyendo siempre credenciales y `data`).
     pub fn extract_scope(&self) -> serde_json::Value {
-        let mut scope = serde_json::Map::new();
-
-        let candidate_keys = [
-            "id",
-            "created_at",
-            "updated_at",
-            "origen",
-            "fecha_solicitud",
-            "fecha_aprobacion",
-            "observacion_resolucion",
-            "numdoc",
-            "operacion",
-            "cuenta",
-            "nombre",
-            "entidad",
-            "producto",
-            "cosecha",
-            "moneda",
-            "deuda_capital",
-            "deuda_total",
-            "cliente_cuenta_id",
-            "solicitante_user_id",
-            "asesor_destino_user_id",
-            "aprobado_por_user_id",
-            "ccd_archivo_id",
-            "ccd_cliente_id",
-            "confirmado_por_user_id",
-            "user_id",
-            "supervisor_id",
-            "promesa_id",
-            "lote_id",
-            "usuario_id",
-            "pre_aprobado_por",
-            "aprobado_por",
-            "rechazado_por",
-            "monto",
-            "monto_pagado",
-            "fecha",
-            "fecha_promesa",
-            "fecha_pago",
-            "workflow_estado",
-            "type",
-            "notifiable_type",
-            "notifiable_id",
-            "read_at",
-            "name",
-            "role",
-            "active",
-            "estado",
-            "motivo",
-            "migration",
-            "batch",
-            "execution_id",
-            "status",
+        const EXCLUDED_SECRET_KEYS: [&str; 5] = [
+            "email",
+            "email_verified_at",
+            "password",
+            "remember_token",
+            "data",
         ];
-
-        for key in &candidate_keys {
-            if let Some(val) = self.values.get(*key) {
-                scope.insert(
-                    (*key).to_string(),
-                    serde_json::to_value(val).unwrap_or_default(),
-                );
+        let mut scope = serde_json::Map::new();
+        for (key, val) in &self.values {
+            if EXCLUDED_SECRET_KEYS.contains(&key.as_str()) {
+                continue;
             }
+            scope.insert(key.clone(), serde_json::to_value(val).unwrap_or_default());
         }
+        serde_json::Value::Object(scope)
+    }
 
+    /// Extrae el alcance exacto con el 100% de las columnas autorizadas de `table`.
+    pub fn extract_authorized_scope(
+        &self,
+        table: crate::domain::table::CrmTable,
+    ) -> serde_json::Value {
+        let mut scope = serde_json::Map::new();
+        for &col in table.replicated_columns() {
+            let v = match self.values.get(col) {
+                Some(val) => serde_json::to_value(val).unwrap_or(serde_json::Value::Null),
+                None => serde_json::Value::Null,
+            };
+            scope.insert(col.to_string(), v);
+        }
         serde_json::Value::Object(scope)
     }
 }

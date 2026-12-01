@@ -560,8 +560,8 @@ async fn cdc16_04_all_16_fks_batch_one_observer_cascades_set_null_and_restrict()
         .run_incremental_sync(&[], 1, 60, false, false)
         .await
         .unwrap();
-    assert_eq!(s_cas.deletes, 1);
-    assert_eq!(s_cas.no_ops, 2); // promesa_cuotas y promesa_operaciones ya eliminadas en cascada -> NO_OP persistido
+    assert_eq!(s_cas.deletes, 3);
+    assert_eq!(s_cas.no_ops, 0);
     assert!(
         DatabaseService::validate_replica_integrity_16(&pools.target, &cfg.target_schema)
             .await
@@ -1084,4 +1084,506 @@ async fn cdc16_07_fault_injection_commit_ack_recovery_and_abandoned_runs() {
     .unwrap()
     .get("estado");
     assert_eq!(stale_estado, "failed");
+}
+
+#[tokio::test]
+async fn cdc16_08_reassignment_before_old_parent_delete_batch_one() {
+    let (cfg, pools) = reset_cdc16_env().await;
+    seed_16_graph(&pools.source).await;
+
+    // Padres adicionales (202 y 204) + hijos que serán reasignados antes de eliminar al antiguo padre
+    sqlx::query("INSERT INTO users (id,name,email,role,password,remember_token) VALUES (202,'Nuevo User','u202@example.test','asesor','pw','tok')")
+        .execute(&pools.source).await.unwrap();
+    sqlx::query("INSERT INTO pagos_lotes (id,archivo,usuario_id) VALUES (202,'lote202.csv',202),(203,'lote203.csv',101),(204,'lote204.csv',202)")
+        .execute(&pools.source).await.unwrap();
+    sqlx::query("INSERT INTO promesas_pago (id,numdoc,fecha_promesa,monto,user_id) VALUES (202,'00012345','2026-02-01','88.00',202)")
+        .execute(&pools.source).await.unwrap();
+    sqlx::query("INSERT INTO pagos (id,lote_id,numdoc,operacion,monto_pagado) VALUES (301,203,'00012345','000007','44.00')")
+        .execute(&pools.source).await.unwrap();
+
+    let engine = SyncEngine::new(pools.source.clone(), pools.target.clone(), cfg.clone());
+    engine
+        .run_incremental_sync(&[], 500, 60, false, false)
+        .await
+        .unwrap();
+
+    // Caso A: Reasignar hijos SET NULL (pagos.101 -> lote 202) y CASCADE (cliente_bloqueos.101 -> user 202, promesa_cuotas.101 -> promesa 202)
+    // y eliminar antiguos padres (pagos_lotes 101, users 101, promesas_pago 101), forzando batch=1 a elegir primero las eliminaciones de padres.
+    sqlx::query("UPDATE pagos SET lote_id = 202, monto_pagado = '55.55', updated_at = updated_at WHERE id = 101")
+        .execute(&pools.source).await.unwrap();
+    sqlx::query("UPDATE cliente_bloqueos SET user_id = 202, motivo = 'reasignado', updated_at = updated_at WHERE id = 101")
+        .execute(&pools.source).await.unwrap();
+    sqlx::query(
+        "UPDATE promesa_cuotas SET promesa_id = 202, updated_at = updated_at WHERE id = 101",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+    // Desacoplar resto de FKs sobre users/promesas_pago 101 para permitir DELETE limpio en origen
+    sqlx::query("UPDATE asignar_clientes SET solicitante_user_id=202, asesor_destino_user_id=202, aprobado_por_user_id=202 WHERE id=101")
+        .execute(&pools.source).await.unwrap();
+    sqlx::query("UPDATE ccd_cliente_cuenta SET confirmado_por_user_id=202 WHERE id=101")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE promesas_pago SET user_id=202, pre_aprobado_por=202, aprobado_por=202, rechazado_por=202 WHERE id=101")
+        .execute(&pools.source).await.unwrap();
+    sqlx::query("DELETE FROM promesas_pago WHERE id = 101")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM pagos_lotes WHERE id = 101")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM users WHERE id = 101")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+
+    sqlx::query("UPDATE crm_sync_dirty_v3 SET fecha_utc = '1999-01-01 00:00:00.000000' WHERE (tabla='pagos_lotes' AND fila_id='101') OR (tabla='promesas_pago' AND fila_id='101') OR (tabla='users' AND fila_id='101')")
+        .execute(&pools.source).await.unwrap();
+
+    let reader = MariaDbCdcV3Reader::new(pools.source.clone());
+    loop {
+        let state = reader.get_state_v3().await.unwrap();
+        let snap = reader
+            .fetch_snapshot_batch_v3(1, &pools.target, &cfg.target_schema)
+            .await
+            .unwrap();
+        if snap.records.is_empty() {
+            break;
+        }
+        let res = BatchProcessor::process_v3_snapshot_batch(
+            &pools.target,
+            &cfg.target_schema,
+            &cfg.control_db,
+            &cfg.source_db_name,
+            &snap,
+            Uuid::new_v4(),
+            cfg.periodo_activo,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let violations =
+            DatabaseService::validate_replica_integrity_16(&pools.target, &cfg.target_schema)
+                .await
+                .unwrap();
+        assert!(violations.is_empty(), "Violación batch=1: {:?}", violations);
+
+        // Ningún hijo reasignado debe haber sido nulificado ni eliminado transitoriamente en ningún COMMIT
+        let pago_lote: Option<u64> = sqlx::query(&format!(
+            "SELECT lote_id FROM `{}`.pagos WHERE id = 101",
+            cfg.target_schema
+        ))
+        .fetch_one(&pools.target)
+        .await
+        .unwrap()
+        .get("lote_id");
+        assert!(
+            matches!(pago_lote, Some(101) | Some(202)),
+            "pagos.101 no debe nulificarse transitoriamente: {:?}",
+            pago_lote
+        );
+
+        let bloq_uid: u64 = sqlx::query(&format!(
+            "SELECT user_id FROM `{}`.cliente_bloqueos WHERE id = 101",
+            cfg.target_schema
+        ))
+        .fetch_one(&pools.target)
+        .await
+        .unwrap()
+        .get("user_id");
+        assert!(matches!(bloq_uid, 101 | 202));
+
+        let cuota_pid: u64 = sqlx::query(&format!(
+            "SELECT promesa_id FROM `{}`.promesa_cuotas WHERE id = 101",
+            cfg.target_schema
+        ))
+        .fetch_one(&pools.target)
+        .await
+        .unwrap()
+        .get("promesa_id");
+        assert!(matches!(cuota_pid, 101 | 202));
+
+        let outcomes = reader
+            .acknowledge_batch_v3(&state.epoch, &res.confirmed_revisions)
+            .await
+            .unwrap();
+        let resolutions: Vec<AckResolution> = outcomes.iter().map(|o| o.resolution).collect();
+        AuditLogger::mark_batch_ack_resolution_v3(
+            &pools.target,
+            &cfg.control_db,
+            &cfg.source_db_name,
+            &state.epoch,
+            &res.confirmed_revisions,
+            &resolutions,
+        )
+        .await
+        .unwrap();
+    }
+
+    let final_pago_lote: Option<u64> = sqlx::query(&format!(
+        "SELECT lote_id FROM `{}`.pagos WHERE id = 101",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get("lote_id");
+    assert_eq!(final_pago_lote, Some(202));
+    let final_bloq_uid: u64 = sqlx::query(&format!(
+        "SELECT user_id FROM `{}`.cliente_bloqueos WHERE id = 101",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get("user_id");
+    assert_eq!(final_bloq_uid, 202);
+    let final_cuota_pid: u64 = sqlx::query(&format!(
+        "SELECT promesa_id FROM `{}`.promesa_cuotas WHERE id = 101",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get("promesa_id");
+    assert_eq!(final_cuota_pid, 202);
+
+    // Caso B: Hijo reasignado SIN su fila dirty en cola (solo queda DELETE pagos_lotes 203 en dirty_v3)
+    sqlx::query("UPDATE pagos SET lote_id = 204, updated_at = updated_at WHERE id = 301")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM pagos_lotes WHERE id = 203")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM crm_sync_dirty_v3 WHERE tabla = 'pagos' AND fila_id = '301'")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+
+    engine
+        .run_incremental_sync(&[], 1, 60, false, false)
+        .await
+        .unwrap();
+
+    let pago301_lote: Option<u64> = sqlx::query(&format!(
+        "SELECT lote_id FROM `{}`.pagos WHERE id = 301",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get("lote_id");
+    assert_eq!(
+        pago301_lote,
+        Some(204),
+        "Cierre debe descubrir pagos.301 en destino y preservar reasignación a lote 204"
+    );
+
+    // Defensa en profundidad: un snapshot sintético sin inspección individual de hijos debe fallar cerrado
+    sqlx::query("DELETE FROM pagos_lotes WHERE id = 204")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    let mut bad_snap = reader
+        .fetch_snapshot_batch_v3(10, &pools.target, &cfg.target_schema)
+        .await
+        .unwrap();
+    bad_snap.inspected_children.clear();
+    bad_snap.dependent_child_keys.clear();
+    bad_snap
+        .records
+        .retain(|r| r.tabla == "pagos_lotes" && r.key == CdcKey::uint(204));
+    let err = BatchProcessor::process_v3_snapshot_batch(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.control_db,
+        &cfg.source_db_name,
+        &bad_snap,
+        Uuid::new_v4(),
+        cfg.periodo_activo,
+        false,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("no fue inspeccionado en snapshot de origen"),
+        "Debe fallar cerrado sin inspección individual: {err}"
+    );
+}
+
+#[tokio::test]
+async fn cdc16_09_fanout_over_500_set_null_and_cascade_integrity() {
+    let (cfg, pools) = reset_cdc16_env().await;
+    sqlx::query("INSERT INTO users (id,name,email,role,password) VALUES (1,'User1','u1@t.test','asesor','pw')")
+        .execute(&pools.source).await.unwrap();
+    sqlx::query("INSERT INTO pagos_lotes (id,archivo,usuario_id) VALUES (301,'fanout301.csv',1),(302,'fanout302.csv',1)")
+        .execute(&pools.source).await.unwrap();
+    sqlx::query("INSERT INTO promesas_pago (id,numdoc,fecha_promesa,monto,user_id) VALUES (301,'00012345','2026-01-01','100.00',1),(302,'00012345','2026-01-02','200.00',1)")
+        .execute(&pools.source).await.unwrap();
+
+    for base in (0..650usize).step_by(325) {
+        let p_vals: Vec<String> = (1..=325)
+            .map(|i| format!("({},301,'00012345','000007','10.00')", base + i))
+            .collect();
+        sqlx::query(&format!(
+            "INSERT INTO pagos (id,lote_id,numdoc,operacion,monto_pagado) VALUES {}",
+            p_vals.join(",")
+        ))
+        .execute(&pools.source)
+        .await
+        .unwrap();
+
+        let c_vals: Vec<String> = (1..=325)
+            .map(|i| format!("({},301,{},'2026-02-01','20.00')", base + i, base + i))
+            .collect();
+        sqlx::query(&format!(
+            "INSERT INTO promesa_cuotas (id,promesa_id,nro,fecha,monto) VALUES {}",
+            c_vals.join(",")
+        ))
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    }
+
+    let engine = SyncEngine::new(pools.source.clone(), pools.target.clone(), cfg.clone());
+    engine
+        .run_incremental_sync(&[], 500, 120, false, false)
+        .await
+        .unwrap();
+
+    // Reasignar 5 hijos con ID > 500 antes de eliminar al antiguo padre 301
+    sqlx::query(
+        "UPDATE pagos SET lote_id = 302, monto_pagado = '999.75' WHERE id BETWEEN 601 AND 605",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE promesa_cuotas SET promesa_id = 302, monto = '888.25' WHERE id BETWEEN 601 AND 605",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM pagos_lotes WHERE id = 301")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM promesas_pago WHERE id = 301")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+
+    // Forzar eliminación padre primero con batch_size=1
+    sqlx::query("UPDATE crm_sync_dirty_v3 SET fecha_utc = '1999-01-01 00:00:00.000000' WHERE (tabla='pagos_lotes' AND fila_id='301') OR (tabla='promesas_pago' AND fila_id='301')")
+        .execute(&pools.source).await.unwrap();
+
+    engine
+        .run_incremental_sync(&[], 1, 180, false, false)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        MariaDbCdcV3Reader::new(pools.source.clone())
+            .count_pending_v3()
+            .await
+            .unwrap(),
+        0
+    );
+    let null_pagos: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.pagos WHERE lote_id IS NULL",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    let moved_pagos: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.pagos WHERE lote_id = 302 AND monto_pagado = 999.75",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(null_pagos, 645);
+    assert_eq!(moved_pagos, 5);
+
+    let total_cuotas: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.promesa_cuotas",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    let moved_cuotas: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.promesa_cuotas WHERE promesa_id = 302 AND monto = 888.25",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(total_cuotas, 5);
+    assert_eq!(moved_cuotas, 5);
+    assert!(
+        DatabaseService::validate_replica_integrity_16(&pools.target, &cfg.target_schema)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn cdc16_10_full_column_audit_first_before_last_after_images() {
+    let (cfg, pools) = reset_cdc16_env().await;
+    seed_16_graph(&pools.source).await;
+
+    sqlx::query("UPDATE promesas_pago SET cuota_dia = 15, nota = 'nota-v0', nota_preaprobacion = 'pre-v0', nota_aprobacion = 'aprob-v0', nota_rechazo = 'rech-v0' WHERE id = 101")
+        .execute(&pools.source).await.unwrap();
+    sqlx::query("UPDATE cliente_bloqueos SET motivo = 'bloqueo-completo-v0' WHERE id = 101")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+
+    let engine = SyncEngine::new(pools.source.clone(), pools.target.clone(), cfg.clone());
+    engine
+        .run_incremental_sync(&[], 500, 60, false, false)
+        .await
+        .unwrap();
+
+    // Compartir un mismo run_id entre dos lotes consecutivos para verificar primera imagen anterior y última posterior
+    let run_id = Uuid::new_v4();
+    let reader = MariaDbCdcV3Reader::new(pools.source.clone());
+
+    sqlx::query("UPDATE promesas_pago SET cuota_dia = 22, nota_rechazo = 'rech-v1' WHERE id = 101")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    let s1 = reader
+        .fetch_snapshot_batch_v3(50, &pools.target, &cfg.target_schema)
+        .await
+        .unwrap();
+    let r1 = BatchProcessor::process_v3_snapshot_batch(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.control_db,
+        &cfg.source_db_name,
+        &s1,
+        run_id,
+        cfg.periodo_activo,
+        false,
+    )
+    .await
+    .unwrap();
+    reader
+        .acknowledge_batch_v3(&s1.state.epoch, &r1.confirmed_revisions)
+        .await
+        .unwrap();
+
+    sqlx::query("UPDATE promesas_pago SET cuota_dia = 28, nota_rechazo = 'rech-v2' WHERE id = 101")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    // También disparar efecto CASCADE y SET NULL en la misma corrida (delete users 101 tras reasignar FKs RESTRICT/etc.)
+    sqlx::query("UPDATE ccd_cliente_cuenta SET confirmado_por_user_id = NULL WHERE id = 101")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM users WHERE id = 101")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+
+    let s2 = reader
+        .fetch_snapshot_batch_v3(50, &pools.target, &cfg.target_schema)
+        .await
+        .unwrap();
+    let r2 = BatchProcessor::process_v3_snapshot_batch(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.control_db,
+        &cfg.source_db_name,
+        &s2,
+        run_id,
+        cfg.periodo_activo,
+        false,
+    )
+    .await
+    .unwrap();
+    reader
+        .acknowledge_batch_v3(&s2.state.epoch, &r2.confirmed_revisions)
+        .await
+        .unwrap();
+
+    // Verificar todas las 27 columnas autorizadas de promesas_pago, primera imagen anterior (v0) y última posterior (v2 + SET NULL)
+    let prom_audit = sqlx::query(&format!(
+        "SELECT accion, alcance_anterior, alcance_nuevo FROM `{}`.crm_sync_cambios WHERE run_id = ? AND tabla = 'promesas_pago' AND fila_id = '101'",
+        cfg.control_db
+    ))
+    .bind(run_id.to_string())
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    let ant: serde_json::Value = prom_audit.get("alcance_anterior");
+    let nue: serde_json::Value = prom_audit.get("alcance_nuevo");
+    let expected_prom_cols = CrmTable::PromesasPago.replicated_columns();
+    assert_eq!(ant.as_object().unwrap().len(), expected_prom_cols.len());
+    assert_eq!(nue.as_object().unwrap().len(), expected_prom_cols.len());
+    for col in expected_prom_cols {
+        assert!(
+            ant.as_object().unwrap().contains_key(*col),
+            "Falta {col} en alcance_anterior"
+        );
+        assert!(
+            nue.as_object().unwrap().contains_key(*col),
+            "Falta {col} en alcance_nuevo"
+        );
+    }
+    assert_eq!(ant["nota_rechazo"], "rech-v0");
+    assert_eq!(ant["cuota_dia"], 15);
+    assert_eq!(ant["user_id"], 101);
+    assert_eq!(nue["nota_rechazo"], "rech-v2");
+    assert_eq!(nue["cuota_dia"], 28);
+    assert!(nue["user_id"].is_null());
+
+    // Verificar auditoría de cliente_bloqueos eliminado con todas sus columnas autorizadas
+    let bloq_audit = sqlx::query(&format!(
+        "SELECT accion, alcance_anterior, alcance_nuevo FROM `{}`.crm_sync_cambios WHERE run_id = ? AND tabla = 'cliente_bloqueos' AND fila_id = '101'",
+        cfg.control_db
+    ))
+    .bind(run_id.to_string())
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(bloq_audit.get::<String, _>("accion"), "DELETE");
+    let bant: serde_json::Value = bloq_audit.get("alcance_anterior");
+    assert_eq!(
+        bant.as_object().unwrap().len(),
+        CrmTable::ClienteBloqueos.replicated_columns().len()
+    );
+    assert_eq!(bant["motivo"], "bloqueo-completo-v0");
+    assert!(bloq_audit
+        .try_get::<Option<serde_json::Value>, _>("alcance_nuevo")
+        .unwrap()
+        .is_none());
+
+    // Verificar exclusión estricta de columnas sensibles en toda la tabla de auditoría
+    let leaks: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.crm_sync_cambios WHERE JSON_CONTAINS_PATH(alcance_anterior, 'one', '$.email', '$.password', '$.remember_token', '$.email_verified_at', '$.data') OR JSON_CONTAINS_PATH(alcance_nuevo, 'one', '$.email', '$.password', '$.remember_token', '$.email_verified_at', '$.data')",
+        cfg.control_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(leaks, 0);
 }
