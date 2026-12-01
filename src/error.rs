@@ -168,8 +168,14 @@ pub enum ReconciliationError {
 #[allow(dead_code)]
 #[derive(Error, Debug)]
 pub enum ReportError {
-    #[error("Periodo {0} no está habilitado para actualización (periodo vigente: 202611)")]
+    #[error("Periodo {0} no está habilitado para actualización")]
     UnauthorizedPeriod(u32),
+
+    #[error("Periodo histórico {period} bloqueado: el periodo vigente en America/Lima es {current_period}")]
+    HistoricalPeriodBlocked { period: u32, current_period: u32 },
+
+    #[error("El periodo vigente {period} aún no está publicado en asignaciones o falta su tabla de exclusiones")]
+    ActivePeriodUnpublished { period: u32 },
 
     #[error("Fallo ejecutando stored procedure '{procedure}': {source}")]
     ProcedureExecutionFailed {

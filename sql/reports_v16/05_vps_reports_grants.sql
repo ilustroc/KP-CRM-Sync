@@ -1,5 +1,5 @@
 -- ============================================================================
--- KP CRM Sync V3 - RUST-REPORT-02 Permisos Mínimos para Instalación VPS (pilot_v16)
+-- KP CRM Sync V3 - RUST-REPORT-03 Permisos Mínimos para Instalación VPS (pilot_v16)
 --
 -- INSTRUCCIONES PARA EL ADMINISTRADOR DEL VPS:
 -- 1. Generar una contraseña aleatoria segura antes de ejecutar:
@@ -34,20 +34,21 @@ GRANT SELECT ON `kp_control_v16_test`.`crm_sync_cambios` TO 'kp_sync_reports_v16
 GRANT SELECT, UPDATE ON `kp_control_v16_test`.`crm_sync_reportes_pendientes` TO 'kp_sync_reports_v16'@'localhost';
 GRANT SELECT, INSERT, UPDATE, DELETE ON `kp_control_v16_test`.`crm_sync_locks` TO 'kp_sync_reports_v16'@'localhost';
 
--- Acceso mínimo sobre esquema de reportes piloto v16 (sin DROP/ALTER persistente)
-GRANT SELECT, UPDATE ON `kp_reportes_v16_test`.`asignaciones` TO 'kp_sync_reports_v16'@'127.0.0.1';
-GRANT SELECT ON `kp_reportes_v16_test`.`asignaciones_excluidas_202612` TO 'kp_sync_reports_v16'@'127.0.0.1';
-GRANT SELECT, INSERT ON `kp_reportes_v16_test`.`asignaciones_log_gestores` TO 'kp_sync_reports_v16'@'127.0.0.1';
+-- Lectura dinámica sobre tablas mensuales de exclusiones (asignaciones_excluidas_<YYYYMM>)
+-- y escritura estricta únicamente en NUEVO_GESTOR / log dentro de kp_reportes_v16_test
+GRANT SELECT ON `kp_reportes_v16_test`.* TO 'kp_sync_reports_v16'@'127.0.0.1';
+GRANT UPDATE (NUEVO_GESTOR) ON `kp_reportes_v16_test`.`asignaciones` TO 'kp_sync_reports_v16'@'127.0.0.1';
+GRANT INSERT ON `kp_reportes_v16_test`.`asignaciones_log_gestores` TO 'kp_sync_reports_v16'@'127.0.0.1';
 GRANT CREATE TEMPORARY TABLES ON `kp_reportes_v16_test`.* TO 'kp_sync_reports_v16'@'127.0.0.1';
-GRANT EXECUTE ON PROCEDURE `kp_reportes_v16_test`.`sp_refresh_nuevo_gestor_incremental_202612` TO 'kp_sync_reports_v16'@'127.0.0.1';
-GRANT EXECUTE ON PROCEDURE `kp_reportes_v16_test`.`sp_refresh_nuevo_gestor_202612` TO 'kp_sync_reports_v16'@'127.0.0.1';
+GRANT EXECUTE ON PROCEDURE `kp_reportes_v16_test`.`sp_refresh_nuevo_gestor_incremental` TO 'kp_sync_reports_v16'@'127.0.0.1';
+GRANT EXECUTE ON PROCEDURE `kp_reportes_v16_test`.`sp_refresh_nuevo_gestor` TO 'kp_sync_reports_v16'@'127.0.0.1';
 
-GRANT SELECT, UPDATE ON `kp_reportes_v16_test`.`asignaciones` TO 'kp_sync_reports_v16'@'localhost';
-GRANT SELECT ON `kp_reportes_v16_test`.`asignaciones_excluidas_202612` TO 'kp_sync_reports_v16'@'localhost';
-GRANT SELECT, INSERT ON `kp_reportes_v16_test`.`asignaciones_log_gestores` TO 'kp_sync_reports_v16'@'localhost';
+GRANT SELECT ON `kp_reportes_v16_test`.* TO 'kp_sync_reports_v16'@'localhost';
+GRANT UPDATE (NUEVO_GESTOR) ON `kp_reportes_v16_test`.`asignaciones` TO 'kp_sync_reports_v16'@'localhost';
+GRANT INSERT ON `kp_reportes_v16_test`.`asignaciones_log_gestores` TO 'kp_sync_reports_v16'@'localhost';
 GRANT CREATE TEMPORARY TABLES ON `kp_reportes_v16_test`.* TO 'kp_sync_reports_v16'@'localhost';
-GRANT EXECUTE ON PROCEDURE `kp_reportes_v16_test`.`sp_refresh_nuevo_gestor_incremental_202612` TO 'kp_sync_reports_v16'@'localhost';
-GRANT EXECUTE ON PROCEDURE `kp_reportes_v16_test`.`sp_refresh_nuevo_gestor_202612` TO 'kp_sync_reports_v16'@'localhost';
+GRANT EXECUTE ON PROCEDURE `kp_reportes_v16_test`.`sp_refresh_nuevo_gestor_incremental` TO 'kp_sync_reports_v16'@'localhost';
+GRANT EXECUTE ON PROCEDURE `kp_reportes_v16_test`.`sp_refresh_nuevo_gestor` TO 'kp_sync_reports_v16'@'localhost';
 
 FLUSH PRIVILEGES;
 

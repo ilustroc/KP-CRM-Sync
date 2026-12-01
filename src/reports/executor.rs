@@ -1,4 +1,4 @@
-use crate::error::{ReportError, Result};
+use crate::error::{DatabaseError, ReportError, Result};
 use crate::reports::incremental::{
     AffectedClientGroup, IncrementalReportResolver, IncrementalReportSummary,
 };
@@ -11,8 +11,52 @@ use uuid::Uuid;
 pub struct ReportExecutor;
 
 impl ReportExecutor {
+    /// Verifica si el periodo activo está publicado en `asignaciones` y cuenta con
+    /// su tabla dinámica de exclusiones `asignaciones_excluidas_<YYYYMM>`.
+    pub async fn is_current_period_published(
+        pool: &MySqlPool,
+        reports_db: &str,
+        active_period: u32,
+    ) -> Result<bool> {
+        if !PeriodManager::is_valid_yyyymm(active_period) {
+            return Ok(false);
+        }
+        let excluidas_table = PeriodManager::exclusions_table_name(active_period);
+        let has_excluidas: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND ENGINE = 'InnoDB' LIMIT 1",
+        )
+        .bind(reports_db)
+        .bind(&excluidas_table)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("information_schema.TABLES({reports_db}.{excluidas_table})"),
+            source: e,
+        })?;
+        if has_excluidas.is_none() {
+            return Ok(false);
+        }
+
+        let sql_asig = format!(
+            "SELECT 1 FROM `{}`.`asignaciones` WHERE PERIODO = ? LIMIT 1",
+            reports_db
+        );
+        let has_asig: Option<i32> = sqlx::query_scalar(&sql_asig)
+            .bind(active_period)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: format!("{reports_db}.asignaciones"),
+                source: e,
+            })?;
+
+        Ok(has_asig.is_some())
+    }
+
     /// Ejecuta el refresco incremental de NUEVO_GESTOR para un conjunto acotado de grupos
-    /// `DOCUMENTO + ENTIDAD + COSECHA` mediante `sp_refresh_nuevo_gestor_incremental_202612`.
+    /// `DOCUMENTO + ENTIDAD + COSECHA` mediante `sp_refresh_nuevo_gestor_incremental`
+    /// validando el periodo vigente en `America/Lima`.
     pub async fn refresh_nuevo_gestor_incremental(
         pool: &MySqlPool,
         reports_db: &str,
@@ -22,19 +66,57 @@ impl ReportExecutor {
         execution_run_id: &str,
         groups: &[AffectedClientGroup],
     ) -> Result<IncrementalReportSummary> {
-        if !PeriodManager::is_period_enabled(periodo, enabled_periods) {
+        Self::refresh_nuevo_gestor_incremental_with_active_period(
+            pool,
+            reports_db,
+            periodo,
+            enabled_periods,
+            apply,
+            execution_run_id,
+            groups,
+            PeriodManager::current_period_lima(),
+        )
+        .await
+    }
+
+    /// Variante explícita con `active_period_lima` inyectable para validar transiciones de mes
+    /// (por ejemplo `202612 -> 202701`) de forma determinista en pruebas.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn refresh_nuevo_gestor_incremental_with_active_period(
+        pool: &MySqlPool,
+        reports_db: &str,
+        periodo: u32,
+        enabled_periods: &[u32],
+        apply: bool,
+        execution_run_id: &str,
+        groups: &[AffectedClientGroup],
+        active_period_lima: u32,
+    ) -> Result<IncrementalReportSummary> {
+        if !PeriodManager::is_valid_yyyymm(periodo) {
+            return Err(ReportError::UnauthorizedPeriod(periodo).into());
+        }
+        if PeriodManager::is_historical(periodo, active_period_lima) {
+            return Err(ReportError::HistoricalPeriodBlocked {
+                period: periodo,
+                current_period: active_period_lima,
+            }
+            .into());
+        }
+        if periodo != active_period_lima
+            || !PeriodManager::is_period_enabled(periodo, enabled_periods)
+        {
             return Err(ReportError::UnauthorizedPeriod(periodo).into());
         }
 
         let apply_param: i32 = if apply { 1 } else { 0 };
         let groups_json =
             serde_json::to_string(groups).map_err(|e| ReportError::ProcedureExecutionFailed {
-                procedure: format!("{}.sp_refresh_nuevo_gestor_incremental_202612", reports_db),
+                procedure: format!("{}.sp_refresh_nuevo_gestor_incremental", reports_db),
                 source: sqlx::Error::Protocol(format!("JSON serialize failed: {e}")),
             })?;
 
         let call_sql = format!(
-            "CALL `{}`.`sp_refresh_nuevo_gestor_incremental_202612`(?, ?, ?, ?)",
+            "CALL `{}`.`sp_refresh_nuevo_gestor_incremental`(?, ?, ?, ?)",
             reports_db
         );
 
@@ -43,7 +125,7 @@ impl ReportExecutor {
             periodo = periodo,
             apply = apply,
             grupos = groups.len(),
-            "Ejecutando sp_refresh_nuevo_gestor_incremental_202612..."
+            "Ejecutando sp_refresh_nuevo_gestor_incremental..."
         );
 
         let rows = sqlx::query(&call_sql)
@@ -54,7 +136,7 @@ impl ReportExecutor {
             .fetch_all(pool)
             .await
             .map_err(|e| ReportError::ProcedureExecutionFailed {
-                procedure: format!("{}.sp_refresh_nuevo_gestor_incremental_202612", reports_db),
+                procedure: format!("{}.sp_refresh_nuevo_gestor_incremental", reports_db),
                 source: e,
             })?;
 
@@ -66,7 +148,7 @@ impl ReportExecutor {
                     .any(|c| c.name().eq_ignore_ascii_case("PERIODO"))
             })
             .ok_or_else(|| ReportError::ProcedureExecutionFailed {
-                procedure: format!("{}.sp_refresh_nuevo_gestor_incremental_202612", reports_db),
+                procedure: format!("{}.sp_refresh_nuevo_gestor_incremental", reports_db),
                 source: sqlx::Error::RowNotFound,
             })?;
 
@@ -121,14 +203,14 @@ impl ReportExecutor {
             excepciones = summary.excepciones,
             actualizados = summary.actualizados,
             resultado = %summary.resultado,
-            "sp_refresh_nuevo_gestor_incremental_202612 completado"
+            "sp_refresh_nuevo_gestor_incremental completado"
         );
 
         Ok(summary)
     }
 
     /// Resuelve cambios desde `crm_sync_cambios` para `run_ids` dados y ejecuta
-    /// `sp_refresh_nuevo_gestor_incremental_202612` sin consultar la cartera completa.
+    /// `sp_refresh_nuevo_gestor_incremental` sin consultar la cartera completa.
     #[allow(clippy::too_many_arguments)]
     pub async fn refresh_incremental_for_run_ids(
         pool: &MySqlPool,
@@ -140,6 +222,32 @@ impl ReportExecutor {
         apply: bool,
         run_ids: &[String],
     ) -> Result<IncrementalReportSummary> {
+        Self::refresh_incremental_for_run_ids_with_active_period(
+            pool,
+            target_schema,
+            control_db,
+            reports_db,
+            periodo,
+            enabled_periods,
+            apply,
+            run_ids,
+            PeriodManager::current_period_lima(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn refresh_incremental_for_run_ids_with_active_period(
+        pool: &MySqlPool,
+        target_schema: &str,
+        control_db: &str,
+        reports_db: &str,
+        periodo: u32,
+        enabled_periods: &[u32],
+        apply: bool,
+        run_ids: &[String],
+        active_period_lima: u32,
+    ) -> Result<IncrementalReportSummary> {
         let groups = IncrementalReportResolver::resolve_affected_groups_for_runs(
             pool,
             control_db,
@@ -148,7 +256,7 @@ impl ReportExecutor {
         )
         .await?;
         let exec_id = Uuid::new_v4().to_string();
-        Self::refresh_nuevo_gestor_incremental(
+        Self::refresh_nuevo_gestor_incremental_with_active_period(
             pool,
             reports_db,
             periodo,
@@ -156,12 +264,13 @@ impl ReportExecutor {
             apply,
             &exec_id,
             &groups,
+            active_period_lima,
         )
         .await
     }
 
     /// Procesa las tareas pendientes de `crm_sync_reportes_pendientes` de manera incremental,
-    /// coalesciendo tareas por periodo, recuperando huérfanas `in_progress` y manteniendo idempotencia.
+    /// determinando el periodo activo según `America/Lima`.
     #[allow(clippy::too_many_arguments)]
     pub async fn process_pending_reports_incremental(
         pool: &MySqlPool,
@@ -172,19 +281,39 @@ impl ReportExecutor {
         execute_reports: bool,
         apply: bool,
     ) -> Result<usize> {
-        let pending = ReportQueue::fetch_pending_incremental(
+        Self::process_pending_reports_incremental_with_active_period(
             pool,
+            target_schema,
             control_db,
-            5000,
-            apply && execute_reports,
+            reports_db,
+            enabled_periods,
+            execute_reports,
+            apply,
+            PeriodManager::current_period_lima(),
         )
-        .await?;
-        if pending.is_empty() {
-            tracing::debug!("No hay reportes incrementales pendientes en la cola");
-            return Ok(0);
-        }
+        .await
+    }
 
+    /// Procesa tareas pendientes usando un `active_period_lima` explícito:
+    /// - Si el periodo actual aún no está publicado (`asignaciones` o `asignaciones_excluidas_<YYYYMM>` ausentes),
+    ///   preserva toda la cola sin recuperar ni modificar otros periodos.
+    /// - Impide modificar periodos históricos (`periodo < active_period_lima`).
+    /// - Si existen excepciones, aplica los cambios válidos y persiste las excepciones en `deferred`
+    ///   para revisión y reintento continuo sin perder tareas.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn process_pending_reports_incremental_with_active_period(
+        pool: &MySqlPool,
+        target_schema: &str,
+        control_db: &str,
+        reports_db: &str,
+        enabled_periods: &[u32],
+        execute_reports: bool,
+        apply: bool,
+        active_period_lima: u32,
+    ) -> Result<usize> {
         if !execute_reports {
+            let pending =
+                ReportQueue::fetch_pending_incremental(pool, control_db, 5000, false).await?;
             tracing::info!(
                 total = pending.len(),
                 "Ejecución de reportes deshabilitada (KP_SYNC_EXECUTE_REPORTS=false). Tareas preservadas."
@@ -192,22 +321,67 @@ impl ReportExecutor {
             return Ok(0);
         }
 
+        // Si el periodo activo aún no está publicado, preservar la cola intacta sin tocar otros periodos
+        if !Self::is_current_period_published(pool, reports_db, active_period_lima).await? {
+            tracing::warn!(
+                periodo = active_period_lima,
+                reports_db = reports_db,
+                "Periodo actual aún no está publicado o falta su tabla de exclusiones; cola preservada sin modificar otros periodos"
+            );
+            return Ok(0);
+        }
+
+        let pending = ReportQueue::fetch_pending_incremental(pool, control_db, 5000, apply).await?;
+        if pending.is_empty() {
+            tracing::debug!("No hay reportes incrementales pendientes en la cola");
+            return Ok(0);
+        }
+
         let mut by_period: BTreeMap<u32, Vec<crate::reports::queue::PendingReportItem>> =
             BTreeMap::new();
+        let mut historical_ids = Vec::new();
         let mut unauthorized_ids = Vec::new();
         for item in pending {
-            if !PeriodManager::is_period_enabled(item.periodo, enabled_periods) {
+            if PeriodManager::is_historical(item.periodo, active_period_lima) {
+                tracing::warn!(
+                    task_id = item.id,
+                    periodo = item.periodo,
+                    active_period = active_period_lima,
+                    "Periodo histórico bloqueado: se omite modificación sobre asignaciones"
+                );
+                historical_ids.push(item.id);
+                continue;
+            }
+            if item.periodo != active_period_lima
+                || !PeriodManager::is_period_enabled(item.periodo, enabled_periods)
+            {
                 unauthorized_ids.push(item.id);
                 continue;
             }
             match item.reporte_codigo.as_str() {
-                "sp_refresh_nuevo_gestor" | "asignaciones" => {
+                "sp_refresh_nuevo_gestor"
+                | "sp_refresh_nuevo_gestor_incremental"
+                | "asignaciones" => {
                     by_period.entry(item.periodo).or_default().push(item);
                 }
                 other => {
                     tracing::warn!(codigo = other, "Reporte no implementado todavía, omitiendo");
                 }
             }
+        }
+
+        if apply && !historical_ids.is_empty() {
+            ReportQueue::mark_batch_status(
+                pool,
+                control_db,
+                &historical_ids,
+                "period_not_enabled",
+                Some(&format!(
+                    "Periodo histórico bloqueado (periodo vigente en America/Lima: {})",
+                    active_period_lima
+                )),
+            )
+            .await?;
         }
 
         if apply && !unauthorized_ids.is_empty() {
@@ -230,7 +404,7 @@ impl ReportExecutor {
                 ReportQueue::mark_batch_status(pool, control_db, &ids, "in_progress", None).await?;
             }
 
-            match Self::refresh_incremental_for_run_ids(
+            match Self::refresh_incremental_for_run_ids_with_active_period(
                 pool,
                 target_schema,
                 control_db,
@@ -239,15 +413,45 @@ impl ReportExecutor {
                 enabled_periods,
                 apply,
                 &run_ids,
+                active_period_lima,
             )
             .await
             {
-                Ok(_) => {
-                    if apply {
-                        ReportQueue::mark_batch_status(pool, control_db, &ids, "completed", None)
+                Ok(summary) => {
+                    if summary.excepciones > 0 {
+                        if apply {
+                            let msg = format!(
+                                "Aplicados {} cambios válidos con {} excepciones pendientes de revisión",
+                                summary.actualizados, summary.excepciones
+                            );
+                            let metadata = serde_json::json!({
+                                "estado_revision": "pendiente_revision",
+                                "execution_id": summary.execution_id,
+                                "periodo": summary.periodo,
+                                "actualizados": summary.actualizados,
+                                "excepciones_count": summary.excepciones,
+                                "excepciones": summary.excepciones_json,
+                            });
+                            ReportQueue::mark_batch_deferred_with_exceptions(
+                                pool, control_db, &ids, &msg, &metadata,
+                            )
                             .await?;
+                        } else {
+                            completed_count += ids.len();
+                        }
+                    } else {
+                        if apply {
+                            ReportQueue::mark_batch_status(
+                                pool,
+                                control_db,
+                                &ids,
+                                "completed",
+                                None,
+                            )
+                            .await?;
+                        }
+                        completed_count += ids.len();
                     }
-                    completed_count += ids.len();
                 }
                 Err(e) => {
                     tracing::error!(
@@ -274,7 +478,7 @@ impl ReportExecutor {
         Ok(completed_count)
     }
 
-    /// Ejecuta el refresco de gestores para el reporte prioritario
+    /// Ejecuta el refresco completo de gestores `sp_refresh_nuevo_gestor` (ruta legacy / Full).
     pub async fn refresh_nuevo_gestor(
         pool: &MySqlPool,
         reports_db: &str,
@@ -282,7 +486,17 @@ impl ReportExecutor {
         enabled_periods: &[u32],
         apply: bool,
     ) -> Result<u64> {
-        // Validación obligatoria contra periodos habilitados (desacoplado de hardcode)
+        let active_period_lima = PeriodManager::current_period_lima();
+        if !PeriodManager::is_valid_yyyymm(periodo) {
+            return Err(ReportError::UnauthorizedPeriod(periodo).into());
+        }
+        if PeriodManager::is_historical(periodo, active_period_lima) {
+            return Err(ReportError::HistoricalPeriodBlocked {
+                period: periodo,
+                current_period: active_period_lima,
+            }
+            .into());
+        }
         if !PeriodManager::is_period_enabled(periodo, enabled_periods) {
             return Err(ReportError::UnauthorizedPeriod(periodo).into());
         }
@@ -349,9 +563,7 @@ impl ReportExecutor {
         Ok(affected)
     }
 
-    /// Procesa las tareas pendientes en la cola persistente de reportes.
-    /// Si `execute_reports` es false, preserva las tareas en estado 'deferred' para ser procesadas
-    /// por el cron /usr/local/sbin/kp-refresh-reportes sin interferencias.
+    /// Procesa las tareas pendientes en la cola persistente de reportes (ruta legacy / Full).
     pub async fn process_pending_reports(
         pool: &MySqlPool,
         control_db: &str,
@@ -374,6 +586,7 @@ impl ReportExecutor {
             return Ok(0);
         }
 
+        let active_period_lima = PeriodManager::current_period_lima();
         tracing::info!(
             total = pending.len(),
             "Procesando tareas pendientes en cola de reportes..."
@@ -382,10 +595,13 @@ impl ReportExecutor {
         let mut completed = 0;
 
         for item in pending {
-            if !PeriodManager::is_period_enabled(item.periodo, enabled_periods) {
+            if PeriodManager::is_historical(item.periodo, active_period_lima)
+                || !PeriodManager::is_period_enabled(item.periodo, enabled_periods)
+            {
                 tracing::warn!(
                     periodo = item.periodo,
-                    "Periodo no habilitado para actualización, conservando reporte como pendiente"
+                    active_period = active_period_lima,
+                    "Periodo histórico o no habilitado para actualización, omitiendo modificación"
                 );
                 if apply {
                     let _ = ReportQueue::update_status(
@@ -393,7 +609,7 @@ impl ReportExecutor {
                         control_db,
                         item.id,
                         "period_not_enabled",
-                        Some("Periodo no habilitado en configuración"),
+                        Some("Periodo histórico o no habilitado en configuración"),
                     )
                     .await;
                 }

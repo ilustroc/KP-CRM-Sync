@@ -50,8 +50,8 @@ SOURCE sql/pilot/04_pilot_v3_integrity_and_contract_migration.sql;
 SOURCE sql/pilot_v16/01_pilot_v16_target_schema.sql;
 SOURCE sql/pilot_v16/02_pilot_v16_control_schema.sql;
 SOURCE sql/reports_v16/01_lab_reports_schema.sql;
-SOURCE sql/reports_v16/02_sp_refresh_nuevo_gestor_202612_lab.sql;
-SOURCE sql/reports_v16/03_sp_refresh_nuevo_gestor_incremental_202612.sql;
+SOURCE sql/reports_v16/02_sp_refresh_nuevo_gestor_lab.sql;
+SOURCE sql/reports_v16/03_sp_refresh_nuevo_gestor_incremental.sql;
 SOURCE sql/reports_v16/04_lab_reports_grants.sql;
 SOURCE docker/target-init/04_grants.sql;
 SQL

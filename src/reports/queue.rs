@@ -158,8 +158,10 @@ impl ReportQueue {
             .rows_affected())
     }
 
-    /// Recupera tareas pendientes o fallidas.
+    /// Recupera tareas pendientes, fallidas o diferidas con excepciones pendientes de revisión.
     /// Solo recupera tareas huérfanas en 'in_progress' cuando `recover_stale` es true (`--apply`).
+    /// Las tareas en estado 'deferred' permanecen elegibles sin agotarse por `intentos < 5`
+    /// para no perder revisiones pendientes ante reintentos periódicos.
     pub async fn fetch_pending_incremental(
         pool: &MySqlPool,
         control_db: &str,
@@ -169,7 +171,85 @@ impl ReportQueue {
         if recover_stale {
             let _ = Self::recover_stale_in_progress(pool, control_db).await?;
         }
-        Self::fetch_pending(pool, control_db, limit).await
+        let select_sql = format!(
+            "SELECT id, run_id, reporte_codigo, periodo, estado, intentos \
+             FROM `{}`.`crm_sync_reportes_pendientes` \
+             WHERE (estado IN ('pending', 'failed') AND intentos < 5) \
+                OR estado = 'deferred' \
+             ORDER BY id ASC \
+             LIMIT ?",
+            control_db
+        );
+
+        let rows = sqlx::query(&select_sql)
+            .bind(limit as u32)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: format!("{}.crm_sync_reportes_pendientes", control_db),
+                source: e,
+            })?;
+
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: u64 = row.try_get("id").unwrap_or(0);
+            let run_id: String = row.try_get("run_id").unwrap_or_default();
+            let reporte_codigo: String = row.try_get("reporte_codigo").unwrap_or_default();
+            let periodo: u32 = row.try_get("periodo").unwrap_or(0);
+            let estado: String = row.try_get("estado").unwrap_or_default();
+            let intentos: u32 = row.try_get("intentos").unwrap_or(0);
+
+            items.push(PendingReportItem {
+                id,
+                run_id,
+                reporte_codigo,
+                periodo,
+                estado,
+                intentos,
+            });
+        }
+
+        Ok(items)
+    }
+
+    /// Marca un lote como 'deferred' persistiendo en `metadatos_alcance` las excepciones
+    /// detectadas tras aplicar los cambios válidos, preservando las tareas para revisión y reintento.
+    pub async fn mark_batch_deferred_with_exceptions(
+        pool: &MySqlPool,
+        control_db: &str,
+        ids: &[u64],
+        error_msg: &str,
+        exceptions_metadata: &Value,
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        for chunk in ids.chunks(200) {
+            let ph = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "UPDATE `{}`.`crm_sync_reportes_pendientes` \
+                 SET estado = 'deferred', \
+                     intentos = intentos + 1, \
+                     ultimo_error = ?, \
+                     metadatos_alcance = ?, \
+                     completed_at_utc = NULL, \
+                     updated_at_utc = UTC_TIMESTAMP(6) \
+                 WHERE id IN ({})",
+                control_db, ph
+            );
+
+            let mut q = sqlx::query(&sql).bind(error_msg).bind(exceptions_metadata);
+            for id in chunk {
+                q = q.bind(*id);
+            }
+            q.execute(pool)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("{}.crm_sync_reportes_pendientes", control_db),
+                    source: e,
+                })?;
+        }
+        Ok(())
     }
 
     /// Actualiza en bloque el estado de múltiples tareas coalescidas

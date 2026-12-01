@@ -45,11 +45,16 @@ chmod 755 /usr/local/bin/kp-crm-sync
 Crear el archivo `/etc/kp-crm-sync/kp-crm-sync.env`:
 
 ```ini
+KP_SYNC_PROTOCOL=v3
 KP_SYNC_ENVIRONMENT=production
 KP_SYNC_ALLOW_APPLY=true
 RUST_LOG=info
 KP_SYNC_LOG_FORMAT=text
-KP_SYNC_PERIODO_ACTIVO=202611
+# Periodo activo calculado automáticamente en America/Lima (UTC-5), sin fecha fija
+# KP_SYNC_PERIODO_ACTIVO=
+# KP_SYNC_ENABLED_PERIODS=
+KP_SYNC_REPORT_MODE=incremental
+KP_SYNC_EXECUTE_REPORTS=true
 
 # Conexión origen a través del túnel SSH local
 KP_SYNC_SOURCE_URL=mysql://u480021566_sync_user:PASSWORD_HOSTINGER@127.0.0.1:13306/u480021566_kpinvest_bd
@@ -116,25 +121,30 @@ cp deploy/systemd/kp-crm-sync-v3.timer /etc/systemd/system/
 systemctl daemon-reload
 ```
 
-## 8. Transición y Activación del Temporizador Cada 15 Minutos
+## 8. Transición, Temporizador Cada 5 Minutos (sin Solapamiento) y Rollback a Python
 
-Para garantizar que el sincronizador Python y Rust no compitan por la réplica:
+El servicio [`deploy/systemd/kp-crm-sync-v3.service`](../deploy/systemd/kp-crm-sync-v3.service) (`Type=oneshot` + `flock -E 0 -n /run/kp-crm-sync/kp-crm-sync-v3.lock` + `DistributedSyncLock`) y el temporizador [`deploy/systemd/kp-crm-sync-v3.timer`](../deploy/systemd/kp-crm-sync-v3.timer) (`OnCalendar=*:0/5`) ejecutan la sincronización CDC-16 y los reportes incrementales cada **5 minutos** garantizando ausencia total de solapamiento.
+
+Para garantizar que el sincronizador Python V2.1 y Rust V3 no compitan por la réplica, manteniendo Python V2.1 instalado y disponible para rollback inmediato:
 
 ```bash
-# 1. Desactivar temporizador Python anterior
+# 1. Pausar temporizador Python V2.1 (sin desinstalarlo, conservando rollback)
 systemctl stop kp-crm-sync.timer
 systemctl disable kp-crm-sync.timer
 
 # 2. Ejecutar una primera pasada manual con --apply
-sudo -u kp-sync /usr/local/bin/kp-crm-sync sync --apply
+sudo -u kp-sync /usr/local/bin/kp-crm-sync sync --apply --run-reports
 
-# 3. Habilitar y arrancar el temporizador Rust V3
+# 3. Habilitar y arrancar el temporizador Rust V3 cada 5 minutos
 systemctl enable kp-crm-sync-v3.timer
 systemctl start kp-crm-sync-v3.timer
 
 # 4. Verificar estado del temporizador
 systemctl list-timers --all | grep kp-crm-sync
 systemctl status kp-crm-sync-v3.timer
+
+# Rollback inmediato a Python V2.1 en caso necesario:
+# bash deploy/scripts/rollback-to-python.sh
 ```
 
 ## 9. Entorno Piloto Candidato CDC-16 (`kp_crm_replica_v16_test`)
@@ -155,8 +165,8 @@ Para probar la actualización incremental de `NUEVO_GESTOR` en el entorno piloto
 
 1. Cargar únicamente el esquema y procedimientos sintéticos de reportes piloto:
    - [`sql/reports_v16/01_lab_reports_schema.sql`](../sql/reports_v16/01_lab_reports_schema.sql) (`kp_reportes_v16_test`)
-   - [`sql/reports_v16/02_sp_refresh_nuevo_gestor_202612_lab.sql`](../sql/reports_v16/02_sp_refresh_nuevo_gestor_202612_lab.sql)
-   - [`sql/reports_v16/03_sp_refresh_nuevo_gestor_incremental_202612.sql`](../sql/reports_v16/03_sp_refresh_nuevo_gestor_incremental_202612.sql)
+   - [`sql/reports_v16/02_sp_refresh_nuevo_gestor_lab.sql`](../sql/reports_v16/02_sp_refresh_nuevo_gestor_lab.sql) (`sp_refresh_nuevo_gestor`)
+   - [`sql/reports_v16/03_sp_refresh_nuevo_gestor_incremental.sql`](../sql/reports_v16/03_sp_refresh_nuevo_gestor_incremental.sql) (`sp_refresh_nuevo_gestor_incremental`)
 2. Generar una contraseña aleatoria robusta y provisionar el usuario acotado exclusivamente a `127.0.0.1` y `localhost` usando [`sql/reports_v16/05_vps_reports_grants.sql`](../sql/reports_v16/05_vps_reports_grants.sql) (**no** ejecutar `04_lab_reports_grants.sql` en el VPS):
 
 ```bash
@@ -183,15 +193,15 @@ KP_SYNC_ALLOW_APPLY=false
 KP_SYNC_EXECUTE_REPORTS=false
 ```
 
-5. Ejecutar primero simulación (sin modificar cola ni recuperar huérfanas) y habilitar aplicación solo de forma puntual y explícita para el subcomando `reports --apply`:
+5. Ejecutar primero simulación (sin modificar cola ni recuperar huérfanas) y habilitar aplicación solo de forma puntual y explícita para el subcomando `reports --apply` (el periodo activo se determina automáticamente vía `America/Lima`):
 
 ```bash
 # Simulación de solo lectura sobre la cola
-sudo -u kp-sync /usr/local/bin/kp-crm-sync reports --dry-run --periodo 202612
+sudo -u kp-sync /usr/local/bin/kp-crm-sync reports --dry-run
 
 # Aplicación explícita (requiere esquemas pilot_v16 exactos + ambos flags)
 sudo -u kp-sync KP_SYNC_ALLOW_APPLY=true KP_SYNC_EXECUTE_REPORTS=true \
-  /usr/local/bin/kp-crm-sync reports --apply --periodo 202612
+  /usr/local/bin/kp-crm-sync reports --apply
 ```
 
-Nota: `sync --apply` mantiene los reportes automáticos deshabilitados por defecto (`KP_SYNC_EXECUTE_REPORTS=false`, `--run-reports` apagado). Además, `sp_refresh_nuevo_gestor_incremental_202612` evalúa excepciones únicamente sobre el subconjunto de grupos afectados; véase [`docs/reports-incremental-architecture.md`](reports-incremental-architecture.md).
+Nota: `sync --apply` mantiene los reportes automáticos deshabilitados por defecto (`KP_SYNC_EXECUTE_REPORTS=false`, `--run-reports` apagado). Además, `sp_refresh_nuevo_gestor_incremental` evalúa excepciones únicamente sobre el subconjunto de grupos afectados, aplica los cambios válidos y persiste las excepciones en `crm_sync_reportes_pendientes` (`estado = 'deferred'`) para revisión y reintento; véase [`docs/reports-incremental-architecture.md`](reports-incremental-architecture.md).

@@ -1,7 +1,7 @@
 -- ============================================================================
--- KP CRM Sync V3 - RUST-REPORT-01 Procedimiento Completo de Referencia (Lab)
--- Adaptado estrictamente al esquema sintético kp_reportes_v16_test / kp_crm_replica_v16_test
--- Preservando al 100% las reglas funcionales de sp_refresh_nuevo_gestor_202612
+-- KP CRM Sync V3 - RUST-REPORT-03 Procedimiento Completo de Referencia (Lab)
+-- Normalizado con periodo dinámico America/Lima, tabla de exclusiones dinámica,
+-- bloqueo de periodos históricos y aplicación de cambios válidos aunque existan excepciones.
 -- ============================================================================
 
 USE `kp_reportes_v16_test`;
@@ -9,15 +9,18 @@ SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci;
 SET SESSION sql_mode = 'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION';
 
 DROP PROCEDURE IF EXISTS `kp_reportes_v16_test`.`sp_refresh_nuevo_gestor_202612`;
+DROP PROCEDURE IF EXISTS `kp_reportes_v16_test`.`sp_refresh_nuevo_gestor`;
 
 DELIMITER $$
 
-CREATE PROCEDURE `kp_reportes_v16_test`.`sp_refresh_nuevo_gestor_202612`(
+CREATE PROCEDURE `kp_reportes_v16_test`.`sp_refresh_nuevo_gestor`(
     IN p_periodo INT,
     IN p_aplicar TINYINT
 )
 BEGIN
     DECLARE v_lock INT DEFAULT 0;
+    DECLARE v_periodo_actual INT DEFAULT 0;
+    DECLARE v_excluidas_table VARCHAR(64) DEFAULT '';
     DECLARE v_cambios INT DEFAULT 0;
     DECLARE v_excepciones INT DEFAULT 0;
     DECLARE v_actualizados INT DEFAULT 0;
@@ -43,7 +46,26 @@ BEGIN
         RESIGNAL;
     END;
 
-    IF p_periodo IS NULL OR p_periodo <> 202612 THEN
+    SET v_periodo_actual = COALESCE(
+        NULLIF(CAST(@kp_reports_override_periodo_actual AS UNSIGNED), 0),
+        CAST(DATE_FORMAT(DATE_SUB(UTC_TIMESTAMP(), INTERVAL 5 HOUR), '%Y%m') AS UNSIGNED)
+    );
+
+    IF p_periodo IS NULL THEN
+        SET p_periodo = v_periodo_actual;
+    END IF;
+
+    IF p_periodo < 200001 OR p_periodo > 209912 OR (p_periodo MOD 100) < 1 OR (p_periodo MOD 100) > 12 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'Periodo YYYYMM invalido';
+    END IF;
+
+    IF p_periodo < v_periodo_actual THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'Periodo historico bloqueado: no se permiten modificaciones';
+    END IF;
+
+    IF p_periodo <> v_periodo_actual THEN
         SIGNAL SQLSTATE '45000'
         SET MESSAGE_TEXT = 'Periodo no habilitado para esta version';
     END IF;
@@ -59,26 +81,20 @@ BEGIN
         SET MESSAGE_TEXT = 'Existe otro proceso activo';
     END IF;
 
-    IF p_aplicar = 1
-       AND COALESCE(@kp_reports_allow_any_test_month, 0) <> 1
-       AND DATE_FORMAT(DATE_SUB(UTC_TIMESTAMP(), INTERVAL 5 HOUR), '%Y%m') <> '202612' THEN
-        SIGNAL SQLSTATE '45000'
-        SET MESSAGE_TEXT = 'Aplicacion autorizada solo durante diciembre 2026';
-    END IF;
-
+    SET v_excluidas_table = CONCAT('asignaciones_excluidas_', p_periodo);
     IF NOT EXISTS (
         SELECT 1 FROM information_schema.TABLES
-        WHERE TABLE_SCHEMA = 'kp_reportes_v16_test'
-          AND TABLE_NAME = 'asignaciones_excluidas_202612'
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = v_excluidas_table
           AND ENGINE = 'InnoDB'
     ) THEN
         SIGNAL SQLSTATE '45000'
-        SET MESSAGE_TEXT = 'Falta tabla de exclusiones diciembre';
+        SET MESSAGE_TEXT = 'Falta tabla de exclusiones para el periodo activo';
     END IF;
 
     IF NOT EXISTS (SELECT 1 FROM asignaciones WHERE PERIODO = p_periodo LIMIT 1) THEN
         SIGNAL SQLSTATE '45000'
-        SET MESSAGE_TEXT = 'Periodo diciembre no publicado';
+        SET MESSAGE_TEXT = 'Periodo activo no publicado en asignaciones';
     END IF;
 
     SET v_run = UUID();
@@ -195,11 +211,18 @@ BEGIN
     CREATE TEMPORARY TABLE ng_reporte ENGINE=InnoDB AS
     SELECT ID, DOCUMENTO, ENTIDAD, COSECHA, NUEVO_GESTOR, FLG_CUENTAS, DEUDA_CAPITAL, 'OPERATIVA' AS ubicacion
     FROM asignaciones
-    WHERE PERIODO = p_periodo
-    UNION ALL
-    SELECT ID, DOCUMENTO, ENTIDAD, COSECHA, NUEVO_GESTOR, FLG_CUENTAS, DEUDA_CAPITAL, 'EXCLUIDA'
-    FROM asignaciones_excluidas_202612
     WHERE PERIODO = p_periodo;
+
+    SET @v_full_exc_sql = CONCAT(
+        'INSERT INTO ng_reporte ',
+        'SELECT ID, DOCUMENTO, ENTIDAD, COSECHA, NUEVO_GESTOR, FLG_CUENTAS, DEUDA_CAPITAL, ''EXCLUIDA'' ',
+        'FROM `', REPLACE(DATABASE(), '`', '``'), '`.`', v_excluidas_table, '` ',
+        'WHERE PERIODO = ?'
+    );
+    SET @v_full_exc_periodo = p_periodo;
+    PREPARE ng_full_exc_stmt FROM @v_full_exc_sql;
+    EXECUTE ng_full_exc_stmt USING @v_full_exc_periodo;
+    DEALLOCATE PREPARE ng_full_exc_stmt;
 
     CREATE TEMPORARY TABLE ng_cambios ENGINE=InnoDB AS
     SELECT
@@ -249,74 +272,67 @@ BEGIN
     INTO v_cambios, v_excepciones
     FROM ng_cambios;
 
-    IF p_aplicar = 1 THEN
-        IF v_excepciones > 0 THEN
-            SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'Existen excepciones. Revisar antes de actualizar';
+    IF p_aplicar = 1 AND v_cambios > 0 THEN
+        START TRANSACTION;
+
+        SELECT
+            COUNT(*),
+            COALESCE(SUM(FLG_CUENTAS), 0),
+            COALESCE(SUM(DEUDA_CAPITAL), 0),
+            COALESCE(SUM(ACUM_PAGO), 0)
+        INTO v_clientes_antes, v_cuentas_antes, v_capital_antes, v_pagos_antes
+        FROM asignaciones
+        WHERE PERIODO = p_periodo;
+
+        INSERT INTO asignaciones_log_gestores (
+            run_id, periodo, reporte_id, documento, cosecha,
+            gestor_anterior, gestor_nuevo, fecha_cambio
+        )
+        SELECT
+            v_run, p_periodo, a.ID, a.DOCUMENTO, a.COSECHA,
+            a.NUEVO_GESTOR, c.gestor_nuevo, UTC_TIMESTAMP(6)
+        FROM asignaciones a
+        INNER JOIN ng_cambios c ON c.ID = a.ID
+        WHERE a.PERIODO = p_periodo
+          AND c.accion = 'ACTUALIZAR GESTOR'
+          AND c.ubicacion = 'OPERATIVA'
+          AND a.NUEVO_GESTOR <=> c.gestor_anterior;
+
+        SET v_registrados = ROW_COUNT();
+        IF v_registrados <> v_cambios THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Error de control en auditoria';
         END IF;
 
-        IF v_cambios > 0 THEN
-            START TRANSACTION;
+        UPDATE asignaciones a
+        INNER JOIN ng_cambios c ON c.ID = a.ID
+        SET a.NUEVO_GESTOR = c.gestor_nuevo
+        WHERE a.PERIODO = p_periodo
+          AND c.accion = 'ACTUALIZAR GESTOR'
+          AND c.ubicacion = 'OPERATIVA'
+          AND a.NUEVO_GESTOR <=> c.gestor_anterior;
 
-            SELECT
-                COUNT(*),
-                COALESCE(SUM(FLG_CUENTAS), 0),
-                COALESCE(SUM(DEUDA_CAPITAL), 0),
-                COALESCE(SUM(ACUM_PAGO), 0)
-            INTO v_clientes_antes, v_cuentas_antes, v_capital_antes, v_pagos_antes
-            FROM asignaciones
-            WHERE PERIODO = p_periodo;
-
-            INSERT INTO asignaciones_log_gestores (
-                run_id, periodo, reporte_id, documento, cosecha,
-                gestor_anterior, gestor_nuevo, fecha_cambio
-            )
-            SELECT
-                v_run, p_periodo, a.ID, a.DOCUMENTO, a.COSECHA,
-                a.NUEVO_GESTOR, c.gestor_nuevo, UTC_TIMESTAMP(6)
-            FROM asignaciones a
-            INNER JOIN ng_cambios c ON c.ID = a.ID
-            WHERE a.PERIODO = p_periodo
-              AND c.accion = 'ACTUALIZAR GESTOR'
-              AND c.ubicacion = 'OPERATIVA'
-              AND a.NUEVO_GESTOR <=> c.gestor_anterior;
-
-            SET v_registrados = ROW_COUNT();
-            IF v_registrados <> v_cambios THEN
-                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Error de control en auditoria';
-            END IF;
-
-            UPDATE asignaciones a
-            INNER JOIN ng_cambios c ON c.ID = a.ID
-            SET a.NUEVO_GESTOR = c.gestor_nuevo
-            WHERE a.PERIODO = p_periodo
-              AND c.accion = 'ACTUALIZAR GESTOR'
-              AND c.ubicacion = 'OPERATIVA'
-              AND a.NUEVO_GESTOR <=> c.gestor_anterior;
-
-            SET v_actualizados = ROW_COUNT();
-            IF v_actualizados <> v_cambios THEN
-                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cantidad actualizada incorrecta';
-            END IF;
-
-            SELECT
-                COUNT(*),
-                COALESCE(SUM(FLG_CUENTAS), 0),
-                COALESCE(SUM(DEUDA_CAPITAL), 0),
-                COALESCE(SUM(ACUM_PAGO), 0)
-            INTO v_clientes_despues, v_cuentas_despues, v_capital_despues, v_pagos_despues
-            FROM asignaciones
-            WHERE PERIODO = p_periodo;
-
-            IF v_clientes_antes <> v_clientes_despues
-               OR v_cuentas_antes <> v_cuentas_despues
-               OR v_capital_antes <> v_capital_despues
-               OR v_pagos_antes <> v_pagos_despues THEN
-                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'La cartera no conserva sus totales';
-            END IF;
-
-            COMMIT;
+        SET v_actualizados = ROW_COUNT();
+        IF v_actualizados <> v_cambios THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cantidad actualizada incorrecta';
         END IF;
+
+        SELECT
+            COUNT(*),
+            COALESCE(SUM(FLG_CUENTAS), 0),
+            COALESCE(SUM(DEUDA_CAPITAL), 0),
+            COALESCE(SUM(ACUM_PAGO), 0)
+        INTO v_clientes_despues, v_cuentas_despues, v_capital_despues, v_pagos_despues
+        FROM asignaciones
+        WHERE PERIODO = p_periodo;
+
+        IF v_clientes_antes <> v_clientes_despues
+           OR v_cuentas_antes <> v_cuentas_despues
+           OR v_capital_antes <> v_capital_despues
+           OR v_pagos_antes <> v_pagos_despues THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'La cartera no conserva sus totales';
+        END IF;
+
+        COMMIT;
     END IF;
 
     SELECT
@@ -328,6 +344,7 @@ BEGIN
         v_registrados AS REGISTRADOS,
         v_actualizados AS ACTUALIZADOS,
         CASE
+            WHEN p_aplicar = 1 AND v_excepciones > 0 AND v_actualizados > 0 THEN 'APLICADO CON EXCEPCIONES'
             WHEN v_excepciones > 0 THEN 'REQUIERE REVISION'
             WHEN p_aplicar = 0 THEN 'SIMULACION COMPLETADA'
             ELSE 'ACTUALIZACION COMPLETADA'

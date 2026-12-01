@@ -1,5 +1,5 @@
 -- ============================================================================
--- KP CRM Sync V3 - RUST-REPORT-01 Permisos Acotados y Rollback (Laboratorio)
+-- KP CRM Sync V3 - RUST-REPORT-03 Permisos Acotados y Rollback (Laboratorio)
 -- ============================================================================
 
 CREATE USER IF NOT EXISTS 'kp_sync_reports_v16'@'%' IDENTIFIED BY 'reports_v16_secret_pass';
@@ -10,7 +10,7 @@ GRANT ALL PRIVILEGES ON `kp_reportes_v16_test`.* TO 'kp_sync_target'@'%';
 FLUSH PRIVILEGES;
 
 -- Para rollback completo del laboratorio de reportes v16:
--- DROP PROCEDURE IF EXISTS `kp_reportes_v16_test`.`sp_refresh_nuevo_gestor_incremental_202612`;
--- DROP PROCEDURE IF EXISTS `kp_reportes_v16_test`.`sp_refresh_nuevo_gestor_202612`;
+-- DROP PROCEDURE IF EXISTS `kp_reportes_v16_test`.`sp_refresh_nuevo_gestor_incremental`;
+-- DROP PROCEDURE IF EXISTS `kp_reportes_v16_test`.`sp_refresh_nuevo_gestor`;
 -- DROP DATABASE IF EXISTS `kp_reportes_v16_test`;
 -- DROP USER IF EXISTS 'kp_sync_reports_v16'@'%';

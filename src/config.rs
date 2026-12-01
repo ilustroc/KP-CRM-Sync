@@ -93,18 +93,24 @@ impl AppConfig {
 
         // Periodo activo: se calcula dinámicamente con America/Lima o se toma de variable
         let periodo_activo = match std::env::var("KP_SYNC_PERIODO_ACTIVO") {
-            Ok(val) => val.parse::<u32>().map_err(|e| ConfigError::InvalidValue {
-                key: "KP_SYNC_PERIODO_ACTIVO".into(),
-                message: e.to_string(),
-            })?,
-            Err(_) => PeriodManager::current_period_lima(),
+            Ok(val) if !val.trim().is_empty() => {
+                val.trim()
+                    .parse::<u32>()
+                    .map_err(|e| ConfigError::InvalidValue {
+                        key: "KP_SYNC_PERIODO_ACTIVO".into(),
+                        message: e.to_string(),
+                    })?
+            }
+            _ => PeriodManager::current_period_lima(),
         };
 
-        let enabled_periods_str = get_env_or_default("KP_SYNC_ENABLED_PERIODS", "202611,202612");
-        let enabled_periods: Vec<u32> = enabled_periods_str
-            .split(',')
-            .filter_map(|s| s.trim().parse::<u32>().ok())
-            .collect();
+        let enabled_periods: Vec<u32> = match std::env::var("KP_SYNC_ENABLED_PERIODS") {
+            Ok(val) if !val.trim().is_empty() => val
+                .split(',')
+                .filter_map(|s| s.trim().parse::<u32>().ok())
+                .collect(),
+            _ => vec![periodo_activo],
+        };
 
         let execute_reports = get_env_or_default("KP_SYNC_EXECUTE_REPORTS", "false")
             .parse::<bool>()

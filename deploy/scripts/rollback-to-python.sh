@@ -15,14 +15,15 @@ systemctl stop kp-crm-sync-v3.timer || true
 systemctl stop kp-crm-sync-v3.service || true
 systemctl disable kp-crm-sync-v3.timer || true
 
-# 2. Verificar que no hayan quedado procesos Rust colgados
+# 2. Verificar que no hayan quedado procesos Rust colgados ni lock local
 echo "[2/5] Verificando procesos activos..."
 pkill -f kp-crm-sync || true
+rm -f /run/kp-crm-sync/kp-crm-sync-v3.lock || true
 
 # 3. Limpiar bloqueos de sincronización si quedaron retenidos
 echo "[3/5] Liberando bloqueos residuales en MySQL..."
-mysql -e "DELETE FROM kp_control.crm_sync_locks WHERE lock_name = 'kp_crm_sync_lock';" || true
-mysql -e "SELECT RELEASE_LOCK('kp_crm_sync_lock');" || true
+mysql -e "DELETE FROM kp_control.crm_sync_locks WHERE lock_name IN ('kp_crm_sync_lock', 'kp_sync:u480021566_kpinvest_bd:kp_crm_replica');" || true
+mysql -e "SELECT RELEASE_LOCK('kp_crm_sync_lock'), RELEASE_LOCK('kp_reportes_asignaciones_carga');" || true
 
 # 4. Verificar integridad de réplica y túnel SSH a Hostinger
 echo "[4/5] Verificando túnel SSH a Hostinger..."

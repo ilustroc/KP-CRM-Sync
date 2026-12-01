@@ -704,3 +704,23 @@ fn rust16_report_resolver_rejects_invalid_audit_scope() {
         "INSERT sin alcance_nuevo debe detener el lote"
     );
 }
+
+#[test]
+fn rust16_period_lima_dec_2026_to_jan_2027_and_dynamic_tables() {
+    use chrono::{TimeZone, Utc};
+    use kp_crm_sync::reports::PeriodManager;
+
+    let before_midnight = Utc.with_ymd_and_hms(2027, 1, 1, 4, 59, 59).unwrap();
+    let at_midnight = Utc.with_ymd_and_hms(2027, 1, 1, 5, 0, 0).unwrap();
+
+    assert_eq!(PeriodManager::period_lima_for_utc(before_midnight), 202612);
+    assert_eq!(PeriodManager::period_lima_for_utc(at_midnight), 202701);
+    assert_eq!(
+        PeriodManager::exclusions_table_name(202701),
+        "asignaciones_excluidas_202701"
+    );
+    assert!(PeriodManager::is_historical(202612, 202701));
+    assert!(!PeriodManager::is_historical(202701, 202701));
+    assert!(PeriodManager::is_valid_yyyymm(202701));
+    assert!(!PeriodManager::is_valid_yyyymm(202713));
+}

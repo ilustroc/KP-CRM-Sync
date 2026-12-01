@@ -7,7 +7,7 @@ use kp_crm_sync::config::{AppConfig, CdcProtocol};
 use kp_crm_sync::database::DbPools;
 use kp_crm_sync::domain::manifest::ManifestV3;
 use kp_crm_sync::domain::table::CrmTable;
-use kp_crm_sync::reports::{IncrementalReportResolver, ReportExecutor};
+use kp_crm_sync::reports::{IncrementalReportResolver, PeriodManager, ReportExecutor};
 use kp_crm_sync::sync::SyncEngine;
 use sqlx::{MySqlPool, Row};
 use std::time::Instant;
@@ -24,13 +24,14 @@ fn bench_cfg() -> AppConfig {
     assert_eq!(parsed_src.host_str(), Some("127.0.0.1"));
     assert_eq!(parsed_tgt.host_str(), Some("127.0.0.1"));
 
+    let active_period = PeriodManager::current_period_lima();
     AppConfig {
         protocol: CdcProtocol::V3,
         environment: "local".into(),
         allow_apply: true,
         log_format: "text".into(),
-        periodo_activo: 202612,
-        enabled_periods: vec![202611, 202612],
+        periodo_activo: active_period,
+        enabled_periods: vec![active_period],
         execute_reports: false,
         source_url,
         source_max_connections: 5,
@@ -122,9 +123,19 @@ async fn isolated_reports_incremental_benchmark() {
             .await
             .unwrap();
     }
+    let excluidas_tbl = PeriodManager::exclusions_table_name(cfg.periodo_activo);
+    if excluidas_tbl != "asignaciones_excluidas_202612" {
+        sqlx::query(&format!(
+            "CREATE TABLE IF NOT EXISTS `{}`.`{}` LIKE `{}`.asignaciones_excluidas_202612",
+            cfg.reports_db, excluidas_tbl, cfg.reports_db
+        ))
+        .execute(&pools.target)
+        .await
+        .unwrap();
+    }
     for rt in [
         "asignaciones",
-        "asignaciones_excluidas_202612",
+        excluidas_tbl.as_str(),
         "asignaciones_log_gestores",
     ] {
         sqlx::query(&format!("DELETE FROM `{}`.`{}`", cfg.reports_db, rt))
@@ -176,10 +187,11 @@ async fn isolated_reports_incremental_benchmark() {
                 format!("({id},{id},'DOC{id:06}','OP{id:06}',1,'Gestor Base','2026-12-01 08:00:00','aprobada','carga_masiva')")
             })
             .collect();
+        let active_period = cfg.periodo_activo;
         let asig_vals: Vec<String> = (1..=count)
             .map(|i| {
                 let id = base + i;
-                format!("({id},202612,'DOC{id:06}','BCP','2026-01','Gestor Base','Gestor Base',1,100.00,10.00)")
+                format!("({id},{active_period},'DOC{id:06}','BCP','2026-01','Gestor Base','Gestor Base',1,100.00,10.00)")
             })
             .collect();
 
@@ -285,16 +297,17 @@ async fn isolated_reports_incremental_benchmark() {
     assert!(processed >= 1);
 
     let updated_cnt: i64 = sqlx::query(&format!(
-        "SELECT COUNT(*) FROM `{}`.asignaciones WHERE PERIODO = 202612 AND NUEVO_GESTOR = 'Gestor Nuevo'",
+        "SELECT COUNT(*) FROM `{}`.asignaciones WHERE PERIODO = ? AND NUEVO_GESTOR = 'Gestor Nuevo'",
         cfg.reports_db
     ))
+    .bind(cfg.periodo_activo)
     .fetch_one(&pools.target)
     .await
     .unwrap()
     .get(0);
     assert_eq!(updated_cnt, k as i64);
 
-    // Medir Handler_read_rnd_next real de sp_refresh_nuevo_gestor_incremental_202612 en una sola sesión
+    // Medir Handler_read_rnd_next real de sp_refresh_nuevo_gestor_incremental en una sola sesión
     sqlx::query(&format!(
         "UPDATE `{}`.asignaciones SET NUEVO_GESTOR = 'Gestor Base' WHERE ID <= {k}",
         cfg.reports_db
@@ -313,9 +326,10 @@ async fn isolated_reports_incremental_benchmark() {
         .unwrap();
     let groups_json = serde_json::to_string(&groups).unwrap();
     sqlx::query(&format!(
-        "CALL `{}`.sp_refresh_nuevo_gestor_incremental_202612(202612, 1, '22222222-2222-2222-2222-222222222222', ?)",
+        "CALL `{}`.sp_refresh_nuevo_gestor_incremental(?, 1, '22222222-2222-2222-2222-222222222222', ?)",
         cfg.reports_db
     ))
+    .bind(cfg.periodo_activo)
     .bind(&groups_json)
     .fetch_all(&mut *sess)
     .await
@@ -331,7 +345,7 @@ async fn isolated_reports_incremental_benchmark() {
     let inc_rnd_next = rnd_after - rnd_before;
     drop(sess);
 
-    // Restaurar y medir SP completo de referencia sp_refresh_nuevo_gestor_202612 sobre la misma cartera de 10,000 clientes
+    // Restaurar y medir SP completo de referencia sp_refresh_nuevo_gestor sobre la misma cartera de 10,000 clientes
     sqlx::query(&format!(
         "UPDATE `{}`.asignaciones SET NUEVO_GESTOR = 'Gestor Base' WHERE ID <= {k}",
         cfg.reports_db
@@ -341,9 +355,10 @@ async fn isolated_reports_incremental_benchmark() {
     .unwrap();
     let t_full = Instant::now();
     sqlx::query(&format!(
-        "CALL `{}`.sp_refresh_nuevo_gestor_202612(202612, 1)",
+        "CALL `{}`.sp_refresh_nuevo_gestor(?, 1)",
         cfg.reports_db
     ))
+    .bind(cfg.periodo_activo)
     .fetch_all(&pools.target)
     .await
     .unwrap();
