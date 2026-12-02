@@ -27,12 +27,28 @@ pub fn new_stage_metrics() -> SharedMetrics {
             "remote_ack",
             "local_ack_resolution",
             "source_snapshot",
+            "snapshot_scheduled_keys",
+            "snapshot_queried_keys",
+            "snapshot_confirmed_absences",
+            "snapshot_expanded_dependencies",
+            "snapshot_retries",
             "control",
         ]
         .into_iter()
         .map(|s| (s.to_string(), StageMetric::default()))
         .collect(),
     ))
+}
+
+/// Registra contadores agregados por etapa dentro del contexto `STAGES` activo.
+pub fn record_counter(stage: &'static str, calls_delta: u64, queries_delta: u64) {
+    if let Ok(metrics) = STAGES.try_with(Arc::clone) {
+        if let Ok(mut guard) = metrics.lock() {
+            let entry = guard.entry(stage.into()).or_default();
+            entry.calls += calls_delta;
+            entry.queries += queries_delta;
+        }
+    }
 }
 
 /// Drop records failures too; inactive outside the explicitly scoped CDC run.

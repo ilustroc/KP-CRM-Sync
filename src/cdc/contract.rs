@@ -72,6 +72,18 @@ pub struct CdcV3State {
     pub manifest_sha256: String,
 }
 
+/// Métricas agregadas de expansión del grafo de dependencias en snapshot (sin PII/datos de clientes)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotGraphMetrics {
+    pub scheduled_keys: u64,
+    pub queried_keys: u64,
+    pub confirmed_absences: u64,
+    pub expanded_dependencies: u64,
+    pub queries: u64,
+    pub retries: u64,
+    pub hops: u64,
+}
+
 /// Lote consistente CDC-16 v3 bajo un único snapshot REPEATABLE READ en origen.
 #[derive(Debug, Clone)]
 pub struct CdcV3SnapshotBatch {
@@ -84,6 +96,8 @@ pub struct CdcV3SnapshotBatch {
     pub inspected_children: HashSet<(String, CdcKey)>,
     /// Filas dependientes `(table, key)` incluidas por cierre de grafo sin revisión propia en `records` (no se ACKean).
     pub dependent_child_keys: Vec<(CrmTable, CdcKey)>,
+    /// Métricas agregadas de lectura y expansión de dependencias del snapshot.
+    pub graph_metrics: SnapshotGraphMetrics,
 }
 
 /// Resultado de confirmación mediante stored procedure crm_sync_ack_v1

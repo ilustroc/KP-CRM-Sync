@@ -1587,3 +1587,570 @@ async fn cdc16_10_full_column_audit_first_before_last_after_images() {
     .get(0);
     assert_eq!(leaks, 0);
 }
+
+#[tokio::test]
+async fn cdc16_11_assignment_update_user_with_thousands_children_no_false_expansion() {
+    let (cfg, pools) = reset_cdc16_env().await;
+    seed_16_graph(&pools.source).await;
+
+    // Insertar 2,500 asignaciones adicionales asociadas al usuario 101 y cuenta 101
+    for chunk_start in (1000u64..3500u64).step_by(500) {
+        let mut values = Vec::with_capacity(500);
+        for id in chunk_start..(chunk_start + 500) {
+            values.push(format!(
+                "({id},'00012345','000007',101,101,101,101,'2026-01-01 09:00:00')"
+            ));
+        }
+        let sql = format!(
+            "INSERT INTO asignar_clientes (id,numdoc,operacion,cliente_cuenta_id,solicitante_user_id,asesor_destino_user_id,aprobado_por_user_id,fecha_solicitud) VALUES {}",
+            values.join(",")
+        );
+        sqlx::query(&sql).execute(&pools.source).await.unwrap();
+    }
+
+    let engine = SyncEngine::new(pools.source.clone(), pools.target.clone(), cfg.clone());
+    engine
+        .run_incremental_sync(&[], 1000, 180, false, false)
+        .await
+        .unwrap();
+
+    // Limpiar la revisión única de un solo registro en asignar_clientes tras estabilizar el grafo
+    let reader = MariaDbCdcV3Reader::new(pools.source.clone());
+    assert_eq!(reader.count_pending_v3().await.unwrap(), 0);
+
+    sqlx::query("UPDATE asignar_clientes SET estado = 'rechazada' WHERE id = 1000")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+
+    let snapshot = reader
+        .fetch_snapshot_batch_v3(500, &pools.target, &cfg.target_schema)
+        .await
+        .unwrap();
+
+    assert_eq!(snapshot.records.len(), 1);
+    assert_eq!(
+        snapshot.graph_metrics.confirmed_absences, 0,
+        "Un UPDATE de asignación con padre existente no debe producir ausencias confirmadas"
+    );
+    assert!(
+        snapshot.inspected_children.is_empty(),
+        "No deben inspeccionarse los miles de hijos de users(101) ni clientes_cuentas(101)"
+    );
+    assert!(
+        !snapshot
+            .dependent_child_keys
+            .iter()
+            .any(|(t, _)| *t == CrmTable::AsignarClientes),
+        "Ningún hijo de asignar_clientes debe agregarse por expansión falsa"
+    );
+    assert!(snapshot.dependent_child_keys.len() <= 2);
+    assert!(
+        snapshot.graph_metrics.queried_keys <= 4,
+        "Solo deben consultarse la asignación y sus padres directos, queried_keys={}",
+        snapshot.graph_metrics.queried_keys
+    );
+    assert!(
+        snapshot.graph_metrics.queries <= 12,
+        "No debe explotar el número de consultas por padre existente (9 consultas esperadas vs miles sin el hotfix), queries={}",
+        snapshot.graph_metrics.queries
+    );
+    assert!(snapshot.source_rows.len() <= 3);
+
+    engine
+        .run_incremental_sync(&[], 500, 60, false, false)
+        .await
+        .unwrap();
+    assert_eq!(reader.count_pending_v3().await.unwrap(), 0);
+
+    let target_estado: String = sqlx::query(&format!(
+        "SELECT estado FROM `{}`.asignar_clientes WHERE id = 1000",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(target_estado, "rechazada");
+
+    let target_count: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.asignar_clientes",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(target_count, 2501);
+}
+
+#[tokio::test]
+async fn cdc16_12_account_update_ccd_children_no_false_expansion() {
+    let (cfg, pools) = reset_cdc16_env().await;
+    seed_16_graph(&pools.source).await;
+
+    // Agregar 500 filas ccd_clientes y 500 hijos en ccd_cliente_cuenta vinculados a clientes_cuentas(101)
+    let mut ccd_cli_values = Vec::with_capacity(500);
+    let mut ccd_cc_values = Vec::with_capacity(500);
+    for id in 2000u64..2500u64 {
+        ccd_cli_values.push(format!("({id},'00012345','cli_{id}.pdf',101)"));
+        ccd_cc_values.push(format!("({id},{id},101,101)"));
+    }
+    sqlx::query(&format!(
+        "INSERT INTO ccd_clientes (id,numdoc,pdf,ccd_archivo_id) VALUES {}",
+        ccd_cli_values.join(",")
+    ))
+    .execute(&pools.source)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO ccd_cliente_cuenta (id,ccd_cliente_id,cliente_cuenta_id,confirmado_por_user_id) VALUES {}",
+        ccd_cc_values.join(",")
+    ))
+    .execute(&pools.source)
+    .await
+    .unwrap();
+
+    let engine = SyncEngine::new(pools.source.clone(), pools.target.clone(), cfg.clone());
+    engine
+        .run_incremental_sync(&[], 1000, 120, false, false)
+        .await
+        .unwrap();
+
+    let reader = MariaDbCdcV3Reader::new(pools.source.clone());
+    assert_eq!(reader.count_pending_v3().await.unwrap(), 0);
+
+    sqlx::query(
+        "UPDATE clientes_cuentas SET nombre = 'Cuenta Actualizada Sin Expansion' WHERE id = 101",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+
+    let snapshot = reader
+        .fetch_snapshot_batch_v3(500, &pools.target, &cfg.target_schema)
+        .await
+        .unwrap();
+
+    assert_eq!(snapshot.records.len(), 1);
+    assert_eq!(snapshot.graph_metrics.confirmed_absences, 0);
+    assert_eq!(snapshot.graph_metrics.queried_keys, 1);
+    assert_eq!(snapshot.graph_metrics.expanded_dependencies, 0);
+    assert!(snapshot.inspected_children.is_empty());
+    assert!(snapshot.dependent_child_keys.is_empty());
+    assert!(
+        !snapshot
+            .source_rows
+            .keys()
+            .any(|(t, _)| t == "ccd_cliente_cuenta"),
+        "Un UPDATE de clientes_cuentas existente nunca debe expandir ni leer ccd_cliente_cuenta"
+    );
+
+    engine
+        .run_incremental_sync(&[], 500, 60, false, false)
+        .await
+        .unwrap();
+    assert_eq!(reader.count_pending_v3().await.unwrap(), 0);
+
+    let updated_name: String = sqlx::query(&format!(
+        "SELECT nombre FROM `{}`.clientes_cuentas WHERE id = 101",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(updated_name, "Cuenta Actualizada Sin Expansion");
+}
+
+#[tokio::test]
+async fn cdc16_13_real_multilevel_delete_and_graph_metrics() {
+    let (cfg, pools) = reset_cdc16_env().await;
+    seed_16_graph(&pools.source).await;
+
+    // Agregar ramas para validar CASCADE (promesas_pago -> promesa_cuotas / promesa_operaciones),
+    // RESTRICT (ccd_archivos -> ccd_clientes -> ccd_cliente_cuenta) y SET NULL (ccd_archivos -> ccd_clientes)
+    sqlx::query(
+        "INSERT INTO ccd_archivos (id,disk,path,sha256,size_bytes,mime_type,nombre_original,verified_at) VALUES (201,'fixture','fixture/second.pdf',REPEAT('a',64),1024,'application/pdf','second.pdf','2026-01-01 12:00:00')",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ccd_clientes (id,numdoc,pdf,ccd_archivo_id) VALUES (201,'00012345','second.pdf',201)",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ccd_cliente_cuenta (id,ccd_cliente_id,cliente_cuenta_id,confirmado_por_user_id) VALUES (201,201,101,101)",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO promesas_pago (id,numdoc,fecha_promesa,monto,user_id,aprobado_por,pre_aprobado_por,rechazado_por) VALUES (201,'00012345','2026-01-01','50.00',101,101,101,101)",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO promesa_cuotas (id,promesa_id,nro,fecha,monto) VALUES (201,201,1,'2026-01-01','25.00')",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO promesa_operaciones (id,promesa_id,operacion) VALUES (201,201,'000007')",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+
+    let engine = SyncEngine::new(pools.source.clone(), pools.target.clone(), cfg.clone());
+    engine
+        .run_incremental_sync(&[], 500, 120, false, false)
+        .await
+        .unwrap();
+
+    // Eliminar en origen respetando RESTRICT y disparando CASCADE / SET NULL
+    sqlx::query("DELETE FROM ccd_cliente_cuenta WHERE id = 201")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM ccd_clientes WHERE id = 201")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM ccd_archivos WHERE id = 201")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM promesas_pago WHERE id = 201")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM pagos_lotes WHERE id = 101")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+
+    let reader = MariaDbCdcV3Reader::new(pools.source.clone());
+    let snapshot = reader
+        .fetch_snapshot_batch_v3(500, &pools.target, &cfg.target_schema)
+        .await
+        .unwrap();
+
+    assert!(snapshot.graph_metrics.confirmed_absences >= 5);
+    assert!(snapshot.graph_metrics.scheduled_keys >= snapshot.graph_metrics.queried_keys);
+    assert!(snapshot.graph_metrics.queries >= 5);
+    assert!(
+        snapshot
+            .inspected_children
+            .contains(&("ccd_cliente_cuenta".to_string(), CdcKey::uint(201))),
+        "Eliminación real de ccd_clientes(201) debe inspeccionar ccd_cliente_cuenta(201)"
+    );
+    assert!(
+        snapshot
+            .inspected_children
+            .contains(&("ccd_clientes".to_string(), CdcKey::uint(201))),
+        "Eliminación real de ccd_archivos(201) debe inspeccionar ccd_clientes(201)"
+    );
+    assert!(
+        snapshot
+            .inspected_children
+            .contains(&("pagos".to_string(), CdcKey::uint(101))),
+        "Eliminación real de pagos_lotes(101) debe inspeccionar pagos(101) (SET NULL)"
+    );
+    assert!(
+        snapshot
+            .inspected_children
+            .contains(&("promesa_cuotas".to_string(), CdcKey::uint(201))),
+        "Eliminación real de promesas_pago(201) debe inspeccionar promesa_cuotas(201) (CASCADE)"
+    );
+    assert!(
+        snapshot
+            .inspected_children
+            .contains(&("promesa_operaciones".to_string(), CdcKey::uint(201))),
+        "Eliminación real de promesas_pago(201) debe inspeccionar promesa_operaciones(201) (CASCADE)"
+    );
+
+    engine
+        .run_incremental_sync(&[], 500, 120, false, false)
+        .await
+        .unwrap();
+    assert_eq!(reader.count_pending_v3().await.unwrap(), 0);
+
+    let rec = ReconciliationEngine::new(
+        pools.source.clone(),
+        pools.target.clone(),
+        cfg.target_schema.clone(),
+        cfg.control_db.clone(),
+        cfg.source_db_name.clone(),
+        cfg.periodo_activo,
+    );
+    let report = rec.reconcile_manifest_v3(100, false, true).await.unwrap();
+    assert_eq!(report.len(), 16);
+    for st in &report {
+        assert!(
+            st.hashes_match,
+            "Debe haber paridad completa en la tabla '{}' tras eliminación multi-nivel",
+            st.table_name
+        );
+    }
+}
+
+fn replace_url_host_port(url: &str, new_host_port: std::net::SocketAddr) -> String {
+    let at_idx = url.find('@').expect("URL MySQL debe incluir '@'");
+    let after_at = &url[at_idx + 1..];
+    let slash_rel = after_at.find('/').unwrap_or(after_at.len());
+    format!(
+        "{}{}{}",
+        &url[..at_idx + 1],
+        new_host_port,
+        &after_at[slash_rel..]
+    )
+}
+
+async fn spawn_fault_injecting_mysql_proxy(
+    upstream: std::net::SocketAddr,
+    remaining_drops: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    trigger_needle: &'static [u8],
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Notify;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = listener.local_addr().unwrap();
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((client, _)) = listener.accept().await else {
+                break;
+            };
+            let Ok(server) = TcpStream::connect(upstream).await else {
+                drop(client);
+                continue;
+            };
+            let remaining = Arc::clone(&remaining_drops);
+            tokio::spawn(async move {
+                let (mut cr, mut cw) = tokio::io::split(client);
+                let (mut sr, mut sw) = tokio::io::split(server);
+                let stop = Arc::new(Notify::new());
+                let stop_c2s = Arc::clone(&stop);
+                let stop_s2c = Arc::clone(&stop);
+
+                let c2s = tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut tls_app_reads: u32 = 0;
+                    loop {
+                        tokio::select! {
+                            _ = stop_c2s.notified() => break,
+                            res = cr.read(&mut buf) => {
+                                let Ok(n) = res else { break; };
+                                if n == 0 { break; }
+                                if buf[0] == 0x17 {
+                                    tls_app_reads = tls_app_reads.saturating_add(1);
+                                }
+                                let matched_plain = buf[..n]
+                                    .windows(trigger_needle.len())
+                                    .any(|w| w == trigger_needle);
+                                let matched = matched_plain || tls_app_reads >= 7;
+                                let should_drop = if matched {
+                                    let mut cur = remaining.load(Ordering::SeqCst);
+                                    loop {
+                                        if cur == 0 {
+                                            break false;
+                                        }
+                                        match remaining.compare_exchange(
+                                            cur,
+                                            cur - 1,
+                                            Ordering::SeqCst,
+                                            Ordering::SeqCst,
+                                        ) {
+                                            Ok(_) => break true,
+                                            Err(actual) => cur = actual,
+                                        }
+                                    }
+                                } else {
+                                    false
+                                };
+                                if should_drop {
+                                    stop_c2s.notify_waiters();
+                                    let _ = sw.shutdown().await;
+                                    break;
+                                }
+                                if sw.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+
+                let s2c = tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    loop {
+                        tokio::select! {
+                            _ = stop_s2c.notified() => break,
+                            res = sr.read(&mut buf) => {
+                                let Ok(n) = res else { break; };
+                                if n == 0 { break; }
+                                if cw.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    stop_s2c.notify_waiters();
+                    let _ = cw.shutdown().await;
+                });
+
+                let _ = tokio::join!(c2s, s2c);
+            });
+        }
+    });
+
+    (local_addr, handle)
+}
+
+#[tokio::test]
+async fn cdc16_14_snapshot_disconnect_recovery_and_zero_revision_loss() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    let (cfg, pools) = reset_cdc16_env().await;
+    seed_16_graph(&pools.source).await;
+
+    // 1. Dejar solo 1 cambio pendiente sobre clientes_cuentas tras sincronizar el baseline
+    let direct_engine = SyncEngine::new(pools.source.clone(), pools.target.clone(), cfg.clone());
+    direct_engine
+        .run_incremental_sync(&[], 500, 120, false, false)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "UPDATE clientes_cuentas SET nombre = 'Recuperacion Tras Corte TLS' WHERE id = 101",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+
+    let direct_reader = MariaDbCdcV3Reader::new(pools.source.clone());
+    let pending_before = direct_reader.count_pending_v3().await.unwrap();
+    assert_eq!(pending_before, 1);
+
+    // Resolver dirección upstream de origen para el proxy local de fallas transitorias
+    let at_idx = cfg.source_url.find('@').unwrap();
+    let after_at = &cfg.source_url[at_idx + 1..];
+    let host_port = after_at.split('/').next().unwrap();
+    let upstream_addr = tokio::net::lookup_host(host_port)
+        .await
+        .unwrap()
+        .next()
+        .unwrap();
+
+    let drops = Arc::new(AtomicU32::new(10));
+    let (proxy_addr, proxy_handle) = spawn_fault_injecting_mysql_proxy(
+        upstream_addr,
+        Arc::clone(&drops),
+        b"FROM `clientes_cuentas`",
+    )
+    .await;
+
+    let mut proxied_cfg = cfg.clone();
+    proxied_cfg.source_url = replace_url_host_port(&cfg.source_url, proxy_addr);
+    proxied_cfg.source_max_connections = 1;
+    proxied_cfg.source_min_connections = 0;
+    let proxied_pools = DbPools::init(&proxied_cfg).await.unwrap();
+
+    // 2. Si TODOS los reintentos (3) fallan por corte de conexión, debe abortar sin escrituras ni ACKs
+    let revs_before: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.crm_sync_cdc_revisions",
+        cfg.control_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+
+    let failing_engine = SyncEngine::new(
+        proxied_pools.source.clone(),
+        proxied_pools.target.clone(),
+        proxied_cfg.clone(),
+    );
+    let fail_res = failing_engine
+        .run_incremental_sync(&[], 500, 60, false, false)
+        .await;
+    assert!(
+        fail_res.is_err(),
+        "Agotar los 3 intentos de snapshot debe abortar la sincronización limpiamente"
+    );
+
+    // Verificar 0 revisiones consumidas y 0 cambios escritos en destino
+    assert_eq!(
+        direct_reader.count_pending_v3().await.unwrap(),
+        pending_before
+    );
+    let revs_after_fail: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.crm_sync_cdc_revisions",
+        cfg.control_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(revs_after_fail, revs_before);
+
+    let target_name_before: Option<String> = sqlx::query(&format!(
+        "SELECT nombre FROM `{}`.clientes_cuentas WHERE id = 101",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_ne!(
+        target_name_before.as_deref(),
+        Some("Recuperacion Tras Corte TLS")
+    );
+
+    // 3. Configurar 1 único corte transitorio en el intento 1 -> intento 2 abre snapshot nuevo y recupera
+    drops.store(1, Ordering::SeqCst);
+    let proxied_reader = MariaDbCdcV3Reader::new(proxied_pools.source.clone());
+    let recovered_snapshot = proxied_reader
+        .fetch_snapshot_batch_v3(500, &proxied_pools.target, &cfg.target_schema)
+        .await
+        .expect("Debe recuperarse abriendo un snapshot consistente nuevo en el reintento 2");
+    assert_eq!(recovered_snapshot.records.len(), 1);
+    assert!(
+        recovered_snapshot.graph_metrics.retries >= 1,
+        "Debe registrar el reintento tras desconexión en snapshot, retries={}",
+        recovered_snapshot.graph_metrics.retries
+    );
+
+    // Completar sincronización normal y validar paridad e idempotencia total
+    failing_engine
+        .run_incremental_sync(&[], 500, 60, false, false)
+        .await
+        .unwrap();
+    assert_eq!(direct_reader.count_pending_v3().await.unwrap(), 0);
+
+    let target_name_after: Option<String> = sqlx::query(&format!(
+        "SELECT nombre FROM `{}`.clientes_cuentas WHERE id = 101",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(
+        target_name_after.as_deref(),
+        Some("Recuperacion Tras Corte TLS")
+    );
+
+    proxy_handle.abort();
+}

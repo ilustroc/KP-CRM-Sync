@@ -3,17 +3,203 @@ use crate::cdc::ack_batch_v3::{
 };
 use crate::cdc::contract::{
     AckDiagnosis, AckStatus, CdcRecord, CdcSnapshotBatch, CdcSourceReader, CdcState, CdcV3Record,
-    CdcV3SnapshotBatch, CdcV3State,
+    CdcV3SnapshotBatch, CdcV3State, SnapshotGraphMetrics,
 };
 use crate::database::DatabaseService;
 use crate::domain::key::{is_valid_uuid_v4_lower, CdcKey, CdcKeyKind};
 use crate::domain::manifest::ManifestV3;
 use crate::domain::row::DatabaseRow;
 use crate::domain::table::CrmTable;
-use crate::error::{CdcError, DatabaseError, Result};
+use crate::error::{CdcError, DatabaseError, Result, SyncAppError};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use sqlx::{MySqlPool, Row};
 use std::collections::{HashMap, HashSet};
+
+const MAX_SNAPSHOT_READ_ATTEMPTS: u32 = 3;
+const MAX_DEPENDENCY_GRAPH_HOPS: usize = 256;
+
+/// Estado explícito del cierre de grafo de dependencias bajo un único snapshot consistente.
+/// Separa estrictamente claves programadas, claves efectivamente consultadas, filas existentes
+/// y ausencias confirmadas para impedir falsos candidatos a eliminación.
+#[derive(Debug, Default)]
+pub struct SnapshotGraphState {
+    pub scheduled_keys: HashSet<(String, CdcKey)>,
+    pub queried_keys: HashSet<(String, CdcKey)>,
+    pub source_rows: HashMap<(String, CdcKey), DatabaseRow>,
+    pub confirmed_absent_keys: HashSet<(String, CdcKey)>,
+    pub probed_delete_parents: HashSet<(String, CdcKey)>,
+    pub inspected_children: HashSet<(String, CdcKey)>,
+    pub dependent_candidates: HashSet<(CrmTable, CdcKey)>,
+}
+
+impl SnapshotGraphState {
+    /// Programa una clave para ser consultada si aún no ha sido programada ni consultada.
+    /// No la marca como consultada ni como ausente.
+    pub fn schedule_key(
+        &mut self,
+        table: CrmTable,
+        key: CdcKey,
+        mark_dependent: bool,
+        pending: &mut HashMap<CrmTable, Vec<CdcKey>>,
+    ) -> bool {
+        let tuple = (table.table_name().to_string(), key.clone());
+        if !self.scheduled_keys.insert(tuple) {
+            return false;
+        }
+        if mark_dependent {
+            self.dependent_candidates.insert((table, key.clone()));
+        }
+        pending.entry(table).or_default().push(key);
+        true
+    }
+
+    /// Registra el resultado de una consulta completada en el snapshot consistente.
+    /// Solo las claves ausentes tras la consulta pasan a `confirmed_absent_keys`.
+    pub fn record_query_results(
+        &mut self,
+        table: CrmTable,
+        queried_batch: &[CdcKey],
+        mut fetched: HashMap<CdcKey, DatabaseRow>,
+    ) {
+        let tname = table.table_name().to_string();
+        for k in queried_batch {
+            let tuple = (tname.clone(), k.clone());
+            self.scheduled_keys.insert(tuple.clone());
+            self.queried_keys.insert(tuple.clone());
+            if let Some(row) = fetched.remove(k) {
+                self.confirmed_absent_keys.remove(&tuple);
+                self.source_rows.insert(tuple, row);
+            } else if !self.source_rows.contains_key(&tuple) {
+                self.confirmed_absent_keys.insert(tuple);
+            }
+        }
+        for (k, row) in fetched {
+            let tuple = (tname.clone(), k);
+            self.scheduled_keys.insert(tuple.clone());
+            self.queried_keys.insert(tuple.clone());
+            self.confirmed_absent_keys.remove(&tuple);
+            self.source_rows.insert(tuple, row);
+        }
+    }
+
+    /// Programa padres salientes aún no programados referenciados por filas activas existentes.
+    pub fn schedule_missing_outgoing_parents(
+        &mut self,
+        manifest: &ManifestV3,
+    ) -> HashMap<CrmTable, Vec<CdcKey>> {
+        let mut to_expand: HashMap<CrmTable, Vec<CdcKey>> = HashMap::new();
+        let active_rows: Vec<(String, DatabaseRow)> = self
+            .source_rows
+            .iter()
+            .map(|((t, _), r)| (t.clone(), r.clone()))
+            .collect();
+
+        for (tname, row) in active_rows {
+            let Some(table) = CrmTable::from_name(&tname) else {
+                continue;
+            };
+            for rel in manifest.outgoing(table) {
+                let Some(fk_id) = row.get(&rel.column).and_then(|v| v.as_u64()) else {
+                    continue;
+                };
+                let Some(parent_table) = CrmTable::from_name(&rel.parent) else {
+                    continue;
+                };
+                let parent_key = CdcKey::uint(fk_id);
+                self.schedule_key(parent_table, parent_key, true, &mut to_expand);
+            }
+        }
+        to_expand
+    }
+
+    /// Devuelve únicamente padres cuya ausencia fue confirmada en `snapshot_tx`
+    /// y cuyos hijos aún no han sido inspeccionados en destino.
+    pub fn take_unprobed_confirmed_absences(&mut self) -> Vec<(CrmTable, CdcKey)> {
+        let mut parents: Vec<(CrmTable, CdcKey)> = self
+            .confirmed_absent_keys
+            .iter()
+            .filter_map(|(tname, key)| {
+                if self.source_rows.contains_key(&(tname.clone(), key.clone())) {
+                    return None;
+                }
+                if self
+                    .probed_delete_parents
+                    .contains(&(tname.clone(), key.clone()))
+                {
+                    return None;
+                }
+                CrmTable::from_name(tname).map(|t| (t, key.clone()))
+            })
+            .collect();
+
+        parents.sort_by(|(ta, ka), (tb, kb)| {
+            ta.dependency_order()
+                .cmp(&tb.dependency_order())
+                .then_with(|| ka.cmp(kb))
+        });
+
+        for (parent_table, parent_key) in &parents {
+            self.probed_delete_parents
+                .insert((parent_table.table_name().to_string(), parent_key.clone()));
+        }
+        parents
+    }
+}
+
+pub fn is_transient_snapshot_error(err: &SyncAppError) -> bool {
+    let has_transient_msg = |msg: &str| {
+        let lower = msg.to_ascii_lowercase();
+        let permanent = lower.contains("manifest_sha256")
+            || lower.contains("uuid")
+            || lower.contains("no autorizada")
+            || lower.contains("no convergió")
+            || lower.contains("fecha_utc inválida");
+        if permanent {
+            return false;
+        }
+        lower.contains("peer closed connection")
+            || lower.contains("close_notify")
+            || lower.contains("connection reset")
+            || lower.contains("broken pipe")
+            || lower.contains("unexpected eof")
+            || lower.contains("unexpected end of file")
+            || lower.contains("connection closed")
+            || lower.contains("lost connection")
+            || lower.contains("server has gone away")
+            || lower.contains("error communicating with database")
+            || lower.contains("pool timed out")
+            || lower.contains("timed out")
+            || lower.contains("error reading from server")
+    };
+
+    let is_transient_sqlx = |e: &sqlx::Error| -> bool {
+        match e {
+            sqlx::Error::Io(_)
+            | sqlx::Error::Tls(_)
+            | sqlx::Error::PoolTimedOut
+            | sqlx::Error::WorkerCrashed => true,
+            sqlx::Error::Database(d) => {
+                let code_transient = d
+                    .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+                    .is_some_and(|m| matches!(m.number(), 1020 | 1205 | 1213 | 1927 | 2006 | 2013));
+                code_transient || has_transient_msg(&e.to_string())
+            }
+            sqlx::Error::Protocol(msg) => has_transient_msg(msg),
+            other => has_transient_msg(&other.to_string()),
+        }
+    };
+
+    match err {
+        SyncAppError::Database(DatabaseError::ConnectionFailed { source, .. })
+        | SyncAppError::Database(DatabaseError::QueryFailed { source, .. })
+        | SyncAppError::Database(DatabaseError::TransactionError { source, .. }) => {
+            is_transient_sqlx(source)
+        }
+        SyncAppError::Database(DatabaseError::Timeout { .. }) => true,
+        SyncAppError::Cdc(CdcError::ReadFailed(msg)) => has_transient_msg(msg),
+        _ => false,
+    }
+}
 
 pub struct MariaDbDirtyTableReader {
     pool: MySqlPool,
@@ -655,8 +841,95 @@ impl MariaDbCdcV3Reader {
         target_pool: &MySqlPool,
         target_schema: &str,
     ) -> Result<CdcV3SnapshotBatch> {
+        self.fetch_snapshot_batch_v3_with_retries(
+            limit,
+            target_pool,
+            target_schema,
+            MAX_SNAPSHOT_READ_ATTEMPTS,
+        )
+        .await
+    }
+
+    pub async fn fetch_snapshot_batch_v3_with_retries(
+        &self,
+        limit: usize,
+        target_pool: &MySqlPool,
+        target_schema: &str,
+        max_attempts: u32,
+    ) -> Result<CdcV3SnapshotBatch> {
+        let max_attempts = max_attempts.max(1);
+        let mut attempt: u32 = 0;
+        loop {
+            attempt += 1;
+            let retries = attempt - 1;
+            match self
+                .fetch_snapshot_batch_v3_once(limit, target_pool, target_schema, retries)
+                .await
+            {
+                Ok(batch) => {
+                    let gm = &batch.graph_metrics;
+                    crate::metrics::collector::record_counter(
+                        "snapshot_scheduled_keys",
+                        gm.scheduled_keys,
+                        0,
+                    );
+                    crate::metrics::collector::record_counter(
+                        "snapshot_queried_keys",
+                        gm.queried_keys,
+                        0,
+                    );
+                    crate::metrics::collector::record_counter(
+                        "snapshot_confirmed_absences",
+                        gm.confirmed_absences,
+                        0,
+                    );
+                    crate::metrics::collector::record_counter(
+                        "snapshot_expanded_dependencies",
+                        gm.expanded_dependencies,
+                        gm.queries,
+                    );
+                    tracing::info!(
+                        scheduled_keys = gm.scheduled_keys,
+                        queried_keys = gm.queried_keys,
+                        confirmed_absences = gm.confirmed_absences,
+                        expanded_dependencies = gm.expanded_dependencies,
+                        queries = gm.queries,
+                        retries = gm.retries,
+                        hops = gm.hops,
+                        records = batch.records.len(),
+                        "Snapshot CDC-16 v3 completado"
+                    );
+                    return Ok(batch);
+                }
+                Err(err) => {
+                    let transient = is_transient_snapshot_error(&err);
+                    if !transient || attempt >= max_attempts {
+                        return Err(err);
+                    }
+                    crate::metrics::collector::record_counter("snapshot_retries", 1, 0);
+                    tracing::warn!(
+                        attempt,
+                        max_attempts,
+                        error = %err,
+                        "Desconexión transitoria leyendo snapshot CDC-16 v3; descartando snapshot fallido y reintentando con nueva transacción consistente"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(100 * u64::from(attempt)))
+                        .await;
+                }
+            }
+        }
+    }
+
+    async fn fetch_snapshot_batch_v3_once(
+        &self,
+        limit: usize,
+        target_pool: &MySqlPool,
+        target_schema: &str,
+        retries: u32,
+    ) -> Result<CdcV3SnapshotBatch> {
         let limit = limit.clamp(1, 500);
         let manifest = ManifestV3::get();
+        let mut query_count: u64 = 0;
 
         let mut conn = self
             .pool
@@ -698,6 +971,7 @@ impl MariaDbCdcV3Reader {
         .map_err(|e| {
             CdcError::ReadFailed(format!("Error iniciando consistent snapshot v3: {}", e))
         })?;
+        query_count += 1;
         drop(snap_timing);
 
         let state_timing = crate::metrics::collector::StageTimer::start("source_snapshot", 1);
@@ -709,6 +983,7 @@ impl MariaDbCdcV3Reader {
             .fetch_optional(&mut *snapshot_tx)
             .await
             .map_err(|e| CdcError::ReadFailed(format!("Error leyendo crm_sync_state_v3: {}", e)))?;
+        query_count += 1;
         let state = match state_row {
             Some(r) => {
                 let epoch = DatabaseService::decode_str_or_bytes(&r, "epoch");
@@ -744,11 +1019,12 @@ impl MariaDbCdcV3Reader {
             .fetch_all(&mut *snapshot_tx)
             .await
             .map_err(|e| CdcError::ReadFailed(format!("Error leyendo crm_sync_dirty_v3: {}", e)))?;
+        query_count += 1;
         drop(dirty_timing);
 
         let mut records = Vec::with_capacity(dirty_rows.len());
-        let mut keys_by_table: HashMap<CrmTable, Vec<CdcKey>> = HashMap::new();
-        let mut queried_keys: HashSet<(String, CdcKey)> = HashSet::new();
+        let mut graph = SnapshotGraphState::default();
+        let mut initial_keys_by_table: HashMap<CrmTable, Vec<CdcKey>> = HashMap::new();
         let mut seen_revisions: HashSet<(String, CdcKey, String)> = HashSet::new();
 
         for row in dirty_rows {
@@ -776,11 +1052,7 @@ impl MariaDbCdcV3Reader {
                 .map_err(|e| CdcError::ReadFailed(format!("fecha_utc inválida: {}", e)))?;
 
             seen_revisions.insert((tabla.clone(), key.clone(), revision.clone()));
-            queried_keys.insert((tabla.clone(), key.clone()));
-            keys_by_table
-                .entry(crm_table)
-                .or_default()
-                .push(key.clone());
+            graph.schedule_key(crm_table, key.clone(), false, &mut initial_keys_by_table);
             records.push(CdcV3Record {
                 tabla,
                 key,
@@ -789,61 +1061,25 @@ impl MariaDbCdcV3Reader {
             });
         }
 
-        let mut source_rows: HashMap<(String, CdcKey), DatabaseRow> = HashMap::new();
-        for (table, keys) in keys_by_table {
+        for (table, mut keys) in initial_keys_by_table {
+            keys.sort();
+            keys.dedup();
+            query_count += keys.chunks(200).len() as u64;
             let fetched =
                 DatabaseService::fetch_rows_by_cdc_keys_conn(&mut snapshot_tx, None, table, &keys)
                     .await?;
-            for (k, r) in fetched {
-                source_rows.insert((table.table_name().to_string(), k), r);
-            }
+            graph.record_query_results(table, &keys, fetched);
         }
 
-        // Cierre iterativo multi-nivel del grafo de dependencias (cubriendo RESTRICT, SET NULL y CASCADE)
-        let mut probed_delete_parents: HashSet<(String, CdcKey)> = HashSet::new();
-        let mut inspected_children: HashSet<(String, CdcKey)> = HashSet::new();
-        let mut dependent_candidates: HashSet<(CrmTable, CdcKey)> = HashSet::new();
-        for _hop in 0..16 {
-            let mut to_expand: HashMap<CrmTable, Vec<CdcKey>> = HashMap::new();
+        // Cierre iterativo multi-nivel del grafo de dependencias (RESTRICT, SET NULL y CASCADE).
+        // Solo los registros cuya ausencia fue confirmada tras consulta en `snapshot_tx` pueden
+        // expandir hijos en destino; los padres existentes o pendientes nunca se expanden como deletes.
+        let mut hops: u64 = 0;
+        for hop in 0..=MAX_DEPENDENCY_GRAPH_HOPS {
+            let mut to_expand = graph.schedule_missing_outgoing_parents(manifest);
+            let confirmed_delete_parents = graph.take_unprobed_confirmed_absences();
 
-            // 1. Padres faltantes referenciados por filas activas en el snapshot
-            for ((tname, _), row) in &source_rows {
-                let Some(table) = CrmTable::from_name(tname) else {
-                    continue;
-                };
-                for rel in manifest.outgoing(table) {
-                    let Some(fk_id) = row.get(&rel.column).and_then(|v| v.as_u64()) else {
-                        continue;
-                    };
-                    let Some(parent_table) = CrmTable::from_name(&rel.parent) else {
-                        continue;
-                    };
-                    let parent_key = CdcKey::uint(fk_id);
-                    if !queried_keys.contains(&(rel.parent.clone(), parent_key.clone())) {
-                        queried_keys.insert((rel.parent.clone(), parent_key.clone()));
-                        dependent_candidates.insert((parent_table, parent_key.clone()));
-                        to_expand.entry(parent_table).or_default().push(parent_key);
-                    }
-                }
-            }
-
-            // 2. Todos los hijos existentes en destino (RESTRICT, SET NULL y CASCADE) cuyos padres están ausentes en origen
-            let candidate_deletes: Vec<(CrmTable, CdcKey)> = queried_keys
-                .iter()
-                .filter_map(|(tname, key)| {
-                    if !source_rows.contains_key(&(tname.clone(), key.clone())) {
-                        CrmTable::from_name(tname).map(|t| (t, key.clone()))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            for (parent_table, parent_key) in candidate_deletes {
-                let p_tuple = (parent_table.table_name().to_string(), parent_key.clone());
-                if !probed_delete_parents.insert(p_tuple) {
-                    continue;
-                }
+            for (parent_table, parent_key) in confirmed_delete_parents {
                 let Some(parent_u64) = parent_key.as_u64() else {
                     continue;
                 };
@@ -858,6 +1094,7 @@ impl MariaDbCdcV3Reader {
                             "SELECT id FROM `{}`.`{}` WHERE `{}` = ? AND id > ? ORDER BY id ASC LIMIT 1000",
                             target_schema, rel.child, rel.column
                         );
+                        query_count += 1;
                         let child_rows = sqlx::query(&sql)
                             .bind(parent_u64)
                             .bind(last_cid)
@@ -881,12 +1118,10 @@ impl MariaDbCdcV3Reader {
                                 })?;
                             last_cid = last_cid.max(cid);
                             let ckey = CdcKey::uint(cid);
-                            inspected_children.insert((rel.child.clone(), ckey.clone()));
-                            dependent_candidates.insert((child_table, ckey.clone()));
-                            if !queried_keys.contains(&(rel.child.clone(), ckey.clone())) {
-                                queried_keys.insert((rel.child.clone(), ckey.clone()));
-                                to_expand.entry(child_table).or_default().push(ckey);
-                            }
+                            graph
+                                .inspected_children
+                                .insert((rel.child.clone(), ckey.clone()));
+                            graph.schedule_key(child_table, ckey, true, &mut to_expand);
                         }
                     }
                 }
@@ -895,10 +1130,19 @@ impl MariaDbCdcV3Reader {
             if to_expand.is_empty() {
                 break;
             }
+            if hop == MAX_DEPENDENCY_GRAPH_HOPS {
+                return Err(CdcError::ReadFailed(format!(
+                    "El grafo de dependencias CDC-16 no convergió después de {} saltos; abortando sin escrituras ni ACK",
+                    MAX_DEPENDENCY_GRAPH_HOPS
+                ))
+                .into());
+            }
+            hops += 1;
 
             for (tbl, mut keys) in to_expand {
                 keys.sort();
                 keys.dedup();
+                query_count += keys.chunks(200).len() as u64;
                 let fetched = DatabaseService::fetch_rows_by_cdc_keys_conn(
                     &mut snapshot_tx,
                     None,
@@ -906,14 +1150,13 @@ impl MariaDbCdcV3Reader {
                     &keys,
                 )
                 .await?;
-                for (k, r) in fetched {
-                    source_rows.insert((tbl.table_name().to_string(), k), r);
-                }
+                graph.record_query_results(tbl, &keys, fetched);
 
                 // Traer también revisiones reales en crm_sync_dirty_v3 sin fabricar ACKs para filas limpias
                 for chunk in keys.chunks(200) {
                     let _timing =
                         crate::metrics::collector::StageTimer::start("records_dependencies", 1);
+                    query_count += 1;
                     let placeholders = vec!["?"; chunk.len()].join(",");
                     let dirty_expand_sql = format!(
                         "SELECT tabla, tipo_clave, fila_id, revision, fecha_utc \
@@ -962,12 +1205,12 @@ impl MariaDbCdcV3Reader {
             }
         }
 
-        // 3. Confirmar en el mismo snapshot si el origen tiene 0 referencias entrantes hacia los padres a eliminar
+        // Confirmar en el mismo snapshot si el origen tiene 0 referencias entrantes hacia ausencias confirmadas
         let mut empty_fk_refs: HashSet<(String, CdcKey, String)> = HashSet::new();
-        for (tname, key) in &queried_keys {
-            if source_rows.contains_key(&(tname.clone(), key.clone())) {
-                continue;
-            }
+        let mut confirmed_absent_sorted: Vec<(String, CdcKey)> =
+            graph.confirmed_absent_keys.iter().cloned().collect();
+        confirmed_absent_sorted.sort();
+        for (tname, key) in &confirmed_absent_sorted {
             let Some(parent_table) = CrmTable::from_name(tname) else {
                 continue;
             };
@@ -979,6 +1222,7 @@ impl MariaDbCdcV3Reader {
                     "SELECT 1 FROM `{}` WHERE `{}` = ? LIMIT 1",
                     rel.child, rel.column
                 );
+                query_count += 1;
                 let exists = sqlx::query(&probe_sql)
                     .bind(parent_u64)
                     .fetch_optional(&mut *snapshot_tx)
@@ -999,7 +1243,8 @@ impl MariaDbCdcV3Reader {
             .iter()
             .map(|r| (r.tabla.clone(), r.key.clone()))
             .collect();
-        let mut dependent_child_keys: Vec<(CrmTable, CdcKey)> = dependent_candidates
+        let mut dependent_child_keys: Vec<(CrmTable, CdcKey)> = graph
+            .dependent_candidates
             .into_iter()
             .filter(|(t, k)| !record_key_set.contains(&(t.table_name().to_string(), k.clone())))
             .collect();
@@ -1013,14 +1258,26 @@ impl MariaDbCdcV3Reader {
         snapshot_tx.commit().await.map_err(|e| {
             CdcError::ReadFailed(format!("Error cerrando snapshot v3 COMMIT: {}", e))
         })?;
+        query_count += 1;
+
+        let graph_metrics = SnapshotGraphMetrics {
+            scheduled_keys: graph.scheduled_keys.len() as u64,
+            queried_keys: graph.queried_keys.len() as u64,
+            confirmed_absences: graph.confirmed_absent_keys.len() as u64,
+            expanded_dependencies: dependent_child_keys.len() as u64,
+            queries: query_count,
+            retries: u64::from(retries),
+            hops,
+        };
 
         Ok(CdcV3SnapshotBatch {
             state,
             records,
-            source_rows,
+            source_rows: graph.source_rows,
             empty_fk_refs,
-            inspected_children,
+            inspected_children: graph.inspected_children,
             dependent_child_keys,
+            graph_metrics,
         })
     }
 

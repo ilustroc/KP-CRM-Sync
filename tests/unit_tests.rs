@@ -724,3 +724,131 @@ fn rust16_period_lima_dec_2026_to_jan_2027_and_dynamic_tables() {
     assert!(PeriodManager::is_valid_yyyymm(202701));
     assert!(!PeriodManager::is_valid_yyyymm(202713));
 }
+
+#[test]
+fn rust16_snapshot_graph_separates_scheduled_queried_and_confirmed_absences() {
+    use kp_crm_sync::cdc::SnapshotGraphState;
+    use kp_crm_sync::domain::key::CdcKey;
+    use kp_crm_sync::domain::manifest::ManifestV3;
+    use kp_crm_sync::domain::row::{DatabaseRow, RowValue};
+    use kp_crm_sync::domain::table::CrmTable;
+    use std::collections::HashMap;
+
+    let manifest = ManifestV3::get();
+    let mut graph = SnapshotGraphState::default();
+
+    // 1. Fila activa asignar_clientes(50) referencia padres users(1) y clientes_cuentas(10)
+    let mut assign_row = DatabaseRow::new();
+    assign_row.insert("id".to_string(), RowValue::Unsigned(50));
+    assign_row.insert("cliente_cuenta_id".to_string(), RowValue::Unsigned(10));
+    assign_row.insert("solicitante_user_id".to_string(), RowValue::Unsigned(1));
+    let mut initial_fetched = HashMap::new();
+    initial_fetched.insert(CdcKey::uint(50), assign_row);
+    graph.record_query_results(
+        CrmTable::AsignarClientes,
+        &[CdcKey::uint(50)],
+        initial_fetched,
+    );
+
+    // 2. Programar padres salientes sin consultarlos aún
+    let to_expand = graph.schedule_missing_outgoing_parents(manifest);
+    assert!(to_expand.contains_key(&CrmTable::Users));
+    assert!(to_expand.contains_key(&CrmTable::ClientesCuentas));
+    assert!(graph
+        .scheduled_keys
+        .contains(&("users".to_string(), CdcKey::uint(1))));
+    assert!(graph
+        .scheduled_keys
+        .contains(&("clientes_cuentas".to_string(), CdcKey::uint(10))));
+
+    // Invariante crítica: un padre simplemente programado NO debe figurar como consultado ni ausente
+    assert!(!graph
+        .queried_keys
+        .contains(&("users".to_string(), CdcKey::uint(1))));
+    assert!(!graph
+        .queried_keys
+        .contains(&("clientes_cuentas".to_string(), CdcKey::uint(10))));
+    assert!(graph.confirmed_absent_keys.is_empty());
+    assert!(graph.take_unprobed_confirmed_absences().is_empty());
+
+    // 3. Simular consulta exitosa de users(1) existente: no genera ausencia confirmada
+    let mut user_row = DatabaseRow::new();
+    user_row.insert("id".to_string(), RowValue::Unsigned(1));
+    let mut users_fetched = HashMap::new();
+    users_fetched.insert(CdcKey::uint(1), user_row);
+    graph.record_query_results(CrmTable::Users, &[CdcKey::uint(1)], users_fetched);
+    assert!(graph
+        .queried_keys
+        .contains(&("users".to_string(), CdcKey::uint(1))));
+    assert!(graph
+        .source_rows
+        .contains_key(&("users".to_string(), CdcKey::uint(1))));
+    assert!(graph.confirmed_absent_keys.is_empty());
+    assert!(graph.take_unprobed_confirmed_absences().is_empty());
+
+    // 4. Simular consulta completada donde clientes_cuentas(10) sí está ausente
+    graph.record_query_results(
+        CrmTable::ClientesCuentas,
+        &[CdcKey::uint(10)],
+        HashMap::new(),
+    );
+    assert!(graph
+        .queried_keys
+        .contains(&("clientes_cuentas".to_string(), CdcKey::uint(10))));
+    assert!(graph
+        .confirmed_absent_keys
+        .contains(&("clientes_cuentas".to_string(), CdcKey::uint(10))));
+
+    // Debe inspeccionarse exactamente una vez
+    let unprobed = graph.take_unprobed_confirmed_absences();
+    assert_eq!(
+        unprobed,
+        vec![(CrmTable::ClientesCuentas, CdcKey::uint(10))]
+    );
+    assert!(graph.take_unprobed_confirmed_absences().is_empty());
+}
+
+#[test]
+fn rust16_transient_snapshot_error_classification() {
+    use kp_crm_sync::cdc::consumer::is_transient_snapshot_error;
+    use kp_crm_sync::error::{CdcError, ConfigError, DatabaseError, SyncAppError};
+
+    let tls_drop = SyncAppError::Database(DatabaseError::QueryFailed {
+        target: "ccd_cliente_cuenta batch".into(),
+        source: sqlx::Error::Protocol(
+            "peer closed connection without sending TLS close_notify".into(),
+        ),
+    });
+    assert!(is_transient_snapshot_error(&tls_drop));
+
+    let io_reset = SyncAppError::Database(DatabaseError::QueryFailed {
+        target: "clientes_cuentas batch".into(),
+        source: sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset by peer",
+        )),
+    });
+    assert!(is_transient_snapshot_error(&io_reset));
+
+    let pool_timeout = SyncAppError::Database(DatabaseError::TransactionError {
+        target: "snapshot_source".into(),
+        source: sqlx::Error::PoolTimedOut,
+    });
+    assert!(is_transient_snapshot_error(&pool_timeout));
+
+    let non_convergent = SyncAppError::Cdc(CdcError::ReadFailed(
+        "El grafo de dependencias no convergió tras 256 saltos".into(),
+    ));
+    assert!(!is_transient_snapshot_error(&non_convergent));
+
+    let manifest_err = SyncAppError::Cdc(CdcError::ReadFailed(
+        "manifest_sha256 inválido en origen".into(),
+    ));
+    assert!(!is_transient_snapshot_error(&manifest_err));
+
+    let auth_err = SyncAppError::Config(ConfigError::UnauthorizedSourceDatabase {
+        db_name: "otra_bd".into(),
+        authorized: vec!["kp_crm_cdc16_testing".into()],
+    });
+    assert!(!is_transient_snapshot_error(&auth_err));
+}
