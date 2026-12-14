@@ -535,9 +535,9 @@ async fn prod_v2_02_payments_linkage_opening_generation_excel_export_and_dec_to_
         "1500 (3 pagos 1001+1002+1003) + 200 (1004); excluye pago 1008 de diciembre 2026"
     );
 
-    // Verificar gestor resuelto = ASESOR UNO (no ZARA_ANTIGUO), FECHA_COMPRA dinámica y ESTADO_PAGO comercial
+    // Verificar gestor resuelto = ASESOR UNO (no ZARA_ANTIGUO), ESTADO_PAGO comercial y SITUACION efectiva
     let rows = sqlx::query(&format!(
-        "SELECT COSECHA, GESTOR_ASIGNADO, NUEVO_GESTOR, FECHA_COMPRA, ACUM_PAGO, ESTADO_PAGO, SITUACION, MC \
+        "SELECT COSECHA, GESTOR_ASIGNADO, NUEVO_GESTOR, ACUM_PAGO, ESTADO_PAGO, SITUACION, MC, CANAL, T_CANAL \
          FROM `{}`.asignaciones WHERE PERIODO = 202612 ORDER BY COSECHA ASC",
         cfg.reports_db
     ))
@@ -548,9 +548,18 @@ async fn prod_v2_02_payments_linkage_opening_generation_excel_export_and_dec_to_
     assert_eq!(rows[0].get::<String, _>("COSECHA"), "CAJAAQP1");
     assert_eq!(rows[0].get::<String, _>("GESTOR_ASIGNADO"), "ASESOR UNO");
     assert_eq!(rows[0].get::<String, _>("ESTADO_PAGO"), "2025");
+    assert_eq!(
+        rows[0].get::<String, _>("SITUACION"),
+        "DEJARON DE PAGAR EN 2025"
+    );
+    assert_eq!(rows[0].get::<String, _>("MC"), "CD+");
     assert_eq!(rows[1].get::<String, _>("COSECHA"), "CONFIANZA_2");
     assert_eq!(rows[1].get::<String, _>("GESTOR_ASIGNADO"), "ASESOR UNO");
     assert_eq!(rows[1].get::<String, _>("ESTADO_PAGO"), "NOV26");
+    assert_eq!(rows[1].get::<String, _>("SITUACION"), "VIENEN PAGANDO");
+    assert_eq!(rows[1].get::<String, _>("MC"), "CD+");
+    assert_eq!(rows[1].get::<String, _>("CANAL"), "INTERNO");
+    assert_eq!(rows[1].get::<String, _>("T_CANAL"), "KP INVEST");
     assert_eq!(
         rows[1].get::<Decimal, _>("ACUM_PAGO"),
         Decimal::from_str("1500.00").unwrap()
@@ -567,10 +576,11 @@ async fn prod_v2_02_payments_linkage_opening_generation_excel_export_and_dec_to_
     .get(0);
     assert_eq!(ctrl_cnt, 2);
 
-    // 5. Exportar archivo Excel real `.xlsx` y verificar 51 columnas y cabecera ZIP válida
+    // 5. Exportar archivo Excel real `.xlsx` en memoria constante y verificar 51 columnas y cabecera ZIP válida
     let out_file = Path::new("target/test-exports/ASIGNACION DICIEMBRE 2026.xlsx");
     let exp = AsignacionesExcelExporter::export_period(
         &pools.target,
+        &cfg.target_schema,
         &cfg.reports_db,
         202612,
         Some(out_file),
@@ -631,4 +641,277 @@ async fn prod_v2_02_payments_linkage_opening_generation_excel_export_and_dec_to_
     .execute(&pools.target)
     .await
     .unwrap();
+}
+
+/// Prueba integrada del cierre RUST-PROD-03:
+/// 1. `JUDICIAL` (`Alfredo Takach`, `Susana Alvarado`) se clasifica en `CANAL='INTERNO', T_CANAL='JUDICIAL', META=0.00`.
+/// 2. `OUT` (`ESCALL`) se clasifica en `CANAL='EXTERNO', T_CANAL='OUT'`.
+/// 3. Promesa aprobada incumplida (`< 202612`) clasifica `SITUACION='INCUMPLIDO NOV26', MC='CD+'`;
+///    promesa futura (`>= 202612`) NO se clasifica como incumplida.
+/// 4. `ReportExecutor::refresh_nuevo_gestor_incremental_with_active_period` dispara automáticamente
+///    `recalculate_metas_for_groups` para gestor anterior y gestor nuevo sin tocar grupos ajenos.
+/// 5. Reejecutar `INSERT IGNORE` sobre `asignaciones_metas_reglas` NO sobrescribe reglas modificadas.
+#[tokio::test]
+async fn prod_v2_03_judicial_promises_incremental_executor_and_insert_ignore() {
+    let (cfg, pools) = reset_prod_v2_lab().await;
+    seed_31_rules_and_eligibles(&pools.target, &cfg.reports_db, 202612).await;
+
+    // Verificar protección INSERT IGNORE sobre reglas modificadas
+    sqlx::query(&format!(
+        "UPDATE `{}`.asignaciones_metas_reglas SET META = 42000.00 \
+         WHERE PERIODO = 202612 AND T_CANAL = 'KP INVEST' AND COSECHA IS NULL",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "INSERT IGNORE INTO `{}`.asignaciones_metas_reglas (PERIODO, T_CANAL, COSECHA, ALCANCE, META, ACTIVO) \
+         VALUES (202612, 'KP INVEST', NULL, 'POR_ASESOR', 36000.00, 1)",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    let preserved_meta: Decimal = sqlx::query_scalar(&format!(
+        "SELECT META FROM `{}`.asignaciones_metas_reglas \
+         WHERE PERIODO = 202612 AND T_CANAL = 'KP INVEST' AND COSECHA IS NULL",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(
+        preserved_meta,
+        Decimal::from_str("42000.00").unwrap(),
+        "INSERT IGNORE no debe sobrescribir metas comerciales modificadas"
+    );
+    // Restaurar a 36000.00 para las aserciones de distribución
+    sqlx::query(&format!(
+        "UPDATE `{}`.asignaciones_metas_reglas SET META = 36000.00 \
+         WHERE PERIODO = 202612 AND T_CANAL = 'KP INVEST' AND COSECHA IS NULL",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    // Limpiar tablas de réplica necesarias
+    for tbl in [
+        "promesa_operaciones",
+        "promesas_pago",
+        "pagos",
+        "asignar_clientes",
+        "clientes_cuentas",
+        "users",
+    ] {
+        let _ = sqlx::query(&format!("DELETE FROM `{}`.`{}`", cfg.target_schema, tbl))
+            .execute(&pools.target)
+            .await;
+    }
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.users (id, name, email, role, active) VALUES \
+         (1, 'ASESOR UNO', 'u1@kp.pe', 'asesor', 1), \
+         (2, 'ASESOR DOS', 'u2@kp.pe', 'asesor', 1), \
+         (3, 'Alfredo Takach', 'at@kp.pe', 'asesor', 1), \
+         (4, 'ESCALL', 'escall@kp.pe', 'asesor', 1)",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.clientes_cuentas (id, numdoc, operacion, entidad, cosecha, nombre, dpto, fecha_compra, deuda_capital, interes, deuda_total) VALUES \
+         (201, '00111111', 'OP201', 'ENT_A', 'CONFIANZA_2', 'CLI PROM INCUMP', 'LIMA', '2024-03-15', 1000.00, 0.00, 1000.00), \
+         (202, '00222222', 'OP202', 'ENT_A', 'CONFIANZA_2', 'CLI PROM FUTURA', 'LIMA', '2024-03-15', 1000.00, 0.00, 1000.00), \
+         (203, '00333333', 'OP203', 'ENT_A', 'CONFIANZA_2', 'CLI JUDICIAL', 'LIMA', '2024-03-15', 5000.00, 0.00, 5000.00), \
+         (204, '00444444', 'OP204', 'ENT_A', 'CAJAAQP1', 'CLI OUT ESCALL', 'LIMA', '2024-03-15', 2000.00, 0.00, 2000.00)",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignar_clientes (id, numdoc, operacion, cliente_cuenta_id, name, asesor_destino_user_id, fecha_solicitud, estado, origen) VALUES \
+         (21, '00111111', 'OP201', 201, 'ASESOR UNO', 1, '2026-11-10 10:00:00', 'aprobada', 'carga_masiva'), \
+         (22, '00222222', 'OP202', 202, 'ASESOR UNO', 1, '2026-11-10 10:00:00', 'aprobada', 'carga_masiva'), \
+         (23, '00333333', 'OP203', 203, 'Alfredo Takach', 3, '2026-11-10 10:00:00', 'aprobada', 'carga_masiva'), \
+         (24, '00444444', 'OP204', 204, 'ESCALL', 4, '2026-11-10 10:00:00', 'aprobada', 'carga_masiva')",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    // Promesa aprobada incumplida en noviembre 2026 para 00111111; promesa futura en dic 2026 para 00222222
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.promesas_pago (id, numdoc, operacion, fecha_promesa, fecha_pago, monto, workflow_estado, tipo, estado) VALUES \
+         (501, '00111111', 'OP201', '2026-11-15', '2026-11-20', 300.00, 'aprobada', 'parcial', 'incumplida'), \
+         (502, '00222222', 'OP202', '2026-12-20', '2026-12-25', 300.00, 'aprobada', 'parcial', 'pendiente')",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.promesa_operaciones (id, promesa_id, operacion) VALUES (601, 501, 'OP201'), (602, 502, 'OP202')",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    // Generar fotografía 202612
+    AsignacionesV2Generator::run(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.reports_db,
+        202612,
+        202612,
+        false,
+    )
+    .await
+    .unwrap();
+
+    // Verificar JUDICIAL, OUT y promesas incumplidas vs futuras
+    let check_rows = sqlx::query(&format!(
+        "SELECT DOCUMENTO, CANAL, T_CANAL, META, SITUACION, MC \
+         FROM `{}`.asignaciones WHERE PERIODO = 202612 ORDER BY DOCUMENTO ASC",
+        cfg.reports_db
+    ))
+    .fetch_all(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(check_rows.len(), 4);
+    // 00111111: promesa aprobada incumplida NOV26 -> INCUMPLIDO NOV26 / CD+, meta = 18000 (50% de 36000)
+    assert_eq!(
+        check_rows[0].get::<String, _>("SITUACION"),
+        "INCUMPLIDO NOV26"
+    );
+    assert_eq!(check_rows[0].get::<String, _>("MC"), "CD+");
+    assert_eq!(
+        check_rows[0].get::<Decimal, _>("META"),
+        Decimal::from_str("18000.00").unwrap()
+    );
+    // 00222222: promesa futura NO incumplida -> SIN GESTION / SG, meta = 18000
+    assert_eq!(check_rows[1].get::<String, _>("SITUACION"), "SIN GESTION");
+    assert_eq!(check_rows[1].get::<String, _>("MC"), "SG");
+    assert_eq!(
+        check_rows[1].get::<Decimal, _>("META"),
+        Decimal::from_str("18000.00").unwrap()
+    );
+    // 00333333: Alfredo Takach -> CANAL=INTERNO, T_CANAL=JUDICIAL, META=0.00
+    assert_eq!(check_rows[2].get::<String, _>("CANAL"), "INTERNO");
+    assert_eq!(check_rows[2].get::<String, _>("T_CANAL"), "JUDICIAL");
+    assert_eq!(
+        check_rows[2].get::<Decimal, _>("META"),
+        Decimal::from_str("0.00").unwrap()
+    );
+    // 00444444: ESCALL -> CANAL=EXTERNO, T_CANAL=OUT, META=2000.00 (CAJAAQP1)
+    assert_eq!(check_rows[3].get::<String, _>("CANAL"), "EXTERNO");
+    assert_eq!(check_rows[3].get::<String, _>("T_CANAL"), "OUT");
+    assert_eq!(
+        check_rows[3].get::<Decimal, _>("META"),
+        Decimal::from_str("2000.00").unwrap()
+    );
+
+    // Ahora simular reasignación de 00222222 de ASESOR UNO -> ASESOR DOS y ejecutar ReportExecutor incremental real!
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignar_clientes (id, numdoc, operacion, cliente_cuenta_id, name, asesor_destino_user_id, fecha_solicitud, estado, origen) VALUES \
+         (25, '00222222', 'OP202', 202, 'ASESOR DOS', 2, '2026-12-05 12:00:00', 'aprobada', 'carga_masiva')",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    use kp_crm_sync::reports::{AffectedClientGroup, ReportExecutor};
+    let inc_summary = ReportExecutor::refresh_nuevo_gestor_incremental_with_active_period(
+        &pools.target,
+        &cfg.reports_db,
+        202612,
+        &[202612],
+        true,
+        &uuid::Uuid::new_v4().to_string(),
+        &[AffectedClientGroup {
+            numdoc: "00222222".into(),
+            entidad: Some("ENT_A".into()),
+            cosecha: Some("CONFIANZA_2".into()),
+        }],
+        202612,
+    )
+    .await
+    .unwrap();
+    assert_eq!(inc_summary.actualizados, 1);
+
+    // Verificar que ReportExecutor disparó automáticamente recalculate_metas_for_groups:
+    // Ahora 00111111 (único cliente de ASESOR UNO) tiene META = 36000.00 y
+    // 00222222 (único cliente de ASESOR DOS) tiene META = 36000.00!
+    let meta_u1: Decimal = sqlx::query_scalar(&format!(
+        "SELECT META FROM `{}`.asignaciones WHERE PERIODO = 202612 AND DOCUMENTO = '00111111'",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    let meta_u2: Decimal = sqlx::query_scalar(&format!(
+        "SELECT META FROM `{}`.asignaciones WHERE PERIODO = 202612 AND DOCUMENTO = '00222222'",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(meta_u1, Decimal::from_str("36000.00").unwrap());
+    assert_eq!(meta_u2, Decimal::from_str("36000.00").unwrap());
+}
+
+/// Benchmark real de memoria constante del exportador Excel con 238,712 filas × 51 columnas
+/// (volumen exacto de producción de diciembre 2026). Mide VmHWM (peak RSS en Linux) y duración.
+#[test]
+fn prod_v2_04_excel_constant_memory_benchmark_238712_rows() {
+    let out_file = Path::new("target/test-exports/BENCHMARK_238712_FILAS.xlsx");
+    let summary = AsignacionesExcelExporter::export_synthetic_constant_memory_benchmark(
+        out_file, 202612, 238_712,
+    )
+    .unwrap();
+
+    assert_eq!(summary.total_rows, 238_712);
+    assert_eq!(summary.total_columns, 51);
+    let meta_fs = std::fs::metadata(out_file).unwrap();
+    assert!(
+        meta_fs.len() > 1_000_000,
+        "El XLSX de 238,712 filas debe ser válido y > 1 MB"
+    );
+
+    let mut vm_hwm_kb: Option<u64> = None;
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                if let Some(num_str) = rest.split_whitespace().next() {
+                    vm_hwm_kb = num_str.parse::<u64>().ok();
+                }
+            }
+        }
+    }
+
+    eprintln!(
+        "[BENCHMARK EXCEL 238712x51] rows={}, cols={}, elapsed_ms={}, file_bytes={}, VmHWM_KB={:?}",
+        summary.total_rows,
+        summary.total_columns,
+        summary.elapsed_ms,
+        meta_fs.len(),
+        vm_hwm_kb
+    );
+    if let Some(kb) = vm_hwm_kb {
+        assert!(
+            kb < 512 * 1024,
+            "Peak RSS (VmHWM={} KB) debe mantenerse por debajo de 512 MB en VPS de 2 GB RAM",
+            kb
+        );
+    }
+
+    let _ = std::fs::remove_file(out_file);
 }

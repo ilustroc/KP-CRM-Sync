@@ -1,7 +1,7 @@
 use crate::error::{DatabaseError, ReportError, Result};
 use crate::reports::asignaciones_v2::{
-    build_payment_columns_layout, excel_filename_for_period, mejor_gestion_header,
-    PaymentColumnSpec,
+    build_payment_columns_layout, excel_filename_for_period, mejor_gestion_header, normalize_label,
+    previous_n_periods, PaymentColumnSpec,
 };
 use crate::reports::PeriodManager;
 use chrono::{Datelike, NaiveDate};
@@ -84,10 +84,17 @@ pub struct AsignacionesExcelExporter;
 
 impl AsignacionesExcelExporter {
     /// Exporta la asignación mensual completa (todos los canales) a un archivo `.xlsx`
-    /// paginando secuencialmente por `ID` (`WHERE PERIODO = ? AND ID > ? ORDER BY ID ASC LIMIT 5000`)
-    /// para operar con bajo consumo de memoria en VPS de 1 vCPU / 2 GB RAM.
+    /// utilizando escritura streaming de memoria constante (`add_worksheet_with_constant_memory`)
+    /// y paginación secuencial por `ID` (`WHERE PERIODO = ? AND ID > ? ORDER BY ID ASC LIMIT 5000`)
+    /// para operar con bajo consumo de RAM en VPS de 1 vCPU / 2 GB RAM.
+    ///
+    /// Resuelve dinámicamente:
+    /// - `FECHA_COMPRA` desde `{replica_schema}.clientes_cuentas.fecha_compra` por `(entidad, cosecha)`
+    /// - `DEPARTAMENTO` (columna física real de producción)
+    /// - `MEJOR_GESTION_<MES_ANTERIOR>` si existe en `asignaciones`, con fallback a `MEJOR_GESTION_NOVIEMBRE` o `NULL`.
     pub async fn export_period(
         target_pool: &MySqlPool,
+        replica_schema: &str,
         reports_db: &str,
         periodo: u32,
         output_path: Option<&Path>,
@@ -108,8 +115,72 @@ impl AsignacionesExcelExporter {
             }
         }
 
+        // Precargar `fecha_compra` por (ENTIDAD, COSECHA) desde `{replica_schema}.clientes_cuentas`
+        let fc_rows = sqlx::query(&format!(
+            "SELECT COALESCE(entidad, '') AS ent, COALESCE(cosecha, '') AS cos, MIN(fecha_compra) AS fc \
+             FROM `{replica_schema}`.`clientes_cuentas` \
+             WHERE fecha_compra IS NOT NULL \
+             GROUP BY COALESCE(entidad, ''), COALESCE(cosecha, '')"
+        ))
+        .fetch_all(target_pool)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{replica_schema}.clientes_cuentas fecha_compra lookup"),
+            source: e,
+        })?;
+        let mut fecha_compra_map: HashMap<(String, String), NaiveDate> =
+            HashMap::with_capacity(fc_rows.len());
+        for r in fc_rows {
+            let ent: String = r.get("ent");
+            let cos: String = r.get("cos");
+            if let Some(fc) = r.try_get::<Option<NaiveDate>, _>("fc").ok().flatten() {
+                fecha_compra_map.insert((normalize_label(&ent), normalize_label(&cos)), fc);
+            }
+        }
+
+        // Detectar columna física disponible para `MEJOR GESTION <MES_ANTERIOR>`
+        let prev_period = previous_n_periods(periodo, 1)?[0];
+        let prev_month_name = [
+            "ENERO",
+            "FEBRERO",
+            "MARZO",
+            "ABRIL",
+            "MAYO",
+            "JUNIO",
+            "JULIO",
+            "AGOSTO",
+            "SEPTIEMBRE",
+            "OCTUBRE",
+            "NOVIEMBRE",
+            "DICIEMBRE",
+        ][((prev_period % 100) - 1) as usize];
+        let desired_mg_col = format!("MEJOR_GESTION_{prev_month_name}");
+        let available_cols: Vec<String> = sqlx::query_scalar(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'asignaciones'",
+        )
+        .bind(reports_db)
+        .fetch_all(target_pool)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones columns inspect"),
+            source: e,
+        })?;
+        let has_col = |name: &str| available_cols.iter().any(|c| c.eq_ignore_ascii_case(name));
+        let mg_select_expr = if has_col(&desired_mg_col) {
+            format!("`{desired_mg_col}` AS MEJOR_GESTION_MES")
+        } else if has_col("MEJOR_GESTION_NOVIEMBRE") {
+            "`MEJOR_GESTION_NOVIEMBRE` AS MEJOR_GESTION_MES".to_string()
+        } else if has_col("MEJOR_GESTION_MES") {
+            "`MEJOR_GESTION_MES` AS MEJOR_GESTION_MES".to_string()
+        } else {
+            "CAST(NULL AS CHAR(150)) AS MEJOR_GESTION_MES".to_string()
+        };
+
         let mut workbook = Workbook::new();
-        let worksheet = workbook.add_worksheet();
+        let worksheet = workbook
+            .add_worksheet_with_constant_memory()
+            .map_err(|e| ReportError::ExecutionFailed(format!("Error creando hoja Excel: {e}")))?;
         worksheet.set_name("ASIGNACION").map_err(|e| {
             ReportError::ExecutionFailed(format!("Error nombrando hoja Excel: {e}"))
         })?;
@@ -137,10 +208,10 @@ impl AsignacionesExcelExporter {
         loop {
             let batch = sqlx::query(&format!(
                 "SELECT \
-                     ID, CADENA, FECHA_COMPRA, DOCUMENTO, TITULAR, FLG_CLIENTES, FLG_CUENTAS, \
-                     TIPO_MONTO, ANIO_CASTIGO, DPTO, ZONA, R_KAPITAL, EDAD, SEXO, ESTADO_CIVIL, \
+                     ID, CADENA, DOCUMENTO, TITULAR, FLG_CLIENTES, FLG_CUENTAS, \
+                     TIPO_MONTO, ANIO_CASTIGO, DEPARTAMENTO, ZONA, R_KAPITAL, EDAD, SEXO, ESTADO_CIVIL, \
                      SEGMENTO, SUBSEGMENTO, MC, SITUACION, MEJOR_REACCION, ULTIMA_GESTION, \
-                     MEJOR_GESTION_MES, CEL1, CEL2, CEL3, ORIGEN, ENTIDAD, COSECHA, \
+                     {mg_select_expr}, CEL1, CEL2, CEL3, ORIGEN, ENTIDAD, COSECHA, \
                      CANAL, T_CANAL, GESTOR_ASIGNADO, NUEVO_GESTOR, META, DEUDA_CAPITAL, \
                      INTERES, DEUDA_TOTAL, ACUM_PAGO, ESTADO_PAGO \
                  FROM `{reports_db}`.`asignaciones` \
@@ -195,17 +266,52 @@ impl AsignacionesExcelExporter {
             for r in batch {
                 let rid: u64 = r.get("ID");
                 let cadena: Option<String> = r.try_get("CADENA").ok().flatten();
-                let fecha_compra: Option<NaiveDate> = r.try_get("FECHA_COMPRA").ok().flatten();
+                let entidad: Option<String> = r.try_get("ENTIDAD").ok().flatten();
+                let cosecha: Option<String> = r.try_get("COSECHA").ok().flatten();
+                let fecha_compra: Option<NaiveDate> = fecha_compra_map
+                    .get(&(
+                        normalize_label(entidad.as_deref().unwrap_or("")),
+                        normalize_label(cosecha.as_deref().unwrap_or("")),
+                    ))
+                    .copied();
                 let documento: String = r.get("DOCUMENTO");
                 let titular: Option<String> = r.try_get("TITULAR").ok().flatten();
-                let flg_clientes: i32 = r.try_get("FLG_CLIENTES").unwrap_or(1);
-                let flg_cuentas: i32 = r.try_get("FLG_CUENTAS").unwrap_or(1);
+                let flg_clientes: i32 = r
+                    .try_get::<u8, _>("FLG_CLIENTES")
+                    .map(i32::from)
+                    .or_else(|_| r.try_get::<i32, _>("FLG_CLIENTES"))
+                    .unwrap_or(1);
+                let flg_cuentas: i32 = r
+                    .try_get::<u8, _>("FLG_CUENTAS")
+                    .map(i32::from)
+                    .or_else(|_| r.try_get::<i32, _>("FLG_CUENTAS"))
+                    .unwrap_or(1);
                 let tipo_monto: Option<String> = r.try_get("TIPO_MONTO").ok().flatten();
-                let anio_castigo: Option<i16> = r.try_get("ANIO_CASTIGO").ok().flatten();
-                let dpto: Option<String> = r.try_get("DPTO").ok().flatten();
+                let anio_castigo: Option<i32> = r
+                    .try_get::<Option<u16>, _>("ANIO_CASTIGO")
+                    .ok()
+                    .flatten()
+                    .map(i32::from)
+                    .or_else(|| {
+                        r.try_get::<Option<i16>, _>("ANIO_CASTIGO")
+                            .ok()
+                            .flatten()
+                            .map(i32::from)
+                    });
+                let dpto: Option<String> = r.try_get("DEPARTAMENTO").ok().flatten();
                 let zona: Option<String> = r.try_get("ZONA").ok().flatten();
                 let r_kapital: Option<String> = r.try_get("R_KAPITAL").ok().flatten();
-                let edad: Option<i16> = r.try_get("EDAD").ok().flatten();
+                let edad: Option<i32> = r
+                    .try_get::<Option<u8>, _>("EDAD")
+                    .ok()
+                    .flatten()
+                    .map(i32::from)
+                    .or_else(|| {
+                        r.try_get::<Option<i16>, _>("EDAD")
+                            .ok()
+                            .flatten()
+                            .map(i32::from)
+                    });
                 let sexo: Option<String> = r.try_get("SEXO").ok().flatten();
                 let estado_civil: Option<String> = r.try_get("ESTADO_CIVIL").ok().flatten();
                 let segmento: Option<String> = r.try_get("SEGMENTO").ok().flatten();
@@ -220,8 +326,6 @@ impl AsignacionesExcelExporter {
                 let cel2: Option<String> = r.try_get("CEL2").ok().flatten();
                 let cel3: Option<String> = r.try_get("CEL3").ok().flatten();
                 let origen: Option<String> = r.try_get("ORIGEN").ok().flatten();
-                let entidad: Option<String> = r.try_get("ENTIDAD").ok().flatten();
-                let cosecha: Option<String> = r.try_get("COSECHA").ok().flatten();
                 let canal: Option<String> = r.try_get("CANAL").ok().flatten();
                 let t_canal: Option<String> = r.try_get("T_CANAL").ok().flatten();
                 let gestor_asignado: String = r.get("GESTOR_ASIGNADO");
@@ -440,6 +544,223 @@ impl AsignacionesExcelExporter {
             periodo,
             output_path: final_path.to_string_lossy().to_string(),
             total_rows: u64::from(row_num.saturating_sub(1)),
+            total_columns: headers.len(),
+            headers,
+            total_meta,
+            total_capital,
+            total_acum_pago,
+            elapsed_ms: start.elapsed().as_millis(),
+        })
+    }
+
+    /// Benchmark de exportación streaming en memoria constante (`add_worksheet_with_constant_memory`)
+    /// para validar consumo real de RAM y tiempo con volumen productivo (238,712 filas × 51 columnas).
+    pub fn export_synthetic_constant_memory_benchmark(
+        output_path: &Path,
+        periodo: u32,
+        row_count: u32,
+    ) -> Result<ExcelExportSummary> {
+        let start = Instant::now();
+        let (headers, pay_cols) = build_excel_headers(periodo)?;
+        if let Some(parent) = output_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+
+        let mut workbook = Workbook::new();
+        let worksheet = workbook
+            .add_worksheet_with_constant_memory()
+            .map_err(|e| ReportError::ExecutionFailed(format!("Error creando hoja Excel: {e}")))?;
+        worksheet.set_name("ASIGNACION").map_err(|e| {
+            ReportError::ExecutionFailed(format!("Error nombrando hoja Excel: {e}"))
+        })?;
+
+        let header_fmt = Format::new().set_bold();
+        let date_fmt = Format::new().set_num_format("dd/mm/yyyy");
+        let money_fmt = Format::new().set_num_format("#,##0.00");
+        let int_fmt = Format::new().set_num_format("0");
+        let text_fmt = Format::new().set_num_format("@");
+
+        for (col_idx, title) in headers.iter().enumerate() {
+            worksheet
+                .write_string_with_format(0, col_idx as u16, title, &header_fmt)
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+        }
+
+        let sample_date = ExcelDateTime::from_ymd(2024, 6, 15)
+            .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+        let mut total_meta = Decimal::ZERO;
+        let mut total_capital = Decimal::ZERO;
+        let mut total_acum_pago = Decimal::ZERO;
+        let row_meta = Decimal::new(15025, 2);
+        let row_cap = Decimal::new(375925, 2);
+        let row_pay = Decimal::new(50000, 2);
+
+        for r_idx in 1..=row_count {
+            let mut col: u16 = 0;
+            let doc = format!("{:08}", r_idx);
+            let cadena = format!("{doc}-MIBANCO-MIBANCO1");
+            worksheet
+                .write_string(r_idx, col, &cadena)
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_datetime_with_format(r_idx, col, &sample_date, &date_fmt)
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_string_with_format(r_idx, col, &doc, &text_fmt)
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_string(r_idx, col, "CLIENTE BENCHMARK")
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_number_with_format(r_idx, col, 1.0, &int_fmt)
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_number_with_format(r_idx, col, 1.0, &int_fmt)
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_string(r_idx, col, "MEDIANO")
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_number_with_format(r_idx, col, 2022.0, &int_fmt)
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_string(r_idx, col, "LIMA")
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_string(r_idx, col, "LIMA METROPOLITANA")
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_string(r_idx, col, "1001-5000")
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_number_with_format(r_idx, col, 38.0, &int_fmt)
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_string(r_idx, col, "M")
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_string(r_idx, col, "SOLTERO")
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            // SEGMENTO, SUBSEGMENTO = NULL (empty)
+            col += 2;
+            worksheet
+                .write_string(r_idx, col, "CD+")
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_string(r_idx, col, "VIENEN PAGANDO")
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_string(r_idx, col, "NEGOCIACION")
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_string(r_idx, col, "NEGOCIACION")
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_string(r_idx, col, "NEGOCIACION")
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_string_with_format(r_idx, col, "999888777", &text_fmt)
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            // CEL2, CEL3 empty
+            col += 2;
+            worksheet
+                .write_string(r_idx, col, "CARTERA")
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_string(r_idx, col, "MIBANCO")
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_string(r_idx, col, "MIBANCO1")
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_string(r_idx, col, "INTERNO")
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_string(r_idx, col, "KP INVEST")
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_string(r_idx, col, "Akemy Flores")
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_string(r_idx, col, "Akemy Flores")
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+
+            for val in [150.25_f64, 3759.25_f64, 120.0_f64, 3879.25_f64] {
+                worksheet
+                    .write_number_with_format(r_idx, col, val, &money_fmt)
+                    .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+                col += 1;
+            }
+
+            for idx in 0..pay_cols.len() {
+                let v = if idx + 1 == pay_cols.len() {
+                    500.0
+                } else {
+                    0.0
+                };
+                worksheet
+                    .write_number_with_format(r_idx, col, v, &money_fmt)
+                    .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+                col += 1;
+            }
+            worksheet
+                .write_number_with_format(r_idx, col, 500.0, &money_fmt)
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+            col += 1;
+            worksheet
+                .write_string(r_idx, col, "NOV26")
+                .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+
+            total_meta += row_meta;
+            total_capital += row_cap;
+            total_acum_pago += row_pay;
+        }
+
+        worksheet
+            .set_freeze_panes(1, 0)
+            .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+        let last_col = (headers.len().saturating_sub(1)) as u16;
+        worksheet
+            .autofilter(0, 0, row_count, last_col)
+            .map_err(|e| ReportError::ExecutionFailed(e.to_string()))?;
+
+        workbook
+            .save(output_path)
+            .map_err(|e| ReportError::ExecutionFailed(format!("Error guardando Excel: {e}")))?;
+
+        Ok(ExcelExportSummary {
+            periodo,
+            output_path: output_path.to_string_lossy().to_string(),
+            total_rows: u64::from(row_count),
             total_columns: headers.len(),
             headers,
             total_meta,

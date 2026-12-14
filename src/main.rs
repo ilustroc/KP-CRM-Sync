@@ -659,6 +659,7 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
             let out_path = args.output.as_deref().map(std::path::Path::new);
             let summary = reports::AsignacionesExcelExporter::export_period(
                 &target_pool,
+                &config.target_schema,
                 &config.reports_db,
                 periodo,
                 out_path,

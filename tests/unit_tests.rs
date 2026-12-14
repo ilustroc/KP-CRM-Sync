@@ -1153,4 +1153,102 @@ fn asignaciones_v2_rust_prod_03_metas_payments_mc_and_excel_headers() {
     let (_, unk_mc, is_unk) = resolve_situacion_and_mc(Some("TIPIFICACION_NUEVA_XYZ"), &empty_cat);
     assert!(unk_mc.is_none());
     assert!(is_unk);
+
+    // 7. Clasificación real CANAL / T_CANAL (JUDICIAL nunca es KP INVEST; OUT es EXTERNO/OUT)
+    use kp_crm_sync::reports::{classify_canal_and_t_canal, classify_effective_situacion};
+    assert_eq!(
+        classify_canal_and_t_canal("Alfredo Takach"),
+        ("INTERNO", TCanal::Judicial)
+    );
+    assert_eq!(
+        classify_canal_and_t_canal("Susana Alvarado"),
+        ("INTERNO", TCanal::Judicial)
+    );
+    assert_eq!(
+        classify_canal_and_t_canal("ESCALL"),
+        ("EXTERNO", TCanal::Out)
+    );
+    assert_eq!(classify_canal_and_t_canal("BKC"), ("EXTERNO", TCanal::Out));
+    assert_eq!(classify_canal_and_t_canal("JyC"), ("EXTERNO", TCanal::Out));
+    assert_eq!(
+        classify_canal_and_t_canal("Akemy Flores"),
+        ("INTERNO", TCanal::KpInvest)
+    );
+
+    // 8. Clasificación efectiva de SITUACION por prioridad: pagos -> promesas incumplidas -> MEJOR_REACCION -> fallback
+    assert_eq!(
+        classify_effective_situacion(
+            202612,
+            Some(202611),
+            Some(202610),
+            Some("NO_CONTESTA"),
+            None,
+            &empty_cat
+        )
+        .unwrap(),
+        (
+            "VIENEN PAGANDO".to_string(),
+            Some(CategoriaMc::CdPlus),
+            false
+        )
+    );
+    assert_eq!(
+        classify_effective_situacion(
+            202612,
+            Some(202610),
+            None,
+            Some("NO_CONTESTA"),
+            None,
+            &empty_cat
+        )
+        .unwrap(),
+        (
+            "DEJARON DE PAGAR EN OCT26".to_string(),
+            Some(CategoriaMc::CdPlus),
+            false
+        )
+    );
+    assert_eq!(
+        classify_effective_situacion(202612, Some(202508), None, None, None, &empty_cat).unwrap(),
+        (
+            "DEJARON DE PAGAR EN 2025".to_string(),
+            Some(CategoriaMc::CdPlus),
+            false
+        )
+    );
+    assert_eq!(
+        classify_effective_situacion(
+            202612,
+            None,
+            Some(202611),
+            Some("NO_CONTESTA"),
+            None,
+            &empty_cat
+        )
+        .unwrap(),
+        (
+            "INCUMPLIDO NOV26".to_string(),
+            Some(CategoriaMc::CdPlus),
+            false
+        )
+    );
+    // Promesa futura (>= 202612) NO debe clasificarse como incumplida
+    assert_eq!(
+        classify_effective_situacion(
+            202612,
+            None,
+            Some(202612),
+            Some("NO_CONTESTA"),
+            None,
+            &empty_cat
+        )
+        .unwrap(),
+        ("NO_CONTESTA".to_string(), Some(CategoriaMc::Nc), false)
+    );
+    // Sin pagos, sin promesas incumplidas, sin MEJOR_REACCION -> SIN GESTION / SG
+    assert_eq!(
+        classify_effective_situacion(202612, None, None, Some("SIN GESTION"), None, &empty_cat)
+            .unwrap(),
+        ("SIN GESTION".to_string(), Some(CategoriaMc::Sg), false)
+    );
 }
