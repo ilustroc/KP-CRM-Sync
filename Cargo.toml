@@ -41,7 +41,6 @@ hex = "0.4"
 dotenvy = "0.15"
 async-trait = "0.1"
 url = "2.5"
-rust_xlsxwriter = { version = "0.106", features = ["chrono", "constant_memory"] }
 
 [dev-dependencies]
 tokio-test = "0.4"

@@ -131,6 +131,13 @@ WITH `p_activo` AS (
         SUM(`pg`.`monto_pagado`) AS `monto`,
         SUM(CASE
             WHEN (`pg`.`created_at` >= (`pa`.`inicio_mes` + INTERVAL 5 HOUR))
+             AND NOT EXISTS (
+                 SELECT 1
+                 FROM `kp_reportes`.`asignaciones_pagos_vinculados` `pv`
+                 WHERE `pv`.`PERIODO` = `pa`.`periodo`
+                   AND `pv`.`PAGO_ID` = `pg`.`id`
+                   AND `pv`.`ESTADO_VINCULO` = 'VINCULADO'
+             )
             THEN `pg`.`monto_pagado`
             ELSE 0
         END) AS `tarde`,
@@ -157,16 +164,19 @@ WITH `p_activo` AS (
         `a`.`ID` AS `ID`,
         `a`.`PERIODO` AS `PERIODO`,
         `a`.`NUEVO_GESTOR` AS `GESTOR_BASE`,
-        `a`.`PAG_NOV26` AS `PAGO_BASE`,
-        `a`.`ACUM_PAGO` AS `ACUM_BASE`,
+        COALESCE(`pq`.`PAG_M1`, `a`.`PAG_NOV26`, 0.00) AS `PAGO_BASE`,
+        COALESCE(`pq`.`ACUM_PAGO`, `a`.`ACUM_PAGO`, 0.00) AS `ACUM_BASE`,
         `a`.`ESTADO_PAGO` AS `ESTADO_BASE`,
+        COALESCE(`pq`.`ETIQUETA_ESTADO_M1`, DATE_FORMAT(`pa`.`inicio_mes` - INTERVAL 1 MONTH, '%Y%m')) AS `ESTADO_M1_DINAMICO`,
         `g`.`gestor` AS `gestor_calculado`,
         `p`.`total_nov` AS `total_nov`,
         `p`.`tarde_nov` AS `tarde_nov`,
         (CASE WHEN ((`g`.`cuentas` = `a`.`FLG_CUENTAS`) AND (`g`.`conocidas` = `g`.`cuentas`) AND (`g`.`distintos` = 1)) THEN 'OK' ELSE 'REVISAR GESTOR' END) AS `CONTROL_GESTOR`,
-        (CASE WHEN ((`p`.`reporte_id` IS NULL) OR (`p`.`ambiguos` <> 0) OR (`a`.`PAG_NOV26` IS NULL) OR (`a`.`ACUM_PAGO` IS NULL) OR (`p`.`total_nov` < `a`.`PAG_NOV26`) OR ((`p`.`total_nov` - `a`.`PAG_NOV26`) > GREATEST(`p`.`tarde_nov`, 0))) THEN 'REVISAR PAGO' ELSE 'OK' END) AS `CONTROL_PAGO`
+        (CASE WHEN ((`p`.`reporte_id` IS NULL) OR (`p`.`ambiguos` <> 0) OR (COALESCE(`pq`.`PAG_M1`, `a`.`PAG_NOV26`) IS NULL) OR (COALESCE(`pq`.`ACUM_PAGO`, `a`.`ACUM_PAGO`) IS NULL) OR (`p`.`total_nov` < COALESCE(`pq`.`PAG_M1`, `a`.`PAG_NOV26`, 0.00)) OR ((`p`.`total_nov` - COALESCE(`pq`.`PAG_M1`, `a`.`PAG_NOV26`, 0.00)) > GREATEST(`p`.`tarde_nov`, 0))) THEN 'REVISAR PAGO' ELSE 'OK' END) AS `CONTROL_PAGO`
     FROM `kp_reportes`.`asignaciones` `a`
     JOIN `p_activo` `pa` ON (`a`.`PERIODO` = `pa`.`periodo`)
+    LEFT JOIN `kp_reportes`.`asignaciones_pagos_resumen_pq` `pq`
+        ON (`pq`.`PERIODO` = `a`.`PERIODO`) AND (`pq`.`REPORTE_ID` = `a`.`ID`)
     LEFT JOIN `gestores` `g` ON (`g`.`reporte_id` = `a`.`ID`)
     LEFT JOIN `pagos_grupo` `p` ON (`p`.`reporte_id` = `a`.`ID`)
 )
@@ -185,7 +195,7 @@ SELECT
     (CASE WHEN (`evaluacion`.`CONTROL_PAGO` = 'OK') THEN (`evaluacion`.`total_nov` - `evaluacion`.`PAGO_BASE`) ELSE 0 END) AS `DELTA_NOV`,
     (CASE WHEN (`evaluacion`.`CONTROL_PAGO` = 'OK') THEN `evaluacion`.`total_nov` ELSE `evaluacion`.`PAGO_BASE` END) AS `PAG_NOV26`,
     (CASE WHEN (`evaluacion`.`CONTROL_PAGO` = 'OK') THEN ((`evaluacion`.`ACUM_BASE` + `evaluacion`.`total_nov`) - `evaluacion`.`PAGO_BASE`) ELSE `evaluacion`.`ACUM_BASE` END) AS `ACUM_PAGO`,
-    (CASE WHEN ((`evaluacion`.`CONTROL_PAGO` = 'OK') AND (`evaluacion`.`total_nov` > `evaluacion`.`PAGO_BASE`)) THEN 'NOV26' ELSE `evaluacion`.`ESTADO_BASE` END) AS `ESTADO_PAGO`
+    (CASE WHEN ((`evaluacion`.`CONTROL_PAGO` = 'OK') AND (`evaluacion`.`total_nov` > `evaluacion`.`PAGO_BASE`)) THEN `evaluacion`.`ESTADO_M1_DINAMICO` ELSE `evaluacion`.`ESTADO_BASE` END) AS `ESTADO_PAGO`
 FROM `evaluacion`;
 
 CREATE OR REPLACE SQL SECURITY INVOKER VIEW `kp_reportes`.`vw_asignaciones_actualizadas` AS

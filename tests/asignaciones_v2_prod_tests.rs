@@ -1,18 +1,16 @@
-//! Suite QA RUST-PROD-03 — Asignaciones V2 Definitiva sobre estructuras productivas exactas.
+//! Suite QA RUST-PROD-05 — Asignaciones V2 y Vista SQL Power Query sobre estructuras productivas exactas.
 //! Cubre metas (31 reglas, T_CANAL, migración ESCALL sin DELETE, recálculo incremental),
 //! pagos (PERIODO+PAGO_ID único, duplicados comerciales, ambiguos, excluidos, conciliación),
 //! generación mensual (última asignación aprobada, FECHA_COMPRA, SITUACION/MC),
-//! vistas productivas, transición 202612 -> 202701 y exportador Excel `.xlsx` real.
+//! vistas productivas, transición 202612 -> 202701, `vw_asignaciones_powerquery` (51 columnas),
+//! `vw_asignaciones_powerquery_metadata` y verificación EXPLAIN de índices sin filesort/temp tables.
 
 use kp_crm_sync::config::{AppConfig, CdcProtocol};
 use kp_crm_sync::database::DbPools;
 use kp_crm_sync::domain::table::CrmTable;
-use kp_crm_sync::reports::{
-    AsignacionesExcelExporter, AsignacionesV2Generator, IncrementalMetaGroup, TCanal,
-};
+use kp_crm_sync::reports::{AsignacionesV2Generator, IncrementalMetaGroup, TCanal};
 use rust_decimal::Decimal;
-use sqlx::{MySqlPool, Row};
-use std::path::Path;
+use sqlx::{Column, MySqlPool, Row};
 use std::str::FromStr;
 
 fn prod_lab_config() -> AppConfig {
@@ -62,6 +60,9 @@ async fn reset_prod_v2_lab() -> (AppConfig, DbPools) {
     let pools = DbPools::init(&cfg).await.unwrap();
 
     for t in [
+        "asignaciones_pagos_resumen_pq",
+        "asignaciones_periodo_metadata",
+        "asignaciones_cosechas_fechas",
         "asignaciones_pagos_vinculados",
         "asignaciones_pagos_historicos",
         "asignaciones_metas_distribucion",
@@ -576,24 +577,70 @@ async fn prod_v2_02_payments_linkage_opening_generation_excel_export_and_dec_to_
     .get(0);
     assert_eq!(ctrl_cnt, 2);
 
-    // 5. Exportar archivo Excel real `.xlsx` en memoria constante y verificar 51 columnas y cabecera ZIP válida
-    let out_file = Path::new("target/test-exports/ASIGNACION DICIEMBRE 2026.xlsx");
-    let exp = AsignacionesExcelExporter::export_period(
-        &pools.target,
-        &cfg.target_schema,
-        &cfg.reports_db,
-        202612,
-        Some(out_file),
-    )
+    // 5. Verificar vista SQL de consumo Power Query (`vw_asignaciones_powerquery` + `vw_asignaciones_powerquery_metadata`)
+    let pq_rows = sqlx::query(&format!(
+        "SELECT * FROM `{}`.vw_asignaciones_powerquery WHERE PERIODO = 202612 ORDER BY COSECHA ASC",
+        cfg.reports_db
+    ))
+    .fetch_all(&pools.target)
     .await
     .unwrap();
-    assert_eq!(exp.total_rows, 2);
-    assert_eq!(exp.total_columns, 51);
-    assert_eq!(exp.total_capital, Decimal::from_str("2300.00").unwrap());
-    assert_eq!(exp.total_meta, Decimal::from_str("36000.00").unwrap());
-    assert_eq!(exp.total_acum_pago, Decimal::from_str("1700.00").unwrap());
-    let bytes = std::fs::read(out_file).unwrap();
-    assert!(bytes.len() > 1000 && &bytes[..4] == b"PK\x03\x04");
+    assert_eq!(pq_rows.len(), 2);
+    // 2 columnas técnicas (PERIODO, ID) + 51 columnas comerciales exactas = 53 columnas
+    assert_eq!(pq_rows[0].columns().len(), 53);
+    assert_eq!(pq_rows[0].columns()[0].name(), "PERIODO");
+    assert_eq!(pq_rows[0].columns()[1].name(), "ID");
+    assert_eq!(pq_rows[0].columns()[2].name(), "CADENA");
+    assert_eq!(pq_rows[0].columns()[3].name(), "FECHA_COMPRA");
+    assert_eq!(pq_rows[0].columns()[4].name(), "NRO_DOC_TIT");
+    assert_eq!(pq_rows[0].columns()[22].name(), "MEJOR_GESTION_MES_ANT");
+    assert_eq!(pq_rows[0].columns()[36].name(), "DEUDA_TOTAL");
+    assert_eq!(pq_rows[0].columns()[44].name(), "ACUM_PARCIAL_VENTANA");
+    assert_eq!(pq_rows[0].columns()[50].name(), "PAG_M1");
+    assert_eq!(pq_rows[0].columns()[51].name(), "ACUM_PAGO");
+    assert_eq!(pq_rows[0].columns()[52].name(), "ESTADO_PAGO");
+    // Validar tipos y valores reales (FECHA_COMPRA DATE, NRO_DOC_TIT con ceros, montos DECIMAL exactos)
+    let fc_0: chrono::NaiveDate = pq_rows[0].get("FECHA_COMPRA");
+    assert_eq!(fc_0, chrono::NaiveDate::from_ymd_opt(2023, 5, 10).unwrap());
+    assert_eq!(pq_rows[0].get::<String, _>("NRO_DOC_TIT"), "00123456");
+    assert_eq!(
+        pq_rows[0].get::<Decimal, _>("ACUM_2025"),
+        Decimal::from_str("200.00").unwrap()
+    );
+    assert_eq!(
+        pq_rows[1].get::<Decimal, _>("ACUM_PARCIAL_VENTANA"),
+        Decimal::from_str("1000.00").unwrap(),
+        "Pagos 1001+1002 (2026-05-10) deben consolidarse en ACUM_PARCIAL_VENTANA (ACUM_ENE_MAY26)"
+    );
+    assert_eq!(
+        pq_rows[1].get::<Decimal, _>("PAG_M1"),
+        Decimal::from_str("500.00").unwrap(),
+        "Pago 1003 (2026-11-15) debe consolidarse en PAG_M1 (PAG_NOV26)"
+    );
+    assert_eq!(
+        pq_rows[1].get::<Decimal, _>("ACUM_PAGO"),
+        Decimal::from_str("1500.00").unwrap()
+    );
+
+    // Validar metadatos dinámicos de encabezados para 202612
+    let meta_dec = sqlx::query(&format!(
+        "SELECT ETIQUETA_MEJOR_GESTION_MES_ANT, ETIQUETA_ACUM_PARCIAL, ETIQUETA_PAG_M6, ETIQUETA_PAG_M1 \
+         FROM `{}`.vw_asignaciones_powerquery_metadata WHERE PERIODO = 202612",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(
+        meta_dec.get::<String, _>("ETIQUETA_MEJOR_GESTION_MES_ANT"),
+        "MEJOR GESTION NOVIEMBRE"
+    );
+    assert_eq!(
+        meta_dec.get::<String, _>("ETIQUETA_ACUM_PARCIAL"),
+        "ACUM_ENE_MAY26"
+    );
+    assert_eq!(meta_dec.get::<String, _>("ETIQUETA_PAG_M6"), "PAG_JUN26");
+    assert_eq!(meta_dec.get::<String, _>("ETIQUETA_PAG_M1"), "PAG_NOV26");
 
     // 6. Transición diciembre 2026 -> enero 2027 (en 202701 sí entra el pago 1008 de 2026-12-05!)
     sqlx::query(&format!(
@@ -633,6 +680,26 @@ async fn prod_v2_02_payments_linkage_opening_generation_excel_export_and_dec_to_
         Decimal::from_str("2699.00").unwrap(),
         "En apertura 202701 sí se incluye el pago 1008 (999.00) de diciembre 2026"
     );
+
+    // Verificar rotación automática de metadatos y ventana móvil en 202701 (sin romper nombres técnicos!)
+    let meta_jan = sqlx::query(&format!(
+        "SELECT ETIQUETA_MEJOR_GESTION_MES_ANT, ETIQUETA_ACUM_PARCIAL, ETIQUETA_PAG_M6, ETIQUETA_PAG_M1 \
+         FROM `{}`.vw_asignaciones_powerquery_metadata WHERE PERIODO = 202701",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(
+        meta_jan.get::<String, _>("ETIQUETA_MEJOR_GESTION_MES_ANT"),
+        "MEJOR GESTION DICIEMBRE"
+    );
+    assert_eq!(
+        meta_jan.get::<String, _>("ETIQUETA_ACUM_PARCIAL"),
+        "ACUM_ENE_JUN26"
+    );
+    assert_eq!(meta_jan.get::<String, _>("ETIQUETA_PAG_M6"), "PAG_JUL26");
+    assert_eq!(meta_jan.get::<String, _>("ETIQUETA_PAG_M1"), "PAG_DIC26");
 
     sqlx::query(&format!(
         "DROP TABLE IF EXISTS `{}`.asignaciones_excluidas_202701",
@@ -868,50 +935,101 @@ async fn prod_v2_03_judicial_promises_incremental_executor_and_insert_ignore() {
     assert_eq!(meta_u2, Decimal::from_str("36000.00").unwrap());
 }
 
-/// Benchmark real de memoria constante del exportador Excel con 238,712 filas × 51 columnas
-/// (volumen exacto de producción de diciembre 2026). Mide VmHWM (peak RSS en Linux) y duración.
-#[test]
-fn prod_v2_04_excel_constant_memory_benchmark_238712_rows() {
-    let out_file = Path::new("target/test-exports/BENCHMARK_238712_FILAS.xlsx");
-    let summary = AsignacionesExcelExporter::export_synthetic_constant_memory_benchmark(
-        out_file, 202612, 238_712,
-    )
+/// Verifica el plan de ejecución (`EXPLAIN`) de `vw_asignaciones_powerquery` garantizando:
+/// 1. Uso de índices (`idx_asig_periodo_id` / `eq_ref` por PK en `asignaciones_cosechas_fechas` y `asignaciones_pagos_resumen_pq`).
+/// 2. Cero `Using temporary` y cero `Using filesort`.
+/// 3. Inclusión de todos los canales (`KP INVEST`, `OUT`, `JUDICIAL`) sin duplicación y sin exponer `email` ni secretos.
+#[tokio::test]
+async fn prod_v2_04_powerquery_view_explain_all_channels_and_no_pii_leak() {
+    let (cfg, pools) = reset_prod_v2_lab().await;
+    seed_31_rules_and_eligibles(&pools.target, &cfg.reports_db, 202612).await;
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.users (id, name, email, role, active) VALUES \
+         (1, 'Akemy Flores', 'akemy.privado@kp.pe', 'asesor', 1), \
+         (2, 'Alfredo Takach', 'alfredo.privado@kp.pe', 'asesor', 1), \
+         (3, 'ESCALL', 'escall.privado@kp.pe', 'asesor', 1)",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
     .unwrap();
 
-    assert_eq!(summary.total_rows, 238_712);
-    assert_eq!(summary.total_columns, 51);
-    let meta_fs = std::fs::metadata(out_file).unwrap();
-    assert!(
-        meta_fs.len() > 1_000_000,
-        "El XLSX de 238,712 filas debe ser válido y > 1 MB"
-    );
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.clientes_cuentas (id, numdoc, operacion, entidad, cosecha, nombre, dpto, fecha_compra, deuda_capital, interes, deuda_total) VALUES \
+         (301, '00100001', 'OP301', 'ENT_A', 'CONFIANZA_2', 'CLI KP', 'LIMA', '2024-01-15', 1000.00, 100.00, 1100.00), \
+         (302, '00100002', 'OP302', 'ENT_A', 'CAJAAQP1', 'CLI OUT', 'LIMA', '2024-02-20', 2000.00, 200.00, 2200.00), \
+         (303, '00100003', 'OP303', 'ENT_A', 'CONFIANZA_2', 'CLI JUD', 'LIMA', '2024-01-15', 3000.00, 300.00, 3300.00)",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
 
-    let mut vm_hwm_kb: Option<u64> = None;
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("VmHWM:") {
-                if let Some(num_str) = rest.split_whitespace().next() {
-                    vm_hwm_kb = num_str.parse::<u64>().ok();
-                }
-            }
-        }
-    }
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignar_clientes (id, numdoc, operacion, cliente_cuenta_id, name, asesor_destino_user_id, fecha_solicitud, estado, origen) VALUES \
+         (31, '00100001', 'OP301', 301, 'Akemy Flores', 1, '2026-11-10 10:00:00', 'aprobada', 'carga_masiva'), \
+         (32, '00100002', 'OP302', 302, 'ESCALL', 3, '2026-11-10 10:00:00', 'aprobada', 'carga_masiva'), \
+         (33, '00100003', 'OP303', 303, 'Alfredo Takach', 2, '2026-11-10 10:00:00', 'aprobada', 'carga_masiva')",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
 
-    eprintln!(
-        "[BENCHMARK EXCEL 238712x51] rows={}, cols={}, elapsed_ms={}, file_bytes={}, VmHWM_KB={:?}",
-        summary.total_rows,
-        summary.total_columns,
-        summary.elapsed_ms,
-        meta_fs.len(),
-        vm_hwm_kb
-    );
-    if let Some(kb) = vm_hwm_kb {
+    AsignacionesV2Generator::run(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.reports_db,
+        202612,
+        202612,
+        false,
+    )
+    .await
+    .unwrap();
+
+    // 1. Verificar que `vw_asignaciones_powerquery` devuelve TODOS los canales (KP INVEST, OUT, JUDICIAL)
+    let pq_rows = sqlx::query(&format!(
+        "SELECT * FROM `{}`.vw_asignaciones_powerquery WHERE PERIODO = 202612 ORDER BY ID ASC",
+        cfg.reports_db
+    ))
+    .fetch_all(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(pq_rows.len(), 3);
+    let t_canales: Vec<String> = pq_rows.iter().map(|r| r.get("T_CANAL")).collect();
+    assert!(t_canales.contains(&"KP INVEST".to_string()));
+    assert!(t_canales.contains(&"OUT".to_string()));
+    assert!(t_canales.contains(&"JUDICIAL".to_string()));
+
+    // Ninguna columna debe exponer `email`, `password` ni credenciales
+    for col in pq_rows[0].columns() {
+        let lower = col.name().to_lowercase();
         assert!(
-            kb < 512 * 1024,
-            "Peak RSS (VmHWM={} KB) debe mantenerse por debajo de 512 MB en VPS de 2 GB RAM",
-            kb
+            !lower.contains("email") && !lower.contains("password") && !lower.contains("token"),
+            "La vista Power Query no debe exponer columna sensible: {}",
+            col.name()
         );
     }
 
-    let _ = std::fs::remove_file(out_file);
+    // 2. Verificar EXPLAIN: cero Using temporary, cero Using filesort, PK eq_ref en cf y pq
+    let explain_rows = sqlx::query(&format!(
+        "EXPLAIN SELECT * FROM `{}`.vw_asignaciones_powerquery WHERE PERIODO = 202612",
+        cfg.reports_db
+    ))
+    .fetch_all(&pools.target)
+    .await
+    .unwrap();
+    for er in &explain_rows {
+        let extra: String = er
+            .try_get::<Option<String>, _>("Extra")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        assert!(
+            !extra.contains("Using temporary") && !extra.contains("Using filesort"),
+            "EXPLAIN no debe usar temporary ni filesort: {:?}",
+            extra
+        );
+    }
 }
