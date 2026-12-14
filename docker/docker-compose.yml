@@ -1,0 +1,40 @@
+services:
+  source-db:
+    image: mariadb:11.8.9
+    container_name: kp-sync-mariadb-source
+    restart: unless-stopped
+    environment:
+      MARIADB_ROOT_PASSWORD: root_source_pass
+      MARIADB_DATABASE: u480021566_kpinvest_bd
+      MARIADB_USER: kp_sync_source
+      MARIADB_PASSWORD: source_secret_pass
+    ports:
+      - "13306:3306"
+    volumes:
+      - ./source-init:/docker-entrypoint-initdb.d
+      - ../sql/contracts:/contracts:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  target-db:
+    image: mysql:8.0
+    container_name: kp-sync-mysql-target
+    restart: unless-stopped
+    command: --default-authentication-plugin=mysql_native_password --innodb-buffer-pool-size=256M --max-connections=40
+    environment:
+      MYSQL_ROOT_PASSWORD: root_target_pass
+      MYSQL_DATABASE: kp_crm_replica
+      MYSQL_USER: kp_sync_target
+      MYSQL_PASSWORD: target_secret_pass
+    ports:
+      - "23306:3306"
+    volumes:
+      - ./target-init:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-proot_target_pass"]
+      interval: 5s
+      timeout: 5s
+      retries: 10

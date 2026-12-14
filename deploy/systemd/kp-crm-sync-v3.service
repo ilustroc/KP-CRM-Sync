@@ -1,0 +1,41 @@
+[Unit]
+Description=KP CRM Sync V3 - Motor Incremental CDC-16 y Reportes (sin solapamiento)
+Documentation=https://github.com/ilustroc/KP-CRM-Sync
+After=network.target kp-hostinger-tunnel.service
+Wants=kp-hostinger-tunnel.service
+
+[Service]
+Type=oneshot
+User=kp-sync
+Group=kp-sync
+WorkingDirectory=/opt/kp-crm-sync-v3
+RuntimeDirectory=kp-crm-sync
+RuntimeDirectoryMode=0750
+
+# Carga de credenciales seguras mediante systemd LoadCredential
+# LoadCredential=kp_sync_source_url:/etc/kp-crm-sync/source_url.credential
+# LoadCredential=kp_sync_target_url:/etc/kp-crm-sync/target_url.credential
+
+Environment=RUST_LOG=info
+Environment=KP_SYNC_ENVIRONMENT=production
+EnvironmentFile=-/etc/kp-crm-sync/kp-crm-sync.env
+
+# Ejecución serializada sin solapamiento: Type=oneshot + flock no bloqueante + DistributedSyncLock MySQL
+# Los reportes automáticos solo corren si KP_SYNC_EXECUTE_REPORTS=true en kp-crm-sync.env
+ExecStart=/usr/bin/flock -E 0 -n /run/kp-crm-sync/kp-crm-sync-v3.lock /usr/local/bin/kp-crm-sync sync --apply --run-reports
+
+# Límites de seguridad y presupuesto de ejecución (VPS 1 vCPU / 2 GB RAM)
+TimeoutStartSec=600
+MemoryMax=512M
+CPUQuota=85%
+Restart=no
+
+# Endurecimiento del servicio Linux (Hardening)
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+ReadWritePaths=/var/log/kp-crm-sync
+
+[Install]
+WantedBy=multi-user.target

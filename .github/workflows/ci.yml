@@ -1,0 +1,211 @@
+name: KP CRM Sync V3 - CI Pipeline
+
+on:
+  push:
+    branches:
+      - feature/**
+      - bugfix/**
+      - develop
+  pull_request:
+    branches:
+      - main
+      - develop
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  lint-and-check:
+    name: Code Formatting & Clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Ensure rustfmt and clippy components
+        run: rustup component add rustfmt clippy
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Check code format
+        run: cargo fmt --check
+
+      - name: Run Clippy linter
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --features test-fault-injection -- -D warnings
+
+  unit-and-integration-tests:
+    name: Test Suite with Docker Services
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      mariadb-source:
+        image: mariadb:11.8.9
+        env:
+          MARIADB_ROOT_PASSWORD: root_source_pass
+          MARIADB_DATABASE: u480021566_kpinvest_bd
+          MARIADB_USER: kp_sync_source
+          MARIADB_PASSWORD: source_secret_pass
+        ports:
+          - 13306:3306
+        options: --health-cmd="healthcheck.sh --connect --innodb_initialized" --health-interval=5s --health-timeout=5s --health-retries=10
+
+      mysql-target:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root_target_pass
+          MYSQL_DATABASE: kp_crm_replica
+          MYSQL_USER: kp_sync_target
+          MYSQL_PASSWORD: target_secret_pass
+        ports:
+          - 23306:3306
+        options: --health-cmd="mysqladmin ping -h localhost -u root -proot_target_pass" --health-interval=5s --health-timeout=5s --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Initialize Database Schemas
+        run: |
+          docker run --rm --network host -v ${{ github.workspace }}:/workspace mariadb:11.8.9 \
+            mariadb -h 127.0.0.1 -P 13306 -u root -proot_source_pass \
+            -e "source /workspace/docker/source-init/01_source_schema.sql; source /workspace/docker/source-init/02_synthetic_seed.sql; source /workspace/sql/contracts/crm_sync_ack_batch_v2.sql; source /workspace/docker/source-init/04_ack_consumer_grants.sql;"
+
+          docker run --rm --network host -v ${{ github.workspace }}:/workspace mariadb:11.8.9 \
+            mariadb -h 127.0.0.1 -P 13306 -u root -proot_source_pass \
+            -e "CREATE DATABASE IF NOT EXISTS kp_crm_cdc16_testing CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; USE kp_crm_cdc16_testing; source /workspace/tests/fixtures/cdc16/source.sql; source /workspace/sql/contracts/cdc16_source_v3_install.sql; source /workspace/sql/contracts/crm_sync_ack_batch_v3.sql; GRANT ALL PRIVILEGES ON kp_crm_cdc16_testing.* TO 'kp_sync_source'@'%'; CREATE USER IF NOT EXISTS 'kp_lab_v16'@'%' IDENTIFIED BY 'lab_v16_fixture_only'; GRANT SELECT, INSERT, UPDATE, DELETE, EXECUTE ON kp_crm_cdc16_testing.* TO 'kp_lab_v16'@'%'; FLUSH PRIVILEGES;"
+
+          docker run --rm --network host -v ${{ github.workspace }}:/workspace mysql:8.0 \
+            mysql -h 127.0.0.1 -P 23306 -u root -proot_target_pass \
+            -e "source /workspace/docker/target-init/01_kp_crm_replica.sql; source /workspace/docker/target-init/02_kp_control.sql; source /workspace/docker/target-init/03_kp_reportes.sql; source /workspace/sql/pilot/01_pilot_target_schema.sql; source /workspace/sql/pilot/02_pilot_control_schema.sql; source /workspace/sql/pilot/04_pilot_v3_integrity_and_contract_migration.sql; source /workspace/sql/pilot_v16/01_pilot_v16_target_schema.sql; source /workspace/sql/pilot_v16/02_pilot_v16_control_schema.sql; source /workspace/docker/target-init/04_grants.sql; source /workspace/sql/reports_v16/01_lab_reports_schema.sql; source /workspace/sql/reports_v16/02_sp_refresh_nuevo_gestor_lab.sql; source /workspace/sql/reports_v16/03_sp_refresh_nuevo_gestor_incremental.sql; source /workspace/sql/reports_v16/06_asignaciones_v2_lab.sql; source /workspace/sql/reports_v16/04_lab_reports_grants.sql;"
+
+      - name: Run Unit Tests
+        run: cargo test --test unit_tests
+
+      - name: Initialize isolated fault laboratory
+        run: |
+          sed 's/USE `u480021566_kpinvest_bd`;/USE `u480021566_prueba`;/' docker/source-init/01_source_schema.sql > /tmp/lab.sql
+          docker run --rm --network host -v /tmp:/lab -v ${{ github.workspace }}:/workspace mariadb:11.8.9 mariadb -h 127.0.0.1 -P 13306 -u root -proot_source_pass -e "source /lab/lab.sql; source /workspace/sql/contracts/crm_sync_ack_batch_v2.sql; CREATE USER 'kp_lab'@'%' IDENTIFIED BY 'lab_fixture_only'; GRANT SELECT, INSERT, UPDATE, DELETE, EXECUTE ON u480021566_prueba.* TO 'kp_lab'@'%';"
+
+      - name: Run Integration Tests
+        env:
+          KP_SYNC_SOURCE_URL: "mysql://kp_sync_source:source_secret_pass@127.0.0.1:13306/u480021566_kpinvest_bd"
+          KP_SYNC_TARGET_URL: "mysql://kp_sync_target:target_secret_pass@127.0.0.1:23306/kp_crm_replica"
+        run: cargo test --test integration_tests -- --test-threads=1
+
+      - name: Run fault-injection integration tests
+        env:
+          KP_SYNC_ENVIRONMENT: "local"
+          KP_SYNC_SOURCE_URL: "mysql://kp_sync_source:source_secret_pass@127.0.0.1:13306/u480021566_kpinvest_bd"
+          KP_SYNC_TARGET_URL: "mysql://kp_sync_target:target_secret_pass@127.0.0.1:23306/kp_crm_replica"
+        run: cargo test --features test-fault-injection --test integration_tests -- --test-threads=1 --nocapture
+
+      - name: Run CDC-16 integration and fault-injection tests
+        run: cargo test --features test-fault-injection --test cdc16_integration_tests -- --test-threads=1 --nocapture
+
+      - name: Run incremental report equivalence and recovery tests
+        run: cargo test --test reports_incremental_tests -- --test-threads=1 --nocapture
+
+      - name: Benchmark baseline and optimized release with network latency
+        run: bash scripts/benchmark_opt01.sh
+
+      - name: Run CDC-16 100/500/1000/10000 benchmark suite
+        run: bash scripts/benchmark_cdc16.sh
+
+      - name: Run incremental report 1/10/100/500/1000 benchmark suite
+        run: bash scripts/benchmark_reports.sh
+
+      - name: Upload reproducible benchmark measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-opt-01-benchmark-results
+          path: target/opt01-results/
+          retention-days: 30
+
+      - name: Upload CDC-16 benchmark measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cdc16-benchmark-results
+          path: target/cdc16-results/
+          retention-days: 30
+
+      - name: Upload incremental report benchmark measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-incremental-benchmark-results
+          path: target/reports-results/
+          retention-days: 30
+
+  build-linux-binary:
+    name: Build Linux Release Binary
+    runs-on: ubuntu-24.04
+    needs: [lint-and-check, unit-and-integration-tests]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Build Optimized Release Binary
+        run: cargo build --release --target x86_64-unknown-linux-gnu
+
+      - name: Verify Binary Architecture
+        run: file target/x86_64-unknown-linux-gnu/release/kp-crm-sync
+
+      - name: Generate SHA-256 Checksum
+        run: |
+          cd target/x86_64-unknown-linux-gnu/release
+          sha256sum kp-crm-sync > kp-crm-sync.sha256
+          cat kp-crm-sync.sha256
+
+      - name: Upload Binary and Checksum Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kp-crm-sync-linux-x86_64
+          path: |
+            target/x86_64-unknown-linux-gnu/release/kp-crm-sync
+            target/x86_64-unknown-linux-gnu/release/kp-crm-sync.sha256
+          retention-days: 7
+
+      - name: Build fault-test laboratory binary
+        run: cargo build --release --features test-fault-injection --target x86_64-unknown-linux-gnu
+
+      - name: Generate fault-test checksum
+        run: |
+          cd target/x86_64-unknown-linux-gnu/release
+          sha256sum kp-crm-sync > kp-crm-sync-fault-test.sha256
+
+      - name: Upload fault-test laboratory artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kp-crm-sync-linux-x86_64-fault-test
+          path: |
+            target/x86_64-unknown-linux-gnu/release/kp-crm-sync
+            target/x86_64-unknown-linux-gnu/release/kp-crm-sync-fault-test.sha256
+          retention-days: 7
