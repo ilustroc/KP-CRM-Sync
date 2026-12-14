@@ -103,7 +103,7 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
                 .await
                 {
                     Ok(()) => println!(
-                        "  [OK] Auditoría de esquema CDC-16 (16 tablas / 194 columnas): sin deriva"
+                        "  [OK] Auditoría de esquema CDC-16 (16 tablas / 195 columnas): sin deriva"
                     ),
                     Err(e) => println!("  [ALERTA] Deriva de esquema CDC-16: {}", e),
                 }
@@ -569,6 +569,82 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
             let unlock_res = sync_lock.release().await;
             res?;
             unlock_res?;
+            Ok(())
+        }
+        Commands::BackfillUsersEmail(args) => {
+            if args.dry_run && args.apply {
+                return Err(SyncAppError::Config(error::ConfigError::InvalidValue {
+                    key: "backfill-users-email".into(),
+                    message: "--dry-run y --apply son mutuamente excluyentes".into(),
+                }));
+            }
+            if args.apply {
+                config.validate_for_apply()?;
+            }
+            let is_dry_run = !args.apply;
+            let pools = DbPools::init(config).await?;
+            let summary = sync::UsersEmailBackfill::run(
+                &pools.source,
+                &pools.target,
+                config,
+                args.batch_size,
+                is_dry_run,
+            )
+            .await?;
+            println!(
+                "=== BACKFILL USERS.EMAIL ({}) ===\n  Escaneados origen: {}\n  Coincidentes réplica: {}\n  Actualizados: {}\n  Ya sincronizados: {}\n  Ausentes en réplica: {}\n  Correos NULL: {}\n  Lotes: {}\n  Duración: {} ms\n",
+                if summary.dry_run { "SIMULACIÓN" } else { "APPLY" },
+                summary.scanned_source,
+                summary.matched_target,
+                summary.updated,
+                summary.already_synced,
+                summary.missing_in_target,
+                summary.null_emails,
+                summary.batches,
+                summary.elapsed_ms
+            );
+            Ok(())
+        }
+        Commands::AsignacionesV2(args) => {
+            if args.dry_run && args.apply {
+                return Err(SyncAppError::Config(error::ConfigError::InvalidValue {
+                    key: "asignaciones-v2".into(),
+                    message: "--dry-run y --apply son mutuamente excluyentes".into(),
+                }));
+            }
+            config.validate_reports_command(args.apply)?;
+            let is_dry_run = !args.apply;
+            let active_period = reports::PeriodManager::current_period_lima();
+            let periodo = args.periodo.unwrap_or(active_period);
+            let target_pool = DbPools::init_target_only(config).await?;
+            let summary = reports::AsignacionesV2Generator::run(
+                &target_pool,
+                &config.target_schema,
+                &config.reports_db,
+                periodo,
+                active_period,
+                is_dry_run,
+            )
+            .await?;
+            println!(
+                "=== GENERADOR ASIGNACIONES V2 ({}) ===\n  Periodo: {}\n  Registros: {}\n  Documentos únicos: {}\n  Cuentas apertura: {}\n  Capital total: {}\n  Pagos históricos (filas): {}\n  Pagos acumulados: {} (conciliado={})\n  Meta cero: {}\n  Meta distribuida: {} (asignado={} / objetivo={})\n  Situación pendiente: {}\n  Diagnósticos: {}\n  Duración: {} ms\n",
+                if summary.dry_run { "SIMULACIÓN" } else { "APPLY" },
+                summary.periodo,
+                summary.registros_asignacion,
+                summary.documentos_unicos,
+                summary.cuentas_apertura,
+                summary.capital_total,
+                summary.pagos_historicos_filas,
+                summary.pagos_acumulado_total,
+                summary.pagos_conciliados,
+                summary.registros_meta_cero,
+                summary.registros_meta_distribuida,
+                summary.suma_metas_asignadas,
+                summary.suma_objetivos_grupos,
+                summary.registros_situacion_pendiente,
+                summary.diagnostics.len(),
+                summary.elapsed_ms
+            );
             Ok(())
         }
     }

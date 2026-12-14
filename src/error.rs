@@ -186,6 +186,12 @@ pub enum ReportError {
     #[error("Fallo registrando reporte pendiente: {0}")]
     QueueFailed(String),
 
+    #[error("Periodo {0} inválido (formato esperado YYYYMM)")]
+    InvalidPeriod(u32),
+
+    #[error("Error ejecutando generador de reportes: {0}")]
+    ExecutionFailed(String),
+
     #[error("Datos inválidos en auditoría de cambios ({tabla}, fila '{fila_id}', columna '{column}'): {details}")]
     InvalidAuditScope {
         tabla: String,

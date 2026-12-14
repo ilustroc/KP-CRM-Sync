@@ -228,8 +228,8 @@ fn rust16_manifest_exact_16_tables_194_columns_and_exclusions() {
         })
         .sum();
     assert_eq!(
-        total_cols, 194,
-        "Deben autorizarse exactamente 194 columnas"
+        total_cols, 195,
+        "Deben autorizarse exactamente 195 columnas (incluyendo users.email)"
     );
 
     for (tbl, excluded) in &manifest.raw.excluded_columns {
@@ -473,16 +473,25 @@ fn rust16_extract_authorized_scope_preserves_all_columns_and_excludes_secrets() 
 
     let mut usr = DatabaseRow::new();
     usr.insert("id".into(), RowValue::Unsigned(1));
-    usr.insert("email".into(), RowValue::Text("secret@x.test".into()));
+    usr.insert("email".into(), RowValue::Text("asesor@example.test".into()));
     usr.insert("password".into(), RowValue::Text("hash".into()));
     usr.insert("remember_token".into(), RowValue::Text("tok".into()));
+    usr.insert(
+        "email_verified_at".into(),
+        RowValue::Text("2026-01-01 00:00:00".into()),
+    );
     usr.insert("data".into(), RowValue::Text("priv".into()));
     let uscope = usr.extract_scope();
     let uobj = uscope.as_object().unwrap();
-    assert!(!uobj.contains_key("email"));
+    assert!(uobj.contains_key("email"));
     assert!(!uobj.contains_key("password"));
     assert!(!uobj.contains_key("remember_token"));
+    assert!(!uobj.contains_key("email_verified_at"));
     assert!(!uobj.contains_key("data"));
+    assert_eq!(
+        DatabaseRow::mask_email("asesor@example.test"),
+        "a***@example.test"
+    );
 }
 
 #[test]
@@ -851,4 +860,111 @@ fn rust16_transient_snapshot_error_classification() {
         authorized: vec!["kp_crm_cdc16_testing".into()],
     });
     assert!(!is_transient_snapshot_error(&auth_err));
+}
+
+#[test]
+fn asignaciones_v2_proportional_meta_exact_cent_rounding_and_rules() {
+    use kp_crm_sync::reports::{
+        distribute_group_meta, dynamic_payment_years, is_excluded_operational_gestor,
+        is_zero_meta_gestor, previous_n_periods, validate_meta_objectives, CanalObjetivo,
+        MetaObjectiveSpec,
+    };
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    // 1. Distribución proporcional exacta a céntimos (38000.00 entre 3 capitales iguales)
+    let meta_asesor = Decimal::from_str("38000.00").unwrap();
+    let clients = vec![
+        (10u64, Decimal::from_str("100.00").unwrap()),
+        (20u64, Decimal::from_str("100.00").unwrap()),
+        (30u64, Decimal::from_str("100.00").unwrap()),
+    ];
+    let dist1 = distribute_group_meta(meta_asesor, &clients).unwrap();
+    let dist2 = distribute_group_meta(meta_asesor, &clients).unwrap();
+    assert_eq!(dist1, dist2, "El ajuste de redondeo debe ser determinista");
+    let total: Decimal = dist1.iter().map(|(_, m)| *m).sum();
+    assert_eq!(total, meta_asesor);
+    assert_eq!(dist1[0].1, Decimal::from_str("12666.67").unwrap());
+    assert_eq!(dist1[1].1, Decimal::from_str("12666.67").unwrap());
+    assert_eq!(dist1[2].1, Decimal::from_str("12666.66").unwrap());
+
+    // 2. Grupo sin capital positivo debe fallar en distribución directa
+    let zero_cap = vec![(1u64, Decimal::ZERO)];
+    assert!(distribute_group_meta(meta_asesor, &zero_cap).is_err());
+
+    // 3. Validación de objetivos: rechaza general + por cosecha duplicados para el mismo gestor
+    let conflicting = vec![
+        MetaObjectiveSpec {
+            periodo: 202612,
+            canal: CanalObjetivo::Asesor,
+            gestor: "Asesor Uno".into(),
+            cosecha: None,
+            meta_objetivo: meta_asesor,
+            confirmado: true,
+        },
+        MetaObjectiveSpec {
+            periodo: 202612,
+            canal: CanalObjetivo::Asesor,
+            gestor: "Asesor Uno".into(),
+            cosecha: Some("2025-Q1".into()),
+            meta_objetivo: Decimal::from_str("10000.00").unwrap(),
+            confirmado: true,
+        },
+    ];
+    assert!(validate_meta_objectives(&conflicting).is_err());
+
+    // 4. ESCALL con objetivo no confirmado genera advertencia sin alterar importe
+    let escall = vec![MetaObjectiveSpec {
+        periodo: 202612,
+        canal: CanalObjetivo::Empresa,
+        gestor: "ESCALL".into(),
+        cosecha: Some("COS_01".into()),
+        meta_objetivo: Decimal::from_str("146678.00").unwrap(),
+        confirmado: false,
+    }];
+    let diags = validate_meta_objectives(&escall).unwrap();
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].code, "META_UNCONFIRMED");
+
+    // 5. Gestores con meta cero obligatoria y exclusiones operativas
+    for g in [
+        "BOLSA",
+        "BOLSA GENERAL",
+        "CARTERA BOLSA",
+        "MONTOS=<250",
+        "MONTOS MENORES",
+        "MONTOS PEQUEÑOS",
+        "MONTOS PEQUENOS",
+        "FALLECIDO",
+        "FALLECIDOS",
+        "ARMANDO CAMONES",
+        "GISELLA GAONA",
+    ] {
+        assert!(is_zero_meta_gestor(g), "Debe tener meta cero: {g}");
+    }
+    assert!(!is_zero_meta_gestor("MARIA PEREZ"));
+    assert!(!is_zero_meta_gestor("ESCALL"));
+
+    for ex in [
+        "Cancelados",
+        "Consorcio De Abogados Del Perú",
+        "Recupera Asociados",
+        "FinanCobro",
+        "Sembrando 2026",
+    ] {
+        assert!(
+            is_excluded_operational_gestor(ex),
+            "Debe estar excluido de asignación operativa: {ex}"
+        );
+    }
+
+    // 6. Ventana dinámica de 6 meses y años desde 2019 en cruce 202612 -> 202701
+    assert_eq!(
+        previous_n_periods(202701, 6).unwrap(),
+        vec![202607, 202608, 202609, 202610, 202611, 202612]
+    );
+    assert_eq!(
+        dynamic_payment_years(202701, 2019).unwrap(),
+        vec![2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026, 2027]
+    );
 }
