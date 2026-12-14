@@ -54,6 +54,20 @@ pub enum Commands {
 
     /// Ejecuta el generador mensual independiente de Asignaciones V2 (pagos históricos, metas y clasificaciones)
     AsignacionesV2(AsignacionesV2Args),
+
+    /// Exporta la asignación mensual completa (todos los canales) a un archivo Excel `.xlsx`
+    ExportAsignacion(ExportAsignacionArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ExportAsignacionArgs {
+    /// Periodo YYYYMM a exportar (por defecto periodo activo en America/Lima)
+    #[arg(long)]
+    pub periodo: Option<u32>,
+
+    /// Ruta de salida opcional del archivo `.xlsx` (por defecto `ASIGNACION <MES> <AÑO>.xlsx`)
+    #[arg(short, long)]
+    pub output: Option<String>,
 }
 
 #[derive(Args, Debug, Clone)]
