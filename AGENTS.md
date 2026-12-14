@@ -42,7 +42,28 @@ Bienvenido al repositorio **KP-CRM-Sync**. Este documento establece las normas a
 
 ---
 
-## 3. Comandos de Verificación para Agentes
+## 3. Regla Permanente de Flujo Git, Integración y Despliegue
+
+Toda intervención futura de agentes de IA en este repositorio **DEBE** cumplir estrictamente:
+
+1. **Rama de trabajo obligatoria**: Todo desarrollo debe realizarse inicialmente en una rama de trabajo dedicada (nunca desarrollar directamente sobre `main`).
+2. **Auditoría previa de Git**: Antes de comenzar cualquier cambio, verificar el estado de Git (`git status`, `git fetch --all`) y las diferencias exactas entre `main`, `origin/main` y las ramas de desarrollo.
+3. **Preservación de trabajo existente**: No perder ni sobrescribir modificaciones existentes.
+4. **QA obligatorio antes de publicar**: Ejecutar pruebas unitarias, pruebas de integración, análisis estático (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`) y compilación (`cargo build --release`).
+5. **Documentación completa**: Documentar todas las modificaciones técnicas, migraciones, procedimientos de despliegue y reversión.
+6. **Commits descriptivos y publicación**: Realizar commits descriptivos y subir los cambios a GitHub (`git push`).
+7. **Integración obligatoria en `main`**: Al finalizar satisfactoriamente las validaciones, integrar los cambios en `main` (vía Pull Request o merge limpio sin reescribir historia) y verificar que `origin/main` contiene la implementación final.
+8. **Verificación de CI**: Verificar que GitHub Actions finalice en estado exitoso (`success`).
+9. **Prohibiciones estrictas de Git**:
+   - **PROHIBIDO** utilizar `git push --force` / `--force-with-lease` sobre ramas compartidas o desactivar protecciones de ramas.
+   - **PROHIBIDO** fusionar código con pruebas o checks fallidos.
+   - **PROHIBIDO** declarar terminado un proyecto dejando implementaciones validadas únicamente en ramas secundarias sin integrar a `main`.
+10. **Bloqueos**: Informar de inmediato cualquier bloqueo técnico o de permisos que impida completar el merge a `main`.
+11. **Separación entre GitHub y Producción**: Diferenciar claramente la publicación e integración en GitHub del despliegue en producción. **NUNCA** realizar despliegues productivos sin autorización explícita.
+
+---
+
+## 4. Comandos de Verificación para Agentes
 
 ```bash
 # Formateo de código
