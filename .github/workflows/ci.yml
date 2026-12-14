@@ -126,6 +126,9 @@ jobs:
       - name: Run incremental report equivalence and recovery tests
         run: cargo test --test reports_incremental_tests -- --test-threads=1 --nocapture
 
+      - name: Run RUST-PROD-03 Asignaciones V2 production-schema and Excel tests
+        run: cargo test --test asignaciones_v2_prod_tests -- --test-threads=1 --nocapture
+
       - name: Benchmark baseline and optimized release with network latency
         run: bash scripts/benchmark_opt01.sh
 

@@ -1,0 +1,634 @@
+//! Suite QA RUST-PROD-03 — Asignaciones V2 Definitiva sobre estructuras productivas exactas.
+//! Cubre metas (31 reglas, T_CANAL, migración ESCALL sin DELETE, recálculo incremental),
+//! pagos (PERIODO+PAGO_ID único, duplicados comerciales, ambiguos, excluidos, conciliación),
+//! generación mensual (última asignación aprobada, FECHA_COMPRA, SITUACION/MC),
+//! vistas productivas, transición 202612 -> 202701 y exportador Excel `.xlsx` real.
+
+use kp_crm_sync::config::{AppConfig, CdcProtocol};
+use kp_crm_sync::database::DbPools;
+use kp_crm_sync::domain::table::CrmTable;
+use kp_crm_sync::reports::{
+    AsignacionesExcelExporter, AsignacionesV2Generator, IncrementalMetaGroup, TCanal,
+};
+use rust_decimal::Decimal;
+use sqlx::{MySqlPool, Row};
+use std::path::Path;
+use std::str::FromStr;
+
+fn prod_lab_config() -> AppConfig {
+    let source_url = std::env::var("KP_CDC16_SOURCE_URL").unwrap_or_else(|_| {
+        "mysql://kp_sync_source:source_secret_pass@127.0.0.1:13306/kp_crm_cdc16_testing".into()
+    });
+    let target_url = std::env::var("KP_CDC16_TARGET_URL").unwrap_or_else(|_| {
+        "mysql://kp_sync_target:target_secret_pass@127.0.0.1:23306/kp_crm_replica_v16_test".into()
+    });
+    let source_db_name = kp_crm_sync::config::extract_db_name_from_url(&source_url)
+        .unwrap_or_else(|| "kp_crm_cdc16_testing".into());
+
+    AppConfig {
+        protocol: CdcProtocol::V3,
+        environment: "local".into(),
+        allow_apply: true,
+        log_format: "text".into(),
+        periodo_activo: 202612,
+        enabled_periods: vec![202612, 202701],
+        execute_reports: false,
+        source_url,
+        source_max_connections: 4,
+        source_min_connections: 1,
+        source_timeout_secs: 30,
+        target_url,
+        target_schema: "kp_crm_replica_v16_test".into(),
+        target_max_connections: 4,
+        target_min_connections: 1,
+        target_timeout_secs: 30,
+        control_db: "kp_control_v16_test".into(),
+        reports_db: "kp_reportes_v16_test".into(),
+        authorized_source_dbs: vec!["u480021566_prueba".into(), "kp_crm_cdc16_testing".into()],
+        source_db_name,
+        batch_size: 500,
+        max_budget_secs: 120,
+        retry_attempts: 3,
+        retry_backoff_ms: 50,
+        enabled_tables: CrmTable::all_in_dependency_order()
+            .iter()
+            .map(|t| t.table_name().to_string())
+            .collect(),
+    }
+}
+
+async fn reset_prod_v2_lab() -> (AppConfig, DbPools) {
+    let cfg = prod_lab_config();
+    let pools = DbPools::init(&cfg).await.unwrap();
+
+    for t in [
+        "asignaciones_pagos_vinculados",
+        "asignaciones_pagos_historicos",
+        "asignaciones_metas_distribucion",
+        "asignaciones_metas_reglas",
+        "asignaciones_asesores_elegibles",
+        "asignaciones_metas",
+        "asignaciones_metas_objetivos",
+        "asignaciones_cuentas_apertura",
+        "asignaciones_tipificaciones_desconocidas",
+        "asignaciones_excluidas_202612",
+        "asignaciones_log_gestores",
+        "asignaciones",
+    ] {
+        sqlx::query(&format!("DELETE FROM `{}`.`{t}`", cfg.reports_db))
+            .execute(&pools.target)
+            .await
+            .unwrap();
+    }
+
+    for t in CrmTable::all_in_dependency_order().iter().rev() {
+        sqlx::query(&format!(
+            "DELETE FROM `{}`.`{}`",
+            cfg.target_schema,
+            t.table_name()
+        ))
+        .execute(&pools.target)
+        .await
+        .unwrap();
+    }
+
+    (cfg, pools)
+}
+
+async fn seed_31_rules_and_eligibles(pool: &MySqlPool, reports_db: &str, periodo: u32) {
+    let out_29: [(&str, &str); 29] = [
+        ("BBVA1", "0.00"),
+        ("BBVA2", "0.00"),
+        ("BBVA3", "0.00"),
+        ("BBVA4", "0.00"),
+        ("BBVA5", "0.00"),
+        ("BBVA6", "0.00"),
+        ("BBVA7", "0.00"),
+        ("BBVA8", "0.00"),
+        ("CAJAAQP1", "2000.00"),
+        ("CAJAAQP2", "2667.00"),
+        ("CAJAAQP3", "2667.00"),
+        ("CAJAAQP4", "5334.00"),
+        ("CAJAAQP5", "4667.00"),
+        ("CONFIANZA", "3334.00"),
+        ("CONFIANZA_2", "3334.00"),
+        ("CONFIANZA_3", "6000.00"),
+        ("CONFIANZA_4", "6001.00"),
+        ("CONFIANZA_5", "6000.00"),
+        ("CONFIANZA_6", "7334.00"),
+        ("CONFIANZA_7", "7334.00"),
+        ("CONFIANZA_8", "7334.00"),
+        ("CONFIANZA_9", "7334.00"),
+        ("CONFIANZA_10", "11334.00"),
+        ("CONFIANZA_11", "11334.00"),
+        ("CONFIANZA_12", "11334.00"),
+        ("COMPARTAMOS_1", "11334.00"),
+        ("COMPARTAMOS_2", "13334.00"),
+        ("COMPARTAMOS_3", "13334.00"),
+        ("WANDOO_1", "3334.00"),
+    ];
+
+    sqlx::query(&format!(
+        "INSERT INTO `{reports_db}`.asignaciones_metas_reglas (PERIODO, T_CANAL, COSECHA, ALCANCE, META, ACTIVO) VALUES \
+         (?, 'KP INVEST', NULL, 'POR_ASESOR', 36000.00, 1), \
+         (?, 'JUDICIAL', NULL, 'TODO_CANAL', 0.00, 1)",
+    ))
+    .bind(periodo)
+    .bind(periodo)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    for (cos, amt) in out_29 {
+        sqlx::query(&format!(
+            "INSERT INTO `{reports_db}`.asignaciones_metas_reglas (PERIODO, T_CANAL, COSECHA, ALCANCE, META, ACTIVO) \
+             VALUES (?, 'OUT', ?, 'POR_EMPRESA_COSECHA', ?, 1)"
+        ))
+        .bind(periodo)
+        .bind(cos)
+        .bind(amt)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    for (tc, g) in [
+        ("KP INVEST", "ASESOR UNO"),
+        ("KP INVEST", "ASESOR DOS"),
+        ("OUT", "ESCALL"),
+        ("OUT", "BKC"),
+        ("OUT", "JyC"),
+    ] {
+        sqlx::query(&format!(
+            "INSERT INTO `{reports_db}`.asignaciones_asesores_elegibles (PERIODO, T_CANAL, GESTOR, ACTIVO) VALUES (?, ?, ?, 1)"
+        ))
+        .bind(periodo)
+        .bind(tc)
+        .bind(g)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn prod_v2_01_metas_31_rules_escall_migration_shared_out_and_incremental_recalc() {
+    let (cfg, pools) = reset_prod_v2_lab().await;
+
+    // 1. Sembrar las 29 configuraciones originales de ESCALL en `asignaciones_metas` (esquema productivo)
+    //    y verificar que nunca se ejecute DELETE sobre ellas durante la generación.
+    let out_29: [(&str, &str); 29] = [
+        ("BBVA1", "0.00"),
+        ("BBVA2", "0.00"),
+        ("BBVA3", "0.00"),
+        ("BBVA4", "0.00"),
+        ("BBVA5", "0.00"),
+        ("BBVA6", "0.00"),
+        ("BBVA7", "0.00"),
+        ("BBVA8", "0.00"),
+        ("CAJAAQP1", "2000.00"),
+        ("CAJAAQP2", "2667.00"),
+        ("CAJAAQP3", "2667.00"),
+        ("CAJAAQP4", "5334.00"),
+        ("CAJAAQP5", "4667.00"),
+        ("CONFIANZA", "3334.00"),
+        ("CONFIANZA_2", "3334.00"),
+        ("CONFIANZA_3", "6000.00"),
+        ("CONFIANZA_4", "6001.00"),
+        ("CONFIANZA_5", "6000.00"),
+        ("CONFIANZA_6", "7334.00"),
+        ("CONFIANZA_7", "7334.00"),
+        ("CONFIANZA_8", "7334.00"),
+        ("CONFIANZA_9", "7334.00"),
+        ("CONFIANZA_10", "11334.00"),
+        ("CONFIANZA_11", "11334.00"),
+        ("CONFIANZA_12", "11334.00"),
+        ("COMPARTAMOS_1", "11334.00"),
+        ("COMPARTAMOS_2", "13334.00"),
+        ("COMPARTAMOS_3", "13334.00"),
+        ("WANDOO_1", "3334.00"),
+    ];
+    for (cos, amt) in out_29 {
+        sqlx::query(&format!(
+            "INSERT INTO `{}`.asignaciones_metas (PERIODO, TIPO_META, T_CANAL, GESTOR, COSECHA, META, ACTIVO) \
+             VALUES (202612, 'COSECHA', 'OUT', 'ESCALL', ?, ?, 1)",
+            cfg.reports_db
+        ))
+        .bind(cos)
+        .bind(amt)
+        .execute(&pools.target)
+        .await
+        .unwrap();
+    }
+
+    // Migrar las 29 filas de ESCALL hacia `asignaciones_metas_reglas` y agregar KP INVEST + JUDICIAL = 31 reglas
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignaciones_metas_reglas (PERIODO, T_CANAL, COSECHA, ALCANCE, META, ACTIVO) \
+         SELECT PERIODO, 'OUT', TRIM(COSECHA), 'POR_EMPRESA_COSECHA', META, ACTIVO \
+         FROM `{}`.asignaciones_metas WHERE PERIODO = 202612 AND T_CANAL = 'OUT' AND GESTOR = 'ESCALL' AND ACTIVO = 1",
+        cfg.reports_db, cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignaciones_metas_reglas (PERIODO, T_CANAL, COSECHA, ALCANCE, META, ACTIVO) VALUES \
+         (202612, 'KP INVEST', NULL, 'POR_ASESOR', 36000.00, 1), \
+         (202612, 'JUDICIAL', NULL, 'TODO_CANAL', 0.00, 1)",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    // 2. Verificar que MySQL rechaza duplicado cuando COSECHA IS NULL gracias a `COSECHA_KEY`
+    let dup_null_res = sqlx::query(&format!(
+        "INSERT INTO `{}`.asignaciones_metas_reglas (PERIODO, T_CANAL, COSECHA, ALCANCE, META, ACTIVO) \
+         VALUES (202612, 'KP INVEST', NULL, 'POR_ASESOR', 36000.00, 1)",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await;
+    assert!(
+        dup_null_res.is_err(),
+        "UNIQUE (PERIODO, T_CANAL, COSECHA_KEY) debe impedir duplicados con COSECHA NULL"
+    );
+
+    let rules_cnt: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.asignaciones_metas_reglas WHERE PERIODO = 202612 AND ACTIVO = 1",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(rules_cnt, 31);
+
+    for (tc, g) in [
+        ("KP INVEST", "ASESOR UNO"),
+        ("KP INVEST", "ASESOR DOS"),
+        ("OUT", "ESCALL"),
+        ("OUT", "BKC"),
+        ("OUT", "JyC"),
+    ] {
+        sqlx::query(&format!(
+            "INSERT INTO `{}`.asignaciones_asesores_elegibles (PERIODO, T_CANAL, GESTOR, ACTIVO) VALUES (202612, ?, ?, 1)",
+            cfg.reports_db
+        ))
+        .bind(tc)
+        .bind(g)
+        .execute(&pools.target)
+        .await
+        .unwrap();
+    }
+
+    // 3. Sembrar clientes de KP INVEST (2 cosechas distintas para ASESOR UNO -> debe sumar 36000 total, NO 72000),
+    //    JUDICIAL (-> 0.00), BOLSA 01 (-> 0.00 excluido del denominador), y las 3 empresas OUT en CONFIANZA_2
+    //    (cada empresa recibe 3334.00 independiente -> 10002.00 total)
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignaciones \
+         (ID, PERIODO, DOCUMENTO, ENTIDAD, COSECHA, GESTOR_ASIGNADO, NUEVO_GESTOR, FLG_CUENTAS, DEUDA_CAPITAL, ACUM_PAGO, CANAL, T_CANAL, SITUACION) VALUES \
+         (1, 202612, '00000001', 'ENT', 'CONFIANZA_2', 'ASESOR UNO', 'ASESOR UNO', 1, 500000.00, 0.00, 'INTERNO', 'KP INVEST', 'VIENEN PAGANDO'), \
+         (2, 202612, '00000002', 'ENT', 'COMPARTAMOS_1', 'ASESOR UNO', 'ASESOR UNO', 1, 1000000.00, 0.00, 'INTERNO', 'KP INVEST', 'DEJARON DE PAGAR EN OCT26'), \
+         (3, 202612, '00000003', 'ENT', 'CAJAAQP1', 'ASESOR UNO', 'ASESOR UNO', 1, 500000.00, 0.00, 'INTERNO', 'KP INVEST', 'INCUMPLIDO NOV26'), \
+         (4, 202612, '00000004', 'ENT', 'CONFIANZA_2', 'ASESOR DOS', 'ASESOR DOS', 1, 100000.00, 0.00, 'INTERNO', 'KP INVEST', ''), \
+         (5, 202612, '00000005', 'ENT', 'CONFIANZA_2', 'BOLSA 01', 'BOLSA 01', 1, 900000.00, 0.00, 'INTERNO', 'KP INVEST', NULL), \
+         (6, 202612, '00000006', 'ENT', 'CONFIANZA_2', 'ESTUDIO JUD', 'ESTUDIO JUD', 1, 500000.00, 0.00, 'JUDICIAL', 'JUDICIAL', 'NO_CONTESTA'), \
+         (7, 202612, '00000007', 'ENT', 'CONFIANZA_2', 'ESCALL', 'ESCALL', 1, 5000000.00, 0.00, 'OUT', 'OUT', 'CLIENTE_CORTA_LA_LLAMADA'), \
+         (8, 202612, '00000008', 'ENT', 'CONFIANZA_2', 'BKC', 'BKC', 1, 6000000.00, 0.00, 'OUT', 'OUT', 'CORTAN_LLAMADA'), \
+         (9, 202612, '00000009', 'ENT', 'CONFIANZA_2', 'JyC', 'JyC', 1, 5500000.00, 0.00, 'OUT', 'OUT', 'MENSAJE_CON_FAMILIAR')",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    let summary = AsignacionesV2Generator::run(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.reports_db,
+        202612,
+        202612,
+        false,
+    )
+    .await
+    .unwrap();
+
+    // Verificar que `asignaciones_metas` (29 configuraciones comerciales) NO fue eliminada
+    let orig_metas_cnt: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.asignaciones_metas WHERE PERIODO = 202612",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(
+        orig_metas_cnt, 29,
+        "NUNCA debe ejecutarse DELETE sobre configuraciones comerciales en asignaciones_metas"
+    );
+
+    // Verificar metas exactas:
+    // ASESOR UNO: 9000 + 18000 + 9000 = 36000.00 (no por cosecha)
+    // ASESOR DOS: 36000.00
+    // BOLSA 01: 0.00, JUDICIAL: 0.00
+    // ESCALL, BKC, JyC en CONFIANZA_2: 3334.00 cada una = 10002.00
+    // Total distribuido = 36000 + 36000 + 10002 = 82002.00
+    assert_eq!(
+        summary.suma_metas_asignadas,
+        Decimal::from_str("82002.00").unwrap()
+    );
+    assert_eq!(summary.suma_metas_asignadas, summary.suma_objetivos_grupos);
+
+    // Verificar excepciones de cosechas OUT sin capital registradas sin alterar objetivos
+    assert!(summary
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "UNALLOCATED_META_OBJECTIVE"));
+
+    let metas_by_id: Vec<(u64, Decimal, String, String)> = sqlx::query(&format!(
+        "SELECT ID, META, SITUACION, MC FROM `{}`.asignaciones WHERE PERIODO = 202612 ORDER BY ID ASC",
+        cfg.reports_db
+    ))
+    .fetch_all(&pools.target)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| (r.get("ID"), r.get("META"), r.get("SITUACION"), r.get("MC")))
+    .collect();
+
+    assert_eq!(metas_by_id[0].1, Decimal::from_str("9000.00").unwrap());
+    assert_eq!(metas_by_id[1].1, Decimal::from_str("18000.00").unwrap());
+    assert_eq!(metas_by_id[2].1, Decimal::from_str("9000.00").unwrap());
+    assert_eq!(metas_by_id[3].1, Decimal::from_str("36000.00").unwrap());
+    assert_eq!(metas_by_id[3].2, "SIN GESTION");
+    assert_eq!(metas_by_id[3].3, "SG");
+    assert_eq!(metas_by_id[4].1, Decimal::from_str("0.00").unwrap());
+    assert_eq!(metas_by_id[5].1, Decimal::from_str("0.00").unwrap());
+    assert_eq!(metas_by_id[6].1, Decimal::from_str("3334.00").unwrap());
+    assert_eq!(metas_by_id[6].3, "CD-");
+    assert_eq!(metas_by_id[7].1, Decimal::from_str("3334.00").unwrap());
+    assert_eq!(metas_by_id[7].3, "NC");
+    assert_eq!(metas_by_id[8].1, Decimal::from_str("3334.00").unwrap());
+    assert_eq!(metas_by_id[8].3, "CI");
+
+    // 4. Recálculo incremental tras reasignar ID 1 de ASESOR UNO -> ASESOR DOS (solo 2 grupos afectados)
+    sqlx::query(&format!(
+        "UPDATE `{}`.asignaciones SET NUEVO_GESTOR = 'ASESOR DOS' WHERE ID = 1 AND PERIODO = 202612",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    let (recalc_rows, _) = AsignacionesV2Generator::recalculate_metas_for_groups(
+        &pools.target,
+        &cfg.reports_db,
+        202612,
+        202612,
+        &[
+            IncrementalMetaGroup {
+                t_canal: TCanal::KpInvest,
+                nuevo_gestor: "ASESOR UNO".into(),
+                cosecha: None,
+            },
+            IncrementalMetaGroup {
+                t_canal: TCanal::KpInvest,
+                nuevo_gestor: "ASESOR DOS".into(),
+                cosecha: None,
+            },
+        ],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recalc_rows, 4);
+
+    let sum_a1: Decimal = sqlx::query(&format!(
+        "SELECT SUM(META) FROM `{}`.asignaciones WHERE PERIODO = 202612 AND NUEVO_GESTOR = 'ASESOR UNO'",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    let sum_a2: Decimal = sqlx::query(&format!(
+        "SELECT SUM(META) FROM `{}`.asignaciones WHERE PERIODO = 202612 AND NUEVO_GESTOR = 'ASESOR DOS'",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(sum_a1, Decimal::from_str("36000.00").unwrap());
+    assert_eq!(sum_a2, Decimal::from_str("36000.00").unwrap());
+}
+
+#[tokio::test]
+async fn prod_v2_02_payments_linkage_opening_generation_excel_export_and_dec_to_jan() {
+    let (cfg, pools) = reset_prod_v2_lab().await;
+    seed_31_rules_and_eligibles(&pools.target, &cfg.reports_db, 202612).await;
+
+    // 1. Sembrar réplica con múltiples gestores históricos (último por fecha_solicitud DESC, id DESC es 'ASESOR UNO',
+    //    mientras el antiguo alfabéticamente mayor era 'ZARA_ANTIGUO'), FinanCobro y Cancelados.
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.users (id, name, email, role, active) VALUES \
+         (1, 'ZARA_ANTIGUO', 'z@test.local', 'asesor', 1), \
+         (2, 'ASESOR UNO', 'a1@test.local', 'asesor', 1), \
+         (3, 'FinanCobro', 'fc@test.local', 'asesor', 1), \
+         (4, 'Cancelados', 'can@test.local', 'asesor', 1)",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.clientes_cuentas (id, numdoc, operacion, entidad, cosecha, nombre, dpto, fecha_compra, deuda_capital, interes, deuda_total) VALUES \
+         (101, '00123456', '000001', 'ENT_A', 'CONFIANZA_2', 'TITULAR UNO', 'LIMA', '2024-03-15', 1000.00, 100.00, 1100.00), \
+         (102, '00123456', '000002', 'ENT_A', 'CONFIANZA_2', 'TITULAR UNO', 'LIMA', '2024-03-15', 500.00, 50.00, 550.00), \
+         (103, '00123456', '000003', 'ENT_A', 'CAJAAQP1', 'TITULAR UNO', 'LIMA', '2023-05-10', 800.00, 80.00, 880.00), \
+         (104, '00999999', '000004', 'ENT_A', 'CONFIANZA_2', 'EXCLUIDO FC', 'LIMA', '2024-03-15', 700.00, 0.00, 700.00), \
+         (105, '00888888', '000005', 'ENT_A', 'CONFIANZA_2', 'EXCLUIDO CAN', 'LIMA', '2024-03-15', 600.00, 0.00, 600.00)",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignar_clientes (id, numdoc, operacion, cliente_cuenta_id, name, asesor_destino_user_id, fecha_solicitud, estado, origen) VALUES \
+         (1, '00123456', '000001', 101, 'ZARA_ANTIGUO', 1, '2026-10-01 10:00:00', 'aprobada', 'carga_masiva'), \
+         (2, '00123456', '000001', 101, 'ASESOR UNO', 2, '2026-11-20 15:00:00', 'aprobada', 'carga_masiva'), \
+         (3, '00123456', '000002', 102, 'ASESOR UNO', 2, '2026-11-20 15:00:00', 'aprobada', 'carga_masiva'), \
+         (4, '00123456', '000003', 103, 'ASESOR UNO', 2, '2026-11-20 15:00:00', 'aprobada', 'carga_masiva'), \
+         (5, '00999999', '000004', 104, 'FinanCobro', 3, '2026-11-20 15:00:00', 'aprobada', 'carga_masiva'), \
+         (6, '00888888', '000005', 105, 'Cancelados', 4, '2026-11-20 15:00:00', 'aprobada', 'carga_masiva')",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    // Registrar documento excluido en asignaciones_excluidas_202612
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignaciones_excluidas_202612 (PERIODO, DOCUMENTO, ENTIDAD, COSECHA, GESTOR_ASIGNADO) \
+         VALUES (202612, '00777777', 'ENT_A', 'CONFIANZA_2', 'Cancelados')",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    // 2. Sembrar pagos:
+    //    - 1001, 1002 (mismo lote 7, misma op/monto/fecha, distinto ID) + 1003 (lote 8) -> 3 pagos = 1500.00!
+    //    - 1004: pago histórico 2025 en CAJAAQP1 -> ESTADO_PAGO = '2025'
+    //    - 1005: pago sin operacion sobre documento 00123456 que tiene 2 cosechas -> AMBIGUO!
+    //    - 1006: pago de documento en cartera excluida ('00777777') -> CARTERA_EXCLUIDA!
+    //    - 1007: pago sin correspondencia ('00444444') -> SIN_CORRESPONDENCIA!
+    //    - 1008: pago del mes vigente (2026-12-05) -> EXCLUIDO de apertura 202612!
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.pagos (id, lote_id, numdoc, operacion, entidad, cosecha, monto_pagado, fecha) VALUES \
+         (1001, 7, '00123456', '000001', 'ENT_A', 'CONFIANZA_2', 500.00, '2026-05-10'), \
+         (1002, 7, '00123456', '000001', 'ENT_A', 'CONFIANZA_2', 500.00, '2026-05-10'), \
+         (1003, 8, '00123456', '000001', 'ENT_A', 'CONFIANZA_2', 500.00, '2026-11-15'), \
+         (1004, 8, '00123456', '000003', 'ENT_A', 'CAJAAQP1', 200.00, '2025-08-20'), \
+         (1005, 8, '00123456', NULL, 'ENT_A', NULL, 99.00, '2026-10-01'), \
+         (1006, 8, '00777777', '000099', 'ENT_A', 'CONFIANZA_2', 88.00, '2026-10-01'), \
+         (1007, 8, '00444444', '000088', 'ENT_A', 'CONFIANZA_2', 77.00, '2026-10-01'), \
+         (1008, 9, '00123456', '000001', 'ENT_A', 'CONFIANZA_2', 999.00, '2026-12-05')",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    // 3. Ejecutar generación mensual real para 202612
+    let summary = AsignacionesV2Generator::run(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.reports_db,
+        202612,
+        202612,
+        false,
+    )
+    .await
+    .unwrap();
+
+    assert!(summary.pagos_conciliados);
+    assert_eq!(
+        summary.registros_asignacion, 2,
+        "FinanCobro y Cancelados deben quedar excluidos; solo 2 cosechas de 00123456"
+    );
+    assert_eq!(
+        summary.capital_total,
+        Decimal::from_str("2300.00").unwrap(),
+        "Capital contado una sola vez (1000+500+800) sin multiplicarse por historial de gestores"
+    );
+    assert_eq!(summary.payment_stats.vinculados, 4);
+    assert_eq!(summary.payment_stats.ambiguos, 1);
+    assert_eq!(summary.payment_stats.cartera_excluida, 1);
+    assert_eq!(summary.payment_stats.sin_correspondencia, 1);
+    assert_eq!(
+        summary.pagos_acumulado_total,
+        Decimal::from_str("1700.00").unwrap(),
+        "1500 (3 pagos 1001+1002+1003) + 200 (1004); excluye pago 1008 de diciembre 2026"
+    );
+
+    // Verificar gestor resuelto = ASESOR UNO (no ZARA_ANTIGUO), FECHA_COMPRA dinámica y ESTADO_PAGO comercial
+    let rows = sqlx::query(&format!(
+        "SELECT COSECHA, GESTOR_ASIGNADO, NUEVO_GESTOR, FECHA_COMPRA, ACUM_PAGO, ESTADO_PAGO, SITUACION, MC \
+         FROM `{}`.asignaciones WHERE PERIODO = 202612 ORDER BY COSECHA ASC",
+        cfg.reports_db
+    ))
+    .fetch_all(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].get::<String, _>("COSECHA"), "CAJAAQP1");
+    assert_eq!(rows[0].get::<String, _>("GESTOR_ASIGNADO"), "ASESOR UNO");
+    assert_eq!(rows[0].get::<String, _>("ESTADO_PAGO"), "2025");
+    assert_eq!(rows[1].get::<String, _>("COSECHA"), "CONFIANZA_2");
+    assert_eq!(rows[1].get::<String, _>("GESTOR_ASIGNADO"), "ASESOR UNO");
+    assert_eq!(rows[1].get::<String, _>("ESTADO_PAGO"), "NOV26");
+    assert_eq!(
+        rows[1].get::<Decimal, _>("ACUM_PAGO"),
+        Decimal::from_str("1500.00").unwrap()
+    );
+
+    // 4. Verificar vistas de laboratorio (granularidad por ID en control y filtro KP INVEST en operativa)
+    let ctrl_cnt: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.vw_asignaciones_control_actualizacion WHERE PERIODO = 202612 AND DIF_PAGO = 0.00",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(ctrl_cnt, 2);
+
+    // 5. Exportar archivo Excel real `.xlsx` y verificar 51 columnas y cabecera ZIP válida
+    let out_file = Path::new("target/test-exports/ASIGNACION DICIEMBRE 2026.xlsx");
+    let exp = AsignacionesExcelExporter::export_period(
+        &pools.target,
+        &cfg.reports_db,
+        202612,
+        Some(out_file),
+    )
+    .await
+    .unwrap();
+    assert_eq!(exp.total_rows, 2);
+    assert_eq!(exp.total_columns, 51);
+    assert_eq!(exp.total_capital, Decimal::from_str("2300.00").unwrap());
+    assert_eq!(exp.total_meta, Decimal::from_str("36000.00").unwrap());
+    assert_eq!(exp.total_acum_pago, Decimal::from_str("1700.00").unwrap());
+    let bytes = std::fs::read(out_file).unwrap();
+    assert!(bytes.len() > 1000 && &bytes[..4] == b"PK\x03\x04");
+
+    // 6. Transición diciembre 2026 -> enero 2027 (en 202701 sí entra el pago 1008 de 2026-12-05!)
+    sqlx::query(&format!(
+        "CREATE TABLE IF NOT EXISTS `{}`.asignaciones_excluidas_202701 LIKE `{}`.asignaciones_excluidas_202612",
+        cfg.reports_db, cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    seed_31_rules_and_eligibles(&pools.target, &cfg.reports_db, 202701).await;
+
+    // 202612 queda bloqueado como histórico cuando activo es 202701
+    assert!(AsignacionesV2Generator::run(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.reports_db,
+        202612,
+        202701,
+        false,
+    )
+    .await
+    .is_err());
+
+    let jan = AsignacionesV2Generator::run(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.reports_db,
+        202701,
+        202701,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(jan.pagos_conciliados);
+    assert_eq!(
+        jan.pagos_acumulado_total,
+        Decimal::from_str("2699.00").unwrap(),
+        "En apertura 202701 sí se incluye el pago 1008 (999.00) de diciembre 2026"
+    );
+
+    sqlx::query(&format!(
+        "DROP TABLE IF EXISTS `{}`.asignaciones_excluidas_202701",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+}

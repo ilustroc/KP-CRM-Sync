@@ -627,7 +627,7 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
             )
             .await?;
             println!(
-                "=== GENERADOR ASIGNACIONES V2 ({}) ===\n  Periodo: {}\n  Registros: {}\n  Documentos únicos: {}\n  Cuentas apertura: {}\n  Capital total: {}\n  Pagos históricos (filas): {}\n  Pagos acumulados: {} (conciliado={})\n  Meta cero: {}\n  Meta distribuida: {} (asignado={} / objetivo={})\n  Situación pendiente: {}\n  Diagnósticos: {}\n  Duración: {} ms\n",
+                "=== GENERADOR ASIGNACIONES V2 ({}) ===\n  Periodo: {}\n  Registros: {}\n  Documentos únicos: {}\n  Cuentas apertura: {}\n  Capital total: {}\n  Pagos históricos (filas): {}\n  Pagos acumulados: {} (conciliado={})\n  Pagos vinculados/ambiguos/sin_corr/excl: {}/{}/{}/{}\n  Meta cero: {}\n  Meta distribuida: {} (asignado={} / objetivo={})\n  Tipificaciones desconocidas: {}\n  Diagnósticos: {}\n  Duración: {} ms\n",
                 if summary.dry_run { "SIMULACIÓN" } else { "APPLY" },
                 summary.periodo,
                 summary.registros_asignacion,
@@ -637,12 +637,42 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
                 summary.pagos_historicos_filas,
                 summary.pagos_acumulado_total,
                 summary.pagos_conciliados,
+                summary.payment_stats.vinculados,
+                summary.payment_stats.ambiguos,
+                summary.payment_stats.sin_correspondencia,
+                summary.payment_stats.cartera_excluida,
                 summary.registros_meta_cero,
                 summary.registros_meta_distribuida,
                 summary.suma_metas_asignadas,
                 summary.suma_objetivos_grupos,
-                summary.registros_situacion_pendiente,
+                summary.tipificaciones_desconocidas,
                 summary.diagnostics.len(),
+                summary.elapsed_ms
+            );
+            Ok(())
+        }
+        Commands::ExportAsignacion(args) => {
+            let periodo = args
+                .periodo
+                .unwrap_or_else(reports::PeriodManager::current_period_lima);
+            let target_pool = DbPools::init_target_only(config).await?;
+            let out_path = args.output.as_deref().map(std::path::Path::new);
+            let summary = reports::AsignacionesExcelExporter::export_period(
+                &target_pool,
+                &config.reports_db,
+                periodo,
+                out_path,
+            )
+            .await?;
+            println!(
+                "=== EXPORTADOR EXCEL ASIGNACIONES V2 ===\n  Periodo: {}\n  Archivo: {}\n  Filas exportadas: {}\n  Columnas: {}\n  Capital total: {}\n  Meta total: {}\n  Pagos acumulados: {}\n  Duración: {} ms\n",
+                summary.periodo,
+                summary.output_path,
+                summary.total_rows,
+                summary.total_columns,
+                summary.total_capital,
+                summary.total_meta,
+                summary.total_acum_pago,
                 summary.elapsed_ms
             );
             Ok(())

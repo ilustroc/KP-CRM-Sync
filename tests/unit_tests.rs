@@ -863,74 +863,134 @@ fn rust16_transient_snapshot_error_classification() {
 }
 
 #[test]
-fn asignaciones_v2_proportional_meta_exact_cent_rounding_and_rules() {
+fn asignaciones_v2_rust_prod_03_metas_payments_mc_and_excel_headers() {
     use kp_crm_sync::reports::{
-        distribute_group_meta, dynamic_payment_years, is_excluded_operational_gestor,
-        is_zero_meta_gestor, previous_n_periods, validate_meta_objectives, CanalObjetivo,
-        MetaObjectiveSpec,
+        build_excel_headers, build_payment_columns_layout, distribute_group_meta,
+        excel_filename_for_period, format_estado_pago, is_excluded_operational_gestor,
+        is_zero_meta_gestor, mejor_gestion_header, resolve_situacion_and_mc, validate_meta_rules,
+        AlcanceMeta, CategoriaMc, MetaRuleSpec, TCanal,
     };
     use rust_decimal::Decimal;
+    use std::collections::HashMap;
     use std::str::FromStr;
 
-    // 1. Distribución proporcional exacta a céntimos (38000.00 entre 3 capitales iguales)
-    let meta_asesor = Decimal::from_str("38000.00").unwrap();
+    // 1. Meta KP INVEST = 36000.00 exacta a céntimos (determinista, no por cosecha)
+    let meta_kp = Decimal::from_str("36000.00").unwrap();
     let clients = vec![
-        (10u64, Decimal::from_str("100.00").unwrap()),
-        (20u64, Decimal::from_str("100.00").unwrap()),
-        (30u64, Decimal::from_str("100.00").unwrap()),
+        (10u64, Decimal::from_str("500000.00").unwrap()),
+        (20u64, Decimal::from_str("1000000.00").unwrap()),
+        (30u64, Decimal::from_str("500000.00").unwrap()),
     ];
-    let dist1 = distribute_group_meta(meta_asesor, &clients).unwrap();
-    let dist2 = distribute_group_meta(meta_asesor, &clients).unwrap();
-    assert_eq!(dist1, dist2, "El ajuste de redondeo debe ser determinista");
-    let total: Decimal = dist1.iter().map(|(_, m)| *m).sum();
-    assert_eq!(total, meta_asesor);
-    assert_eq!(dist1[0].1, Decimal::from_str("12666.67").unwrap());
-    assert_eq!(dist1[1].1, Decimal::from_str("12666.67").unwrap());
-    assert_eq!(dist1[2].1, Decimal::from_str("12666.66").unwrap());
+    let dist = distribute_group_meta(meta_kp, &clients).unwrap();
+    assert_eq!(dist[0].1, Decimal::from_str("9000.00").unwrap());
+    assert_eq!(dist[1].1, Decimal::from_str("18000.00").unwrap());
+    assert_eq!(dist[2].1, Decimal::from_str("9000.00").unwrap());
+    assert_eq!(dist.iter().map(|(_, m)| *m).sum::<Decimal>(), meta_kp);
 
-    // 2. Grupo sin capital positivo debe fallar en distribución directa
-    let zero_cap = vec![(1u64, Decimal::ZERO)];
-    assert!(distribute_group_meta(meta_asesor, &zero_cap).is_err());
+    // Ajuste determinista por restos mayores (3334.00 / 3)
+    let odd_meta = Decimal::from_str("3334.00").unwrap();
+    let equal_caps = vec![
+        (1u64, Decimal::from_str("100.00").unwrap()),
+        (2u64, Decimal::from_str("100.00").unwrap()),
+        (3u64, Decimal::from_str("100.00").unwrap()),
+    ];
+    let odd_dist1 = distribute_group_meta(odd_meta, &equal_caps).unwrap();
+    let odd_dist2 = distribute_group_meta(odd_meta, &equal_caps).unwrap();
+    assert_eq!(odd_dist1, odd_dist2);
+    assert_eq!(odd_dist1.iter().map(|(_, m)| *m).sum::<Decimal>(), odd_meta);
+    assert_eq!(odd_dist1[0].1, Decimal::from_str("1111.34").unwrap());
+    assert_eq!(odd_dist1[1].1, Decimal::from_str("1111.33").unwrap());
+    assert_eq!(odd_dist1[2].1, Decimal::from_str("1111.33").unwrap());
 
-    // 3. Validación de objetivos: rechaza general + por cosecha duplicados para el mismo gestor
-    let conflicting = vec![
-        MetaObjectiveSpec {
+    // Capital cero o negativo rechazados
+    assert!(distribute_group_meta(meta_kp, &[(1, Decimal::ZERO)]).is_err());
+    assert!(distribute_group_meta(meta_kp, &[(1, Decimal::from_str("-10.00").unwrap())]).is_err());
+
+    // 2. Validar las 31 reglas oficiales de 202612 y rechazo de duplicados con COSECHA=NULL
+    let out_29: [(&str, &str); 29] = [
+        ("BBVA1", "0.00"),
+        ("BBVA2", "0.00"),
+        ("BBVA3", "0.00"),
+        ("BBVA4", "0.00"),
+        ("BBVA5", "0.00"),
+        ("BBVA6", "0.00"),
+        ("BBVA7", "0.00"),
+        ("BBVA8", "0.00"),
+        ("CAJAAQP1", "2000.00"),
+        ("CAJAAQP2", "2667.00"),
+        ("CAJAAQP3", "2667.00"),
+        ("CAJAAQP4", "5334.00"),
+        ("CAJAAQP5", "4667.00"),
+        ("CONFIANZA", "3334.00"),
+        ("CONFIANZA_2", "3334.00"),
+        ("CONFIANZA_3", "6000.00"),
+        ("CONFIANZA_4", "6001.00"),
+        ("CONFIANZA_5", "6000.00"),
+        ("CONFIANZA_6", "7334.00"),
+        ("CONFIANZA_7", "7334.00"),
+        ("CONFIANZA_8", "7334.00"),
+        ("CONFIANZA_9", "7334.00"),
+        ("CONFIANZA_10", "11334.00"),
+        ("CONFIANZA_11", "11334.00"),
+        ("CONFIANZA_12", "11334.00"),
+        ("COMPARTAMOS_1", "11334.00"),
+        ("COMPARTAMOS_2", "13334.00"),
+        ("COMPARTAMOS_3", "13334.00"),
+        ("WANDOO_1", "3334.00"),
+    ];
+    let mut rules_31 = vec![
+        MetaRuleSpec {
             periodo: 202612,
-            canal: CanalObjetivo::Asesor,
-            gestor: "Asesor Uno".into(),
+            t_canal: TCanal::KpInvest,
             cosecha: None,
-            meta_objetivo: meta_asesor,
-            confirmado: true,
+            alcance: AlcanceMeta::PorAsesor,
+            meta: Decimal::from_str("36000.00").unwrap(),
         },
-        MetaObjectiveSpec {
+        MetaRuleSpec {
             periodo: 202612,
-            canal: CanalObjetivo::Asesor,
-            gestor: "Asesor Uno".into(),
-            cosecha: Some("2025-Q1".into()),
-            meta_objetivo: Decimal::from_str("10000.00").unwrap(),
-            confirmado: true,
+            t_canal: TCanal::Judicial,
+            cosecha: None,
+            alcance: AlcanceMeta::TodoCanal,
+            meta: Decimal::from_str("0.00").unwrap(),
         },
     ];
-    assert!(validate_meta_objectives(&conflicting).is_err());
+    let mut sum_out = Decimal::ZERO;
+    for (cos, amt) in out_29 {
+        let d = Decimal::from_str(amt).unwrap();
+        sum_out += d;
+        rules_31.push(MetaRuleSpec {
+            periodo: 202612,
+            t_canal: TCanal::Out,
+            cosecha: Some(cos.to_string()),
+            alcance: AlcanceMeta::PorEmpresaCosecha,
+            meta: d,
+        });
+    }
+    assert_eq!(rules_31.len(), 31);
+    assert_eq!(sum_out, Decimal::from_str("146678.00").unwrap());
+    assert_eq!(
+        sum_out * Decimal::from(3),
+        Decimal::from_str("440034.00").unwrap()
+    );
+    validate_meta_rules(&rules_31).unwrap();
 
-    // 4. ESCALL con objetivo no confirmado genera advertencia sin alterar importe
-    let escall = vec![MetaObjectiveSpec {
+    // Duplicado con COSECHA = NULL debe fallar
+    let mut dup_rules = rules_31.clone();
+    dup_rules.push(MetaRuleSpec {
         periodo: 202612,
-        canal: CanalObjetivo::Empresa,
-        gestor: "ESCALL".into(),
-        cosecha: Some("COS_01".into()),
-        meta_objetivo: Decimal::from_str("146678.00").unwrap(),
-        confirmado: false,
-    }];
-    let diags = validate_meta_objectives(&escall).unwrap();
-    assert_eq!(diags.len(), 1);
-    assert_eq!(diags[0].code, "META_UNCONFIRMED");
+        t_canal: TCanal::KpInvest,
+        cosecha: None,
+        alcance: AlcanceMeta::PorAsesor,
+        meta: Decimal::from_str("36000.00").unwrap(),
+    });
+    assert!(validate_meta_rules(&dup_rules).is_err());
 
-    // 5. Gestores con meta cero obligatoria y exclusiones operativas
+    // 3. Gestores meta cero y exclusiones operativas
     for g in [
         "BOLSA",
-        "BOLSA GENERAL",
-        "CARTERA BOLSA",
+        "BOLSA 01",
+        "BOLSA 02",
+        "BOLSA 03",
         "MONTOS=<250",
         "MONTOS MENORES",
         "MONTOS PEQUEÑOS",
@@ -940,31 +1000,157 @@ fn asignaciones_v2_proportional_meta_exact_cent_rounding_and_rules() {
         "ARMANDO CAMONES",
         "GISELLA GAONA",
     ] {
-        assert!(is_zero_meta_gestor(g), "Debe tener meta cero: {g}");
+        assert!(is_zero_meta_gestor(g), "Debe ser meta cero: {g}");
     }
-    assert!(!is_zero_meta_gestor("MARIA PEREZ"));
     assert!(!is_zero_meta_gestor("ESCALL"));
+    assert!(!is_zero_meta_gestor("BKC"));
+    assert!(!is_zero_meta_gestor("JyC"));
+    assert!(is_excluded_operational_gestor("FinanCobro"));
+    assert!(is_excluded_operational_gestor("Cancelados"));
 
-    for ex in [
-        "Cancelados",
-        "Consorcio De Abogados Del Perú",
-        "Recupera Asociados",
-        "FinanCobro",
-        "Sembrando 2026",
-    ] {
-        assert!(
-            is_excluded_operational_gestor(ex),
-            "Debe estar excluido de asignación operativa: {ex}"
-        );
-    }
-
-    // 6. Ventana dinámica de 6 meses y años desde 2019 en cruce 202612 -> 202701
+    // 4. Columnas dinámicas de pagos y encabezados Excel (202612 = 51 cols, 202701, 202707)
+    let (h_dec, p_dec) = build_excel_headers(202612).unwrap();
+    assert_eq!(h_dec.len(), 51);
+    assert!(!h_dec.contains(&"ID".to_string()));
+    assert!(!h_dec.contains(&"PERIODO".to_string()));
+    assert_eq!(h_dec[0], "CADENA");
+    assert_eq!(h_dec[1], "FECHA_COMPRA");
+    assert_eq!(h_dec[20], "MEJOR GESTION NOVIEMBRE");
+    assert_eq!(h_dec[34], "DEUDA_TOTAL");
+    assert_eq!(h_dec[49], "ACUM_PAGO");
+    assert_eq!(h_dec[50], "ESTADO_PAGO");
+    let dec_pay_headers: Vec<&str> = p_dec.iter().map(|c| c.header.as_str()).collect();
     assert_eq!(
-        previous_n_periods(202701, 6).unwrap(),
-        vec![202607, 202608, 202609, 202610, 202611, 202612]
+        dec_pay_headers,
+        vec![
+            "ACUM_2019",
+            "ACUM_2020",
+            "ACUM_2021",
+            "ACUM_2022",
+            "ACUM_2023",
+            "ACUM_2024",
+            "ACUM_2025",
+            "ACUM_ENE_MAY26",
+            "PAG_JUN26",
+            "PAG_JUL26",
+            "PAG_AGO26",
+            "PAG_SET26",
+            "PAG_OCT26",
+            "PAG_NOV26"
+        ]
+    );
+
+    let jan_pay_headers: Vec<String> = build_payment_columns_layout(202701)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.header)
+        .collect();
+    assert_eq!(
+        jan_pay_headers,
+        vec![
+            "ACUM_2019",
+            "ACUM_2020",
+            "ACUM_2021",
+            "ACUM_2022",
+            "ACUM_2023",
+            "ACUM_2024",
+            "ACUM_2025",
+            "ACUM_ENE_JUN26",
+            "PAG_JUL26",
+            "PAG_AGO26",
+            "PAG_SET26",
+            "PAG_OCT26",
+            "PAG_NOV26",
+            "PAG_DIC26"
+        ]
     );
     assert_eq!(
-        dynamic_payment_years(202701, 2019).unwrap(),
-        vec![2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026, 2027]
+        mejor_gestion_header(202701).unwrap(),
+        "MEJOR GESTION DICIEMBRE"
     );
+    assert_eq!(mejor_gestion_header(202702).unwrap(), "MEJOR GESTION ENERO");
+
+    let jul_pay_headers: Vec<String> = build_payment_columns_layout(202707)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.header)
+        .collect();
+    assert_eq!(
+        jul_pay_headers,
+        vec![
+            "ACUM_2019",
+            "ACUM_2020",
+            "ACUM_2021",
+            "ACUM_2022",
+            "ACUM_2023",
+            "ACUM_2024",
+            "ACUM_2025",
+            "ACUM_2026",
+            "PAG_ENE27",
+            "PAG_FEB27",
+            "PAG_MAR27",
+            "PAG_ABR27",
+            "PAG_MAY27",
+            "PAG_JUN27"
+        ]
+    );
+
+    assert_eq!(
+        excel_filename_for_period(202612).unwrap(),
+        "ASIGNACION DICIEMBRE 2026.xlsx"
+    );
+    assert_eq!(
+        excel_filename_for_period(202701).unwrap(),
+        "ASIGNACION ENERO 2027.xlsx"
+    );
+    assert_eq!(
+        excel_filename_for_period(202702).unwrap(),
+        "ASIGNACION FEBRERO 2027.xlsx"
+    );
+
+    // 5. ESTADO_PAGO comercial (SINPAGOS, años históricos, abreviaturas mensuales reales)
+    assert_eq!(format_estado_pago(202612, None).unwrap(), "SINPAGOS");
+    assert_eq!(format_estado_pago(202612, Some(201905)).unwrap(), "2019");
+    assert_eq!(format_estado_pago(202612, Some(202512)).unwrap(), "2025");
+    assert_eq!(format_estado_pago(202612, Some(202603)).unwrap(), "MAR26");
+    assert_eq!(format_estado_pago(202612, Some(202609)).unwrap(), "SET26");
+    assert_eq!(format_estado_pago(202612, Some(202611)).unwrap(), "NOV26");
+
+    // 6. Matriz comercial MC y normalización de SITUACION
+    let empty_cat = HashMap::new();
+    assert_eq!(
+        resolve_situacion_and_mc(None, &empty_cat),
+        ("SIN GESTION".to_string(), Some(CategoriaMc::Sg), false)
+    );
+    assert_eq!(
+        resolve_situacion_and_mc(Some("   "), &empty_cat),
+        ("SIN GESTION".to_string(), Some(CategoriaMc::Sg), false)
+    );
+    assert_eq!(
+        resolve_situacion_and_mc(Some("VIENEN PAGANDO"), &empty_cat).1,
+        Some(CategoriaMc::CdPlus)
+    );
+    assert_eq!(
+        resolve_situacion_and_mc(Some("DEJARON DE PAGAR EN OCT26"), &empty_cat).1,
+        Some(CategoriaMc::CdPlus)
+    );
+    assert_eq!(
+        resolve_situacion_and_mc(Some("INCUMPLIDO NOV26"), &empty_cat).1,
+        Some(CategoriaMc::CdPlus)
+    );
+    assert_eq!(
+        resolve_situacion_and_mc(Some("CLIENTE_CORTA_LA_LLAMADA"), &empty_cat).1,
+        Some(CategoriaMc::CdMinus)
+    );
+    assert_eq!(
+        resolve_situacion_and_mc(Some("CORTAN_LLAMADA"), &empty_cat).1,
+        Some(CategoriaMc::Nc)
+    );
+    assert_eq!(
+        resolve_situacion_and_mc(Some("MENSAJE_CON_FAMILIAR"), &empty_cat).1,
+        Some(CategoriaMc::Ci)
+    );
+    let (_, unk_mc, is_unk) = resolve_situacion_and_mc(Some("TIPIFICACION_NUEVA_XYZ"), &empty_cat);
+    assert!(unk_mc.is_none());
+    assert!(is_unk);
 }

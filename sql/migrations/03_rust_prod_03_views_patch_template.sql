@@ -1,0 +1,29 @@
+-- ============================================================================
+-- KP INVEST - RUST-PROD-03 | GUÍA DE PARCHE NO DESTRUCTIVO DE VISTAS PRODUCTIVAS
+-- ============================================================================
+-- IMPORTANTE:
+--   NO ejecutar versiones simplificadas sobre `vw_asignaciones_actualizadas`,
+--   `vw_asignaciones_control_actualizacion` ni `vw_data_operativa_kp`.
+--
+--   Las vistas productivas mantienen uniones reales con `kp_gold`,
+--   `kpinvest_konnexia`, Promesas, Gestiones, Teléfonos, Cobertura y PDP,
+--   así como la granularidad por ID en `vw_asignaciones_control_actualizacion`
+--   y el filtro comercial de `vw_data_operativa_kp` (canal KP INVEST).
+--
+-- PROCEDIMIENTO DE PREFLIGHT OBLIGATORIO EN VPS ANTES DE PARCHAR VISTAS:
+--   1. Capturar el DDL exacto vigente:
+--        SHOW CREATE VIEW kp_reportes.vw_asignaciones_actualizadas\G
+--        SHOW CREATE VIEW kp_reportes.vw_asignaciones_control_actualizacion\G
+--        SHOW CREATE VIEW kp_reportes.vw_data_operativa_kp\G
+--   2. Sobre la definición real capturada de `vw_data_operativa_kp`,
+--      reemplazar EXCLUSIVAMENTE la proyección constante `NULL AS SITUACION`
+--      por:
+--        COALESCE(NULLIF(TRIM(a.`SITUACION`), ''), 'SIN GESTION') AS `SITUACION`,
+--        COALESCE(NULLIF(TRIM(a.`MC`), ''), cat.`MC`, 'SG') AS `MC`,
+--        COALESCE(a.`META`, 0.00) AS `META`
+--      conservando intactas todas las uniones (`kp_gold`, `kpinvest_konnexia`),
+--      aliases, filtros de `T_CANAL = 'KP INVEST'` y columnas existentes.
+--   3. Verificar que `vw_asignaciones_control_actualizacion` conserva su
+--      granularidad por `ID` y sus controles de gestores y pagos.
+-- ============================================================================
+SELECT 'PREFLIGHT_REQUIRED: capturar SHOW CREATE VIEW de produccion antes de alterar vistas' AS aviso;

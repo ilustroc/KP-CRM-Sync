@@ -1,5 +1,6 @@
 use crate::error::{DatabaseError, ReportError, Result};
 use crate::reports::PeriodManager;
+use chrono::{Datelike, NaiveDate};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -7,28 +8,75 @@ use sqlx::{MySqlPool, Row};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
-pub const DEFAULT_INTERNAL_ADVISOR_META: &str = "38000.00";
 pub const ASIGNACIONES_COOPERATIVE_LOCK: &str = "kp_reportes_asignaciones_carga";
+pub const PAYMENT_HISTORY_START_YEAR: u32 = 2019;
+
+const MONTH_ABBR_ES: [&str; 12] = [
+    "ENE", "FEB", "MAR", "ABR", "MAY", "JUN", "JUL", "AGO", "SET", "OCT", "NOV", "DIC",
+];
+
+const MONTH_FULL_ES: [&str; 12] = [
+    "ENERO",
+    "FEBRERO",
+    "MARZO",
+    "ABRIL",
+    "MAYO",
+    "JUNIO",
+    "JULIO",
+    "AGOSTO",
+    "SETIEMBRE",
+    "OCTUBRE",
+    "NOVIEMBRE",
+    "DICIEMBRE",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
-pub enum CanalObjetivo {
-    Asesor,
-    Empresa,
+pub enum TCanal {
+    KpInvest,
+    Out,
+    Judicial,
 }
 
-impl CanalObjetivo {
+impl TCanal {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Asesor => "ASESOR",
-            Self::Empresa => "EMPRESA",
+            Self::KpInvest => "KP INVEST",
+            Self::Out => "OUT",
+            Self::Judicial => "JUDICIAL",
         }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_uppercase().as_str() {
-            "ASESOR" | "INTERNO" => Some(Self::Asesor),
-            "EMPRESA" | "ESTUDIO" | "EXTERNO" => Some(Self::Empresa),
+        match normalize_label(raw).as_str() {
+            "KP INVEST" | "KPINVEST" => Some(Self::KpInvest),
+            "OUT" | "OUTSOURCING" => Some(Self::Out),
+            "JUDICIAL" => Some(Self::Judicial),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AlcanceMeta {
+    PorAsesor,
+    PorEmpresaCosecha,
+    TodoCanal,
+}
+
+impl AlcanceMeta {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PorAsesor => "POR_ASESOR",
+            Self::PorEmpresaCosecha => "POR_EMPRESA_COSECHA",
+            Self::TodoCanal => "TODO_CANAL",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match normalize_label(raw).as_str() {
+            "POR_ASESOR" | "POR ASESOR" => Some(Self::PorAsesor),
+            "POR_EMPRESA_COSECHA" | "POR EMPRESA COSECHA" => Some(Self::PorEmpresaCosecha),
+            "TODO_CANAL" | "TODO CANAL" => Some(Self::TodoCanal),
             _ => None,
         }
     }
@@ -72,13 +120,12 @@ impl CategoriaMc {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MetaObjectiveSpec {
+pub struct MetaRuleSpec {
     pub periodo: u32,
-    pub canal: CanalObjetivo,
-    pub gestor: String,
+    pub t_canal: TCanal,
     pub cosecha: Option<String>,
-    pub meta_objetivo: Decimal,
-    pub confirmado: bool,
+    pub alcance: AlcanceMeta,
+    pub meta: Decimal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +134,52 @@ pub struct MetaValidationDiagnostic {
     pub code: String,
     pub group_key: String,
     pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PaymentColumnKind {
+    /// Año completo anterior al año de inicio de la ventana móvil (p. ej. `ACUM_2019`..`ACUM_2025`)
+    FullYear(u32),
+    /// Acumulado parcial del año donde inicia la ventana móvil (p. ej. `ACUM_ENE_MAY26`: `start_yyyymm..=end_yyyymm`)
+    PartialYear {
+        year: u32,
+        start_yyyymm: u32,
+        end_yyyymm: u32,
+    },
+    /// Uno de los 6 meses completos inmediatamente anteriores al periodo (p. ej. `PAG_JUN26`)
+    SingleMonth(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaymentColumnSpec {
+    pub header: String,
+    pub kind: PaymentColumnKind,
+}
+
+impl PaymentColumnSpec {
+    pub fn matches_period(&self, periodo_pago: u32) -> bool {
+        match self.kind {
+            PaymentColumnKind::FullYear(y) => periodo_pago / 100 == y,
+            PaymentColumnKind::PartialYear {
+                start_yyyymm,
+                end_yyyymm,
+                ..
+            } => periodo_pago >= start_yyyymm && periodo_pago <= end_yyyymm,
+            PaymentColumnKind::SingleMonth(p) => periodo_pago == p,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PaymentLinkageStats {
+    pub vinculados: u64,
+    pub ambiguos: u64,
+    pub sin_correspondencia: u64,
+    pub cartera_excluida: u64,
+    pub monto_vinculado: Decimal,
+    pub monto_ambiguo: Decimal,
+    pub monto_sin_correspondencia: Decimal,
+    pub monto_cartera_excluida: Decimal,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -100,16 +193,24 @@ pub struct AsignacionesV2Summary {
     pub pagos_historicos_filas: u64,
     pub pagos_acumulado_total: Decimal,
     pub pagos_conciliados: bool,
+    pub payment_stats: PaymentLinkageStats,
     pub registros_meta_cero: u64,
     pub registros_meta_distribuida: u64,
     pub suma_metas_asignadas: Decimal,
     pub suma_objetivos_grupos: Decimal,
-    pub registros_situacion_pendiente: u64,
+    pub tipificaciones_desconocidas: u64,
     pub diagnostics: Vec<MetaValidationDiagnostic>,
     pub elapsed_ms: u128,
 }
 
-/// Normaliza cadenas de gestores para comparaciones insensibles a tildes y mayúsculas.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IncrementalMetaGroup {
+    pub t_canal: TCanal,
+    pub nuevo_gestor: String,
+    pub cosecha: Option<String>,
+}
+
+/// Normaliza cadenas de gestores y tipificaciones (mayúsculas, sin tildes, espacios colapsados).
 pub fn normalize_label(raw: &str) -> String {
     raw.trim()
         .to_uppercase()
@@ -117,14 +218,20 @@ pub fn normalize_label(raw: &str) -> String {
         .replace('É', "E")
         .replace('Í', "I")
         .replace('Ó', "O")
-        .replace('Ú', "U")
+        .replace(['Ú', 'Ü'], "U")
         .replace('Ñ', "N")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-/// Determina si un gestor debe recibir obligatoriamente `META = 0.00` (nunca `NULL`).
+/// Normaliza tipificaciones comerciales preservando guiones bajos equivalentes a espacios.
+pub fn normalize_tipificacion(raw: &str) -> String {
+    normalize_label(raw).replace(' ', "_")
+}
+
+/// Determina si un gestor debe recibir obligatoriamente `META = 0.00` (nunca `NULL`),
+/// independientemente de su canal.
 pub fn is_zero_meta_gestor(gestor: &str) -> bool {
     let norm = normalize_label(gestor);
     if norm.is_empty() || norm == "SIN ASIGNAR" {
@@ -163,7 +270,6 @@ pub fn is_excluded_operational_gestor(gestor: &str) -> bool {
 }
 
 /// Devuelve los `count` periodos `YYYYMM` estrictamente anteriores a `periodo`, en orden ascendente.
-/// Maneja correctamente cruces de año (p. ej. `202701` -> `[202607..202612]`).
 pub fn previous_n_periods(periodo: u32, count: usize) -> Result<Vec<u32>> {
     if !PeriodManager::is_valid_yyyymm(periodo) {
         return Err(ReportError::InvalidPeriod(periodo).into());
@@ -183,91 +289,226 @@ pub fn previous_n_periods(periodo: u32, count: usize) -> Result<Vec<u32>> {
     Ok(result)
 }
 
-/// Calcula los años dinámicos para acumulados históricos desde `start_year` (2019) hasta el año del periodo.
-pub fn dynamic_payment_years(periodo: u32, start_year: u32) -> Result<Vec<u32>> {
+/// Devuelve la abreviatura comercial de mes (`ENE26`, `SET26`, `DIC26`, `ENE27`).
+pub fn format_month_abbr(periodo: u32) -> Result<String> {
     if !PeriodManager::is_valid_yyyymm(periodo) {
         return Err(ReportError::InvalidPeriod(periodo).into());
     }
-    let end_year = periodo / 100;
-    if end_year < start_year {
-        return Ok(Vec::new());
-    }
-    Ok((start_year..=end_year).collect())
+    let yy = (periodo / 100) % 100;
+    let m = (periodo % 100) as usize;
+    Ok(format!("{}{:02}", MONTH_ABBR_ES[m - 1], yy))
 }
 
-/// Valida que no existan objetivos duplicados (general + por cosecha) para un mismo
-/// `(periodo, canal, gestor)` ni importes negativos, y reporta objetivos pendientes de confirmación.
-pub fn validate_meta_objectives(
-    objectives: &[MetaObjectiveSpec],
-) -> Result<Vec<MetaValidationDiagnostic>> {
-    let mut diagnostics = Vec::new();
-    let mut seen_exact: HashSet<(u32, CanalObjetivo, String, String)> = HashSet::new();
-    let mut has_general: HashSet<(u32, CanalObjetivo, String)> = HashSet::new();
-    let mut has_cosecha: HashSet<(u32, CanalObjetivo, String)> = HashSet::new();
+/// Devuelve el encabezado dinámico de mejor gestión del mes anterior (p. ej. `MEJOR GESTION NOVIEMBRE`).
+pub fn mejor_gestion_header(periodo: u32) -> Result<String> {
+    let prev = previous_n_periods(periodo, 1)?[0];
+    let m = (prev % 100) as usize;
+    Ok(format!("MEJOR GESTION {}", MONTH_FULL_ES[m - 1]))
+}
 
-    for obj in objectives {
-        if obj.meta_objetivo < Decimal::ZERO {
+/// Devuelve el nombre estándar del archivo Excel (p. ej. `ASIGNACION DICIEMBRE 2026.xlsx`).
+pub fn excel_filename_for_period(periodo: u32) -> Result<String> {
+    if !PeriodManager::is_valid_yyyymm(periodo) {
+        return Err(ReportError::InvalidPeriod(periodo).into());
+    }
+    let year = periodo / 100;
+    let m = (periodo % 100) as usize;
+    Ok(format!("ASIGNACION {} {}.xlsx", MONTH_FULL_ES[m - 1], year))
+}
+
+/// Construye las columnas dinámicas de pagos mutuamente excluyentes según la regla comercial (Sección 8):
+/// 1. Acumulados anuales desde 2019 anteriores al año de inicio de la ventana móvil.
+/// 2. Acumulado parcial del año que contiene el inicio de la ventana (cuando no empieza en enero).
+/// 3. Últimos 6 meses completos anteriores al periodo solicitado (`PAG_<MES><YY>`).
+pub fn build_payment_columns_layout(periodo: u32) -> Result<Vec<PaymentColumnSpec>> {
+    let rolling_6 = previous_n_periods(periodo, 6)?;
+    let rolling_start = rolling_6[0];
+    let rolling_start_year = rolling_start / 100;
+    let rolling_start_month = rolling_start % 100;
+
+    let mut cols = Vec::new();
+    for year in PAYMENT_HISTORY_START_YEAR..rolling_start_year {
+        cols.push(PaymentColumnSpec {
+            header: format!("ACUM_{}", year),
+            kind: PaymentColumnKind::FullYear(year),
+        });
+    }
+
+    if rolling_start_month > 1 {
+        let partial_end_month = rolling_start_month - 1;
+        let yy = rolling_start_year % 100;
+        let header = if partial_end_month == 1 {
+            format!("ACUM_ENE{:02}", yy)
+        } else {
+            format!(
+                "ACUM_ENE_{}{:02}",
+                MONTH_ABBR_ES[(partial_end_month - 1) as usize],
+                yy
+            )
+        };
+        cols.push(PaymentColumnSpec {
+            header,
+            kind: PaymentColumnKind::PartialYear {
+                year: rolling_start_year,
+                start_yyyymm: rolling_start_year * 100 + 1,
+                end_yyyymm: rolling_start_year * 100 + partial_end_month,
+            },
+        });
+    }
+
+    for m_per in rolling_6 {
+        cols.push(PaymentColumnSpec {
+            header: format!("PAG_{}", format_month_abbr(m_per)?),
+            kind: PaymentColumnKind::SingleMonth(m_per),
+        });
+    }
+
+    Ok(cols)
+}
+
+/// Formatea `ESTADO_PAGO` según nomenclatura comercial aprobada (Sección 9):
+/// - `SINPAGOS` si no existen pagos aplicables en el corte.
+/// - Año completo (`2019`, `2020`, ..., `2025`) si el último pago pertenece a un año histórico completo.
+/// - Abreviatura mensual (`ENE26`, `FEB26`, ..., `NOV26`) si pertenece al año de la ventana móvil
+///   (incluyendo pagos dentro del acumulado parcial `ACUM_ENE_MAY26`, conservando su mes real).
+pub fn format_estado_pago(
+    periodo_asignacion: u32,
+    max_periodo_pago: Option<u32>,
+) -> Result<String> {
+    let Some(last_p) = max_periodo_pago else {
+        return Ok("SINPAGOS".to_string());
+    };
+    if !PeriodManager::is_valid_yyyymm(last_p) {
+        return Err(ReportError::InvalidPeriod(last_p).into());
+    }
+    let rolling_start = previous_n_periods(periodo_asignacion, 6)?[0];
+    let rolling_start_year = rolling_start / 100;
+    let last_year = last_p / 100;
+    if last_year < rolling_start_year {
+        Ok(last_year.to_string())
+    } else {
+        format_month_abbr(last_p)
+    }
+}
+
+/// Resuelve `SITUACION` final y `MC` según la matriz comercial aprobada (Secciones 10 y 11).
+/// Devuelve `(situacion_final, mc_opt, es_desconocida)`.
+/// - Vacío / NULL / espacios -> `("SIN GESTION", Some(CategoriaMc::Sg), false)`.
+/// - Distingue estrictamente `CLIENTE_CORTA_LA_LLAMADA` (`CD-`) de `CORTAN_LLAMADA` (`NC`).
+pub fn resolve_situacion_and_mc(
+    raw_situacion: Option<&str>,
+    catalog_fallback: &HashMap<String, CategoriaMc>,
+) -> (String, Option<CategoriaMc>, bool) {
+    let trimmed = raw_situacion.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return ("SIN GESTION".to_string(), Some(CategoriaMc::Sg), false);
+    }
+
+    let norm_space = normalize_label(trimmed);
+    let norm_key = normalize_tipificacion(trimmed);
+
+    if norm_space == "SIN GESTION" || norm_key == "SIN_GESTION" {
+        return ("SIN GESTION".to_string(), Some(CategoriaMc::Sg), false);
+    }
+
+    // Reglas dinámicas CD+ (Sección 11)
+    if norm_space == "VIENEN PAGANDO"
+        || norm_space.starts_with("DEJARON DE PAGAR")
+        || norm_space.starts_with("INCUMPLIDO")
+    {
+        return (trimmed.to_string(), Some(CategoriaMc::CdPlus), false);
+    }
+
+    let mc_static = match norm_key.as_str() {
+        // CD+
+        "YA_PAGO"
+        | "ABONOS_LIBRES"
+        | "CLIENTE_PAGO_PARCIALMENTE_DEUDA"
+        | "NEGOCIACION"
+        | "PROPUESTA_DE_PAGO"
+        | "RECORDATORIO_DE_PROMESAS"
+        | "SEGUIMIENTO_CONVENIO_VIGENTE"
+        | "CITA_TELEFONICA"
+        | "CITA"
+        | "RECIBIDO_POR_TITULAR" => Some(CategoriaMc::CdPlus),
+        // CD-
+        "CLIENTE_INSOLVENTE"
+        | "DIFICULTAD_DE_PAGO"
+        | "CLIENTE_LOCALIZADO_SIN_INTERES"
+        | "CLIENTE_RENUENTE"
+        | "DESACUERDO"
+        | "CLIENTE_CORTA_LA_LLAMADA" => Some(CategoriaMc::CdMinus),
+        // CI
+        "MENSAJE_CON_CONYUGE"
+        | "MENSAJE_CON_FAMILIAR"
+        | "RECIBIDO_POR_FAMILIAR"
+        | "MENSAJE_CON_TERCERO"
+        | "FALLECIDO"
+        | "TELEFONO_EQUIVOCADO" => Some(CategoriaMc::Ci),
+        // NC
+        "BAJO_PUERTA"
+        | "CLIENTE_SE_MUDO"
+        | "NO_VIVE_EN_DIRECCION"
+        | "CORTAN_LLAMADA"
+        | "CASILLA_DE_VOZ"
+        | "DIRECCION_INCOMPLETA"
+        | "NO_CONTESTA"
+        | "ZONA_PELIGROSA"
+        | "FS_NO_EXISTE"
+        | "DIRECCION_NO_EXISTE" => Some(CategoriaMc::Nc),
+        _ => None,
+    };
+
+    if let Some(mc) = mc_static {
+        return (trimmed.to_string(), Some(mc), false);
+    }
+
+    if let Some(&mc) = catalog_fallback
+        .get(&norm_key)
+        .or_else(|| catalog_fallback.get(&norm_space))
+    {
+        return (trimmed.to_string(), Some(mc), false);
+    }
+
+    (trimmed.to_string(), None, true)
+}
+
+/// Valida las reglas canónicas de `asignaciones_metas_reglas` (unicidad por `PERIODO + T_CANAL + COSECHA`
+/// incluyendo `COSECHA = NULL`, importes no negativos y coherencia de alcance).
+pub fn validate_meta_rules(rules: &[MetaRuleSpec]) -> Result<()> {
+    let mut seen: HashSet<(u32, TCanal, String)> = HashSet::new();
+    for r in rules {
+        if r.meta < Decimal::ZERO {
             return Err(ReportError::ExecutionFailed(format!(
-                "Meta negativa inválida ({}) para gestor '{}' en periodo {}",
-                obj.meta_objetivo, obj.gestor, obj.periodo
+                "Meta negativa inválida ({}) en regla ({}, {}, {:?})",
+                r.meta,
+                r.periodo,
+                r.t_canal.as_str(),
+                r.cosecha
             ))
             .into());
         }
-        let g_norm = normalize_label(&obj.gestor);
-        let c_norm = obj
+        let c_key = r
             .cosecha
             .as_deref()
             .map(normalize_label)
-            .unwrap_or_default();
-        if !seen_exact.insert((obj.periodo, obj.canal, g_norm.clone(), c_norm.clone())) {
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "__ALL__".to_string());
+        if !seen.insert((r.periodo, r.t_canal, c_key.clone())) {
             return Err(ReportError::ExecutionFailed(format!(
-                "Objetivo de meta duplicado para ({}, {}, '{}', '{}')",
-                obj.periodo,
-                obj.canal.as_str(),
-                obj.gestor,
-                c_norm
+                "Regla duplicada para ({}, {}, '{}')",
+                r.periodo,
+                r.t_canal.as_str(),
+                c_key
             ))
             .into());
         }
-        let base_key = (obj.periodo, obj.canal, g_norm.clone());
-        if c_norm.is_empty() {
-            has_general.insert(base_key);
-        } else {
-            has_cosecha.insert(base_key);
-        }
-        if !obj.confirmado {
-            diagnostics.push(MetaValidationDiagnostic {
-                severity: "WARN".into(),
-                code: "META_UNCONFIRMED".into(),
-                group_key: format!(
-                    "{}|{}|{}|{}",
-                    obj.periodo,
-                    obj.canal.as_str(),
-                    g_norm,
-                    c_norm
-                ),
-                detail: format!(
-                    "Objetivo registrado ({}) pendiente de confirmación comercial",
-                    obj.meta_objetivo
-                ),
-            });
-        }
     }
-
-    if let Some(conflict) = has_general.intersection(&has_cosecha).next() {
-        return Err(ReportError::ExecutionFailed(format!(
-            "Configuración inconsistente: existen metas generales y por cosecha simultáneas para ({}, {}, '{}')",
-            conflict.0,
-            conflict.1.as_str(),
-            conflict.2
-        ))
-        .into());
-    }
-
-    Ok(diagnostics)
+    Ok(())
 }
 
-/// Distribución proporcional exacta a céntimos con ajuste determinista de redondeo:
+/// Distribución proporcional exacta a céntimos con ajuste determinista por restos mayores
+/// y desempate por `CAPITAL DESC, ID ASC`:
 /// `META_CLIENTE = META_GRUPO * CAPITAL_CLIENTE / CAPITAL_TOTAL_GRUPO`
 /// Garantiza `SUM(META_CLIENTE) == META_GRUPO` al céntimo exacto (`0.00` diferencia).
 pub fn distribute_group_meta(
@@ -284,6 +525,15 @@ pub fn distribute_group_meta(
     }
     if clients.is_empty() {
         return Ok(Vec::new());
+    }
+    for &(id, capital) in clients {
+        if capital < Decimal::ZERO {
+            return Err(ReportError::ExecutionFailed(format!(
+                "Capital negativo ({}) detectado en registro {}",
+                capital, id
+            ))
+            .into());
+        }
     }
     if meta_rounded.is_zero() {
         return Ok(clients
@@ -319,13 +569,6 @@ pub fn distribute_group_meta(
     let mut sum_cents: i64 = 0;
 
     for &(id, capital) in clients {
-        if capital < Decimal::ZERO {
-            return Err(ReportError::ExecutionFailed(format!(
-                "Capital negativo ({}) en cliente {}",
-                capital, id
-            ))
-            .into());
-        }
         let exact_cents = (meta_rounded * capital * hundred) / total_capital;
         let floored = exact_cents.floor();
         let base_cents = floored.to_i64().ok_or_else(|| {
@@ -343,7 +586,6 @@ pub fn distribute_group_meta(
 
     let diff_cents = target_cents - sum_cents;
     if diff_cents > 0 {
-        // Orden determinista: mayor residuo fraccionario, mayor capital, menor id
         let mut order: Vec<usize> = (0..items.len()).collect();
         order.sort_by(|&a, &b| {
             items[b]
@@ -375,12 +617,12 @@ pub fn distribute_group_meta(
         .collect())
 }
 
-/// Generador mensual independiente de Asignaciones V2.
-/// Opera sobre `kp_reportes` sin interferir con el motor CDC de 5 minutos, respetando
-/// el bloqueo cooperativo `kp_reportes_asignaciones_carga` y el bloqueo de periodos históricos.
+/// Generador mensual independiente de Asignaciones V2 (RUST-PROD-03).
+/// Compatible con las estructuras productivas reales de `kp_reportes` (Sección 20).
 pub struct AsignacionesV2Generator;
 
 impl AsignacionesV2Generator {
+    /// Adquiere bloqueo cooperativo `kp_reportes_asignaciones_carga` y ejecuta la generación mensual.
     pub async fn run(
         target_pool: &MySqlPool,
         replica_schema: &str,
@@ -395,14 +637,13 @@ impl AsignacionesV2Generator {
             return Err(ReportError::InvalidPeriod(periodo).into());
         }
         if PeriodManager::is_historical(periodo, active_period_lima) {
-            return Err(ReportError::ExecutionFailed(format!(
-                "Periodo histórico {} bloqueado (periodo activo America/Lima: {}): prohibido modificar periodos históricos",
-                periodo, active_period_lima
-            ))
+            return Err(ReportError::HistoricalPeriodBlocked {
+                period: periodo,
+                current_period: active_period_lima,
+            }
             .into());
         }
 
-        // Adquirir bloqueo cooperativo en conexión dedicada para todo el proceso
         let mut lock_conn =
             target_pool
                 .acquire()
@@ -445,6 +686,426 @@ impl AsignacionesV2Generator {
         })
     }
 
+    /// Recálculo incremental de metas únicamente para los grupos afectados (anterior y nuevo)
+    /// tras un cambio de `NUEVO_GESTOR`, sin recalcular toda la cartera cada 5 minutos (Sección 23).
+    pub async fn recalculate_metas_for_groups(
+        target_pool: &MySqlPool,
+        reports_db: &str,
+        periodo: u32,
+        active_period_lima: u32,
+        groups: &[IncrementalMetaGroup],
+        is_dry_run: bool,
+    ) -> Result<(u64, Vec<MetaValidationDiagnostic>)> {
+        if !PeriodManager::is_valid_yyyymm(periodo) {
+            return Err(ReportError::InvalidPeriod(periodo).into());
+        }
+        if PeriodManager::is_historical(periodo, active_period_lima) {
+            return Err(ReportError::HistoricalPeriodBlocked {
+                period: periodo,
+                current_period: active_period_lima,
+            }
+            .into());
+        }
+        if groups.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+
+        let mut lock_conn =
+            target_pool
+                .acquire()
+                .await
+                .map_err(|e| DatabaseError::ConnectionFailed {
+                    target: format!("{reports_db} (lock meta incremental)"),
+                    source: e,
+                })?;
+
+        let lock_acquired: Option<i32> = sqlx::query("SELECT GET_LOCK(?, 0)")
+            .bind(ASIGNACIONES_COOPERATIVE_LOCK)
+            .fetch_one(&mut *lock_conn)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: ASIGNACIONES_COOPERATIVE_LOCK.into(),
+                source: e,
+            })?
+            .try_get(0)
+            .unwrap_or(None);
+
+        if lock_acquired != Some(1) {
+            return Err(ReportError::ExecutionFailed(format!(
+                "Bloqueo cooperativo '{}' ocupado",
+                ASIGNACIONES_COOPERATIVE_LOCK
+            ))
+            .into());
+        }
+
+        let res =
+            Self::recalculate_groups_locked(target_pool, reports_db, periodo, groups, is_dry_run)
+                .await;
+
+        let _ = sqlx::query("SELECT RELEASE_LOCK(?)")
+            .bind(ASIGNACIONES_COOPERATIVE_LOCK)
+            .fetch_one(&mut *lock_conn)
+            .await;
+
+        res
+    }
+
+    async fn recalculate_groups_locked(
+        target_pool: &MySqlPool,
+        reports_db: &str,
+        periodo: u32,
+        groups: &[IncrementalMetaGroup],
+        is_dry_run: bool,
+    ) -> Result<(u64, Vec<MetaValidationDiagnostic>)> {
+        let rules = Self::load_meta_rules(target_pool, reports_db, periodo).await?;
+        let eligibles = Self::load_eligible_gestores(target_pool, reports_db, periodo).await?;
+        let mut diagnostics = Vec::new();
+        let mut updated_rows: u64 = 0;
+
+        let mut tx = target_pool
+            .begin()
+            .await
+            .map_err(|e| DatabaseError::TransactionError {
+                target: format!("{reports_db} meta incremental tx"),
+                source: e,
+            })?;
+
+        let mut dedup_groups: HashSet<(TCanal, String, String)> = HashSet::new();
+        for g in groups {
+            let g_norm = normalize_label(&g.nuevo_gestor);
+            let c_norm = match g.t_canal {
+                TCanal::Out => g
+                    .cosecha
+                    .as_deref()
+                    .map(normalize_label)
+                    .unwrap_or_default(),
+                TCanal::KpInvest | TCanal::Judicial => String::new(),
+            };
+            dedup_groups.insert((g.t_canal, g_norm, c_norm));
+        }
+
+        for (t_canal, g_norm, c_norm) in dedup_groups {
+            let rows = match t_canal {
+                TCanal::Out => sqlx::query(&format!(
+                    "SELECT ID, DEUDA_CAPITAL, COALESCE(COSECHA, '') AS COSECHA, \
+                            COALESCE(NULLIF(TRIM(NUEVO_GESTOR), ''), GESTOR_ASIGNADO) AS GESTOR_VIGENTE \
+                     FROM `{reports_db}`.`asignaciones` \
+                     WHERE PERIODO = ? AND UPPER(TRIM(T_CANAL)) = 'OUT' \
+                       AND UPPER(TRIM(COALESCE(NULLIF(TRIM(NUEVO_GESTOR), ''), GESTOR_ASIGNADO))) = ? \
+                       AND UPPER(TRIM(COALESCE(COSECHA, ''))) = ? \
+                     ORDER BY ID ASC"
+                ))
+                .bind(periodo)
+                .bind(&g_norm)
+                .bind(&c_norm)
+                .fetch_all(&mut *tx)
+                .await,
+                TCanal::KpInvest => sqlx::query(&format!(
+                    "SELECT ID, DEUDA_CAPITAL, COALESCE(COSECHA, '') AS COSECHA, \
+                            COALESCE(NULLIF(TRIM(NUEVO_GESTOR), ''), GESTOR_ASIGNADO) AS GESTOR_VIGENTE \
+                     FROM `{reports_db}`.`asignaciones` \
+                     WHERE PERIODO = ? AND UPPER(TRIM(T_CANAL)) = 'KP INVEST' \
+                       AND UPPER(TRIM(COALESCE(NULLIF(TRIM(NUEVO_GESTOR), ''), GESTOR_ASIGNADO))) = ? \
+                     ORDER BY ID ASC"
+                ))
+                .bind(periodo)
+                .bind(&g_norm)
+                .fetch_all(&mut *tx)
+                .await,
+                TCanal::Judicial => sqlx::query(&format!(
+                    "SELECT ID, DEUDA_CAPITAL, COALESCE(COSECHA, '') AS COSECHA, \
+                            COALESCE(NULLIF(TRIM(NUEVO_GESTOR), ''), GESTOR_ASIGNADO) AS GESTOR_VIGENTE \
+                     FROM `{reports_db}`.`asignaciones` \
+                     WHERE PERIODO = ? AND UPPER(TRIM(T_CANAL)) = 'JUDICIAL' \
+                       AND UPPER(TRIM(COALESCE(NULLIF(TRIM(NUEVO_GESTOR), ''), GESTOR_ASIGNADO))) = ? \
+                     ORDER BY ID ASC"
+                ))
+                .bind(periodo)
+                .bind(&g_norm)
+                .fetch_all(&mut *tx)
+                .await,
+            }
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: format!("{reports_db}.asignaciones incremental meta group"),
+                source: e,
+            })?;
+
+            if rows.is_empty() {
+                continue;
+            }
+
+            let clients: Vec<(u64, Decimal)> = rows
+                .iter()
+                .map(|r| (r.get::<u64, _>("ID"), r.get::<Decimal, _>("DEUDA_CAPITAL")))
+                .collect();
+            let total_cap: Decimal = clients.iter().map(|(_, c)| *c).sum();
+
+            let (meta_grupo_opt, motivo_cero) =
+                Self::resolve_group_meta_rule(t_canal, &g_norm, &c_norm, &rules, &eligibles);
+
+            let (allocations, es_cero, motivo_final, meta_grupo_val) = match meta_grupo_opt {
+                None => {
+                    let motivo = motivo_cero.unwrap_or("SIN_REGLA");
+                    if motivo == "SIN_REGLA" || motivo == "GESTOR_NO_ELEGIBLE" {
+                        diagnostics.push(MetaValidationDiagnostic {
+                            severity: "WARN".into(),
+                            code: motivo.into(),
+                            group_key: format!(
+                                "{}|{}|{}|{}",
+                                periodo,
+                                t_canal.as_str(),
+                                g_norm,
+                                c_norm
+                            ),
+                            detail: format!("Grupo sin meta asignable ({motivo})"),
+                        });
+                    }
+                    (
+                        clients
+                            .iter()
+                            .map(|(id, _)| (*id, Decimal::new(0, 2)))
+                            .collect::<Vec<_>>(),
+                        1i8,
+                        Some(motivo),
+                        Decimal::new(0, 2),
+                    )
+                }
+                Some(mg) if mg.is_zero() => (
+                    clients
+                        .iter()
+                        .map(|(id, _)| (*id, Decimal::new(0, 2)))
+                        .collect::<Vec<_>>(),
+                    1i8,
+                    motivo_cero.or(Some("REGLA_META_CERO")),
+                    Decimal::new(0, 2),
+                ),
+                Some(mg) if total_cap <= Decimal::ZERO => {
+                    diagnostics.push(MetaValidationDiagnostic {
+                        severity: "WARN".into(),
+                        code: "GROUP_ZERO_CAPITAL".into(),
+                        group_key: format!(
+                            "{}|{}|{}|{}",
+                            periodo,
+                            t_canal.as_str(),
+                            g_norm,
+                            c_norm
+                        ),
+                        detail: format!("Grupo con meta {} pero capital <= 0", mg),
+                    });
+                    (
+                        clients
+                            .iter()
+                            .map(|(id, _)| (*id, Decimal::new(0, 2)))
+                            .collect::<Vec<_>>(),
+                        1i8,
+                        Some("GRUPO_SIN_CAPITAL"),
+                        mg,
+                    )
+                }
+                Some(mg) => {
+                    let dist = distribute_group_meta(mg, &clients)?;
+                    (dist, 0i8, None, mg)
+                }
+            };
+
+            let cap_map: HashMap<u64, Decimal> = clients.into_iter().collect();
+            let upsert_dist = format!(
+                "INSERT INTO `{reports_db}`.`asignaciones_metas_distribucion` \
+                 (PERIODO, REPORTE_ID, T_CANAL, NUEVO_GESTOR, COSECHA, CAPITAL_CLIENTE, CAPITAL_TOTAL_GRUPO, META_GRUPO, META_ASIGNADA, ES_META_CERO, MOTIVO_META_CERO) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON DUPLICATE KEY UPDATE \
+                 T_CANAL = VALUES(T_CANAL), NUEVO_GESTOR = VALUES(NUEVO_GESTOR), COSECHA = VALUES(COSECHA), \
+                 CAPITAL_CLIENTE = VALUES(CAPITAL_CLIENTE), CAPITAL_TOTAL_GRUPO = VALUES(CAPITAL_TOTAL_GRUPO), \
+                 META_GRUPO = VALUES(META_GRUPO), META_ASIGNADA = VALUES(META_ASIGNADA), \
+                 ES_META_CERO = VALUES(ES_META_CERO), MOTIVO_META_CERO = VALUES(MOTIVO_META_CERO)"
+            );
+            let upd_asig = format!(
+                "UPDATE `{reports_db}`.`asignaciones` SET META = ? WHERE ID = ? AND PERIODO = ?"
+            );
+
+            for (id, meta_cliente) in allocations {
+                let cap = cap_map.get(&id).copied().unwrap_or_default();
+                sqlx::query(&upsert_dist)
+                    .bind(periodo)
+                    .bind(id)
+                    .bind(t_canal.as_str())
+                    .bind(&g_norm)
+                    .bind(&c_norm)
+                    .bind(cap)
+                    .bind(total_cap)
+                    .bind(meta_grupo_val)
+                    .bind(meta_cliente)
+                    .bind(es_cero)
+                    .bind(motivo_final)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DatabaseError::QueryFailed {
+                        target: format!("{reports_db}.asignaciones_metas_distribucion upsert"),
+                        source: e,
+                    })?;
+                sqlx::query(&upd_asig)
+                    .bind(meta_cliente)
+                    .bind(id)
+                    .bind(periodo)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DatabaseError::QueryFailed {
+                        target: format!("{reports_db}.asignaciones incremental meta update"),
+                        source: e,
+                    })?;
+                updated_rows += 1;
+            }
+        }
+
+        if is_dry_run {
+            tx.rollback()
+                .await
+                .map_err(|e| DatabaseError::TransactionError {
+                    target: format!("{reports_db} meta incremental dry_run rollback"),
+                    source: e,
+                })?;
+        } else {
+            tx.commit()
+                .await
+                .map_err(|e| DatabaseError::TransactionError {
+                    target: format!("{reports_db} meta incremental commit"),
+                    source: e,
+                })?;
+        }
+
+        Ok((updated_rows, diagnostics))
+    }
+
+    async fn load_meta_rules(
+        pool: &MySqlPool,
+        reports_db: &str,
+        periodo: u32,
+    ) -> Result<HashMap<(TCanal, String), MetaRuleSpec>> {
+        let rows = sqlx::query(&format!(
+            "SELECT PERIODO, T_CANAL, COSECHA, ALCANCE, META \
+             FROM `{reports_db}`.`asignaciones_metas_reglas` \
+             WHERE PERIODO = ? AND ACTIVO = 1"
+        ))
+        .bind(periodo)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones_metas_reglas"),
+            source: e,
+        })?;
+
+        let mut specs = Vec::with_capacity(rows.len());
+        let mut map = HashMap::with_capacity(rows.len());
+        for r in rows {
+            let t_canal_raw: String = r.get("T_CANAL");
+            let t_canal = TCanal::parse(&t_canal_raw).ok_or_else(|| {
+                ReportError::ExecutionFailed(format!(
+                    "T_CANAL inválido '{}' en asignaciones_metas_reglas",
+                    t_canal_raw
+                ))
+            })?;
+            let alcance_raw: String = r.get("ALCANCE");
+            let alcance = AlcanceMeta::parse(&alcance_raw).ok_or_else(|| {
+                ReportError::ExecutionFailed(format!(
+                    "ALCANCE inválido '{}' en asignaciones_metas_reglas",
+                    alcance_raw
+                ))
+            })?;
+            let cosecha: Option<String> =
+                r.try_get("COSECHA").ok().flatten().and_then(|s: String| {
+                    let t = s.trim().to_string();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t)
+                    }
+                });
+            let meta: Decimal = r.get("META");
+            let spec = MetaRuleSpec {
+                periodo,
+                t_canal,
+                cosecha: cosecha.clone(),
+                alcance,
+                meta,
+            };
+            let c_key = cosecha
+                .as_deref()
+                .map(normalize_label)
+                .unwrap_or_else(|| "__ALL__".to_string());
+            specs.push(spec.clone());
+            map.insert((t_canal, c_key), spec);
+        }
+        validate_meta_rules(&specs)?;
+        Ok(map)
+    }
+
+    async fn load_eligible_gestores(
+        pool: &MySqlPool,
+        reports_db: &str,
+        periodo: u32,
+    ) -> Result<HashMap<TCanal, HashSet<String>>> {
+        let rows = sqlx::query(&format!(
+            "SELECT T_CANAL, GESTOR \
+             FROM `{reports_db}`.`asignaciones_asesores_elegibles` \
+             WHERE PERIODO = ? AND ACTIVO = 1"
+        ))
+        .bind(periodo)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones_asesores_elegibles"),
+            source: e,
+        })?;
+
+        let mut map: HashMap<TCanal, HashSet<String>> = HashMap::new();
+        for r in rows {
+            let tc_raw: String = r.get("T_CANAL");
+            let Some(tc) = TCanal::parse(&tc_raw) else {
+                continue;
+            };
+            let gestor: String = r.get("GESTOR");
+            map.entry(tc).or_default().insert(normalize_label(&gestor));
+        }
+        Ok(map)
+    }
+
+    fn resolve_group_meta_rule(
+        t_canal: TCanal,
+        g_norm: &str,
+        c_norm: &str,
+        rules: &HashMap<(TCanal, String), MetaRuleSpec>,
+        eligibles: &HashMap<TCanal, HashSet<String>>,
+    ) -> (Option<Decimal>, Option<&'static str>) {
+        if is_zero_meta_gestor(g_norm) {
+            return (Some(Decimal::new(0, 2)), Some("GESTOR_META_CERO"));
+        }
+        match t_canal {
+            TCanal::Judicial => (Some(Decimal::new(0, 2)), Some("CANAL_JUDICIAL")),
+            TCanal::KpInvest => {
+                if let Some(set) = eligibles.get(&TCanal::KpInvest) {
+                    if !set.is_empty() && !set.contains(g_norm) {
+                        return (None, Some("GESTOR_NO_ELEGIBLE"));
+                    }
+                }
+                match rules.get(&(TCanal::KpInvest, "__ALL__".to_string())) {
+                    Some(rule) => (Some(rule.meta), None),
+                    None => (None, Some("SIN_REGLA")),
+                }
+            }
+            TCanal::Out => {
+                if let Some(set) = eligibles.get(&TCanal::Out) {
+                    if !set.is_empty() && !set.contains(g_norm) {
+                        return (None, Some("GESTOR_NO_ELEGIBLE"));
+                    }
+                }
+                match rules.get(&(TCanal::Out, c_norm.to_string())) {
+                    Some(rule) => (Some(rule.meta), None),
+                    None => (None, Some("SIN_REGLA")),
+                }
+            }
+        }
+    }
+
     async fn run_locked(
         target_pool: &MySqlPool,
         replica_schema: &str,
@@ -458,7 +1119,7 @@ impl AsignacionesV2Generator {
             ..Default::default()
         };
 
-        // 1. Verificar tabla de exclusiones dinámica para el periodo
+        // 1. Verificar tabla de exclusiones dinámica del periodo
         let exclusions_table = PeriodManager::exclusions_table_name(periodo);
         let excl_exists: i64 = sqlx::query(
             "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
@@ -481,9 +1142,9 @@ impl AsignacionesV2Generator {
             .into());
         }
 
-        // 2. Cargar catálogo MC (SITUACION -> MC)
+        // 2. Cargar catálogo MC (PK productiva: SITUACION, sin ID)
         let mc_rows = sqlx::query(&format!(
-            "SELECT situacion, mc FROM `{reports_db}`.`asignaciones_catalogo_mc` WHERE activo = 1"
+            "SELECT SITUACION, MC FROM `{reports_db}`.`asignaciones_catalogo_mc` WHERE ACTIVO = 1"
         ))
         .fetch_all(target_pool)
         .await
@@ -491,64 +1152,21 @@ impl AsignacionesV2Generator {
             target: format!("{reports_db}.asignaciones_catalogo_mc"),
             source: e,
         })?;
-        let mut mc_catalog: HashMap<String, String> = HashMap::new();
+        let mut mc_catalog: HashMap<String, CategoriaMc> = HashMap::new();
         for r in mc_rows {
-            let sit: String = r.get("situacion");
-            let mc: String = r.get("mc");
+            let sit: String = r.get("SITUACION");
+            let mc: String = r.get("MC");
             if let Some(valid_mc) = CategoriaMc::parse(&mc) {
-                mc_catalog.insert(normalize_label(&sit), valid_mc.as_str().to_string());
+                mc_catalog.insert(normalize_tipificacion(&sit), valid_mc);
+                mc_catalog.insert(normalize_label(&sit), valid_mc);
             }
         }
 
-        // 3. Cargar y validar objetivos de metas del periodo
-        let obj_rows = sqlx::query(&format!(
-            "SELECT periodo, canal, gestor, cosecha, meta_objetivo, confirmado \
-             FROM `{reports_db}`.`asignaciones_metas_objetivos` \
-             WHERE periodo = ? AND activo = 1"
-        ))
-        .bind(periodo)
-        .fetch_all(target_pool)
-        .await
-        .map_err(|e| DatabaseError::QueryFailed {
-            target: format!("{reports_db}.asignaciones_metas_objetivos"),
-            source: e,
-        })?;
+        // 3. Cargar reglas canónicas de metas (`asignaciones_metas_reglas`) y elegibles
+        let rules = Self::load_meta_rules(target_pool, reports_db, periodo).await?;
+        let eligibles = Self::load_eligible_gestores(target_pool, reports_db, periodo).await?;
 
-        let mut objectives: Vec<MetaObjectiveSpec> = Vec::with_capacity(obj_rows.len());
-        for r in obj_rows {
-            let canal_str: String = r.get("canal");
-            let canal = CanalObjetivo::parse(&canal_str).ok_or_else(|| {
-                ReportError::ExecutionFailed(format!(
-                    "Canal inválido '{}' en asignaciones_metas_objetivos",
-                    canal_str
-                ))
-            })?;
-            let gestor: String = r.get("gestor");
-            let cosecha: Option<String> = r.try_get("cosecha").ok().flatten();
-            let cosecha_clean = cosecha.and_then(|c| {
-                let t = c.trim().to_string();
-                if t.is_empty() {
-                    None
-                } else {
-                    Some(t)
-                }
-            });
-            let meta_objetivo: Decimal = r.get("meta_objetivo");
-            let confirmado_i: i8 = r.try_get("confirmado").unwrap_or(1);
-            objectives.push(MetaObjectiveSpec {
-                periodo,
-                canal,
-                gestor,
-                cosecha: cosecha_clean,
-                meta_objetivo,
-                confirmado: confirmado_i != 0,
-            });
-        }
-        summary
-            .diagnostics
-            .extend(validate_meta_objectives(&objectives)?);
-
-        // 4. Cargar exclusiones existentes del periodo (para nunca reincorporar operaciones excluidas)
+        // 4. Cargar exclusiones existentes del periodo
         let excl_rows = sqlx::query(&format!(
             "SELECT DOCUMENTO, COALESCE(ENTIDAD, '') AS ENTIDAD, COALESCE(COSECHA, '') AS COSECHA \
              FROM `{reports_db}`.`{exclusions_table}` WHERE PERIODO = ?"
@@ -562,27 +1180,41 @@ impl AsignacionesV2Generator {
         })?;
         let mut excluded_keys: HashSet<(String, String, String)> = HashSet::new();
         for r in excl_rows {
-            let doc: String = r.get("DOCUMENTO");
-            let ent: String = r.get("ENTIDAD");
-            let cos: String = r.get("COSECHA");
-            excluded_keys.insert((doc, ent, cos));
+            excluded_keys.insert((
+                r.get::<String, _>("DOCUMENTO"),
+                r.get::<String, _>("ENTIDAD"),
+                r.get::<String, _>("COSECHA"),
+            ));
         }
 
-        // 5. Leer asignaciones existentes del periodo (si ya fue publicado, preservando GESTOR_ASIGNADO y SITUACION)
-        let existing_asig = sqlx::query(&format!(
-            "SELECT ID, DOCUMENTO, COALESCE(ENTIDAD, '') AS ENTIDAD, COALESCE(COSECHA, '') AS COSECHA, \
-                    GESTOR_ASIGNADO, NUEVO_GESTOR, FLG_CUENTAS, DEUDA_CAPITAL, \
-                    COALESCE(CANAL, 'ASESOR') AS CANAL, SITUACION \
-             FROM `{reports_db}`.`asignaciones` \
-             WHERE PERIODO = ? ORDER BY ID ASC"
+        // 5. Validar consistencia de `fecha_compra` en `clientes_cuentas` por (entidad, cosecha)
+        let inconsistent_fc: Vec<(String, String, i64)> = sqlx::query(&format!(
+            "SELECT COALESCE(entidad, '') AS entidad, COALESCE(cosecha, '') AS cosecha, COUNT(DISTINCT fecha_compra) AS cnt \
+             FROM `{replica_schema}`.`clientes_cuentas` \
+             WHERE fecha_compra IS NOT NULL \
+             GROUP BY COALESCE(entidad, ''), COALESCE(cosecha, '') \
+             HAVING COUNT(DISTINCT fecha_compra) > 1"
         ))
-        .bind(periodo)
         .fetch_all(target_pool)
         .await
         .map_err(|e| DatabaseError::QueryFailed {
-            target: format!("{reports_db}.asignaciones"),
+            target: format!("{replica_schema}.clientes_cuentas fecha_compra check"),
             source: e,
-        })?;
+        })?
+        .into_iter()
+        .map(|r| (r.get("entidad"), r.get("cosecha"), r.get("cnt")))
+        .collect();
+        for (ent, cos, cnt) in inconsistent_fc {
+            summary.diagnostics.push(MetaValidationDiagnostic {
+                severity: "WARN".into(),
+                code: "FECHA_COMPRA_INCONSISTENT".into(),
+                group_key: format!("{}|{}", ent, cos),
+                detail: format!(
+                    "Se detectaron {} fechas de compra distintas en la cosecha",
+                    cnt
+                ),
+            });
+        }
 
         let mut tx = target_pool
             .begin()
@@ -592,49 +1224,114 @@ impl AsignacionesV2Generator {
                 source: e,
             })?;
 
-        // Si el periodo aún no tiene filas en `asignaciones`, generarlo desde `clientes_cuentas` + `asignar_clientes`
-        if existing_asig.is_empty() {
+        // 6. Si el periodo NO existe aún en `asignaciones`, generar fotografía de apertura real
+        //    usando la ÚLTIMA asignación aprobada por cuenta (`fecha_solicitud DESC, id DESC`),
+        //    NUNCA `MAX(gestor_nombre)` y sin multiplicar capital.
+        let existing_count: i64 = sqlx::query(&format!(
+            "SELECT COUNT(*) FROM `{reports_db}`.`asignaciones` WHERE PERIODO = ?"
+        ))
+        .bind(periodo)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones count"),
+            source: e,
+        })?
+        .get(0);
+
+        if existing_count == 0 {
             let insert_sql = format!(
                 "INSERT INTO `{reports_db}`.`asignaciones` \
-                 (PERIODO, DOCUMENTO, ENTIDAD, COSECHA, GESTOR_ASIGNADO, NUEVO_GESTOR, FLG_CUENTAS, DEUDA_CAPITAL, ACUM_PAGO, META, SEGMENTO, SUBSEGMENTO, SITUACION, MC, CANAL) \
-                 SELECT \
-                     ? AS PERIODO, \
-                     cc.numdoc AS DOCUMENTO, \
-                     COALESCE(cc.entidad, '') AS ENTIDAD, \
-                     COALESCE(cc.cosecha, '') AS COSECHA, \
-                     COALESCE(MAX(g.gestor_nombre), 'SIN ASIGNAR') AS GESTOR_ASIGNADO, \
-                     COALESCE(MAX(g.gestor_nombre), 'SIN ASIGNAR') AS NUEVO_GESTOR, \
-                     COUNT(DISTINCT cc.id) AS FLG_CUENTAS, \
-                     COALESCE(SUM(COALESCE(cc.deuda_capital, 0.00)), 0.00) AS DEUDA_CAPITAL, \
-                     0.00 AS ACUM_PAGO, \
-                     0.00 AS META, \
-                     NULL AS SEGMENTO, \
-                     NULL AS SUBSEGMENTO, \
-                     NULL AS SITUACION, \
-                     NULL AS MC, \
-                     'ASESOR' AS CANAL \
-                 FROM `{replica_schema}`.`clientes_cuentas` cc \
-                 LEFT JOIN ( \
+                 (PERIODO, FECHA_COMPRA, DOCUMENTO, TITULAR, ENTIDAD, COSECHA, DPTO, \
+                  GESTOR_ASIGNADO, NUEVO_GESTOR, FLG_CLIENTES, FLG_CUENTAS, \
+                  DEUDA_CAPITAL, INTERES, DEUDA_TOTAL, ACUM_PAGO, META, \
+                  SEGMENTO, SUBSEGMENTO, SITUACION, MC, CANAL, T_CANAL, ESTADO_PAGO) \
+                 WITH latest_asig AS ( \
                      SELECT \
                          ac.cliente_cuenta_id, \
                          ac.numdoc, \
                          ac.operacion, \
-                         COALESCE(NULLIF(TRIM(u.name), ''), NULLIF(TRIM(ac.name), '')) AS gestor_nombre \
+                         COALESCE(NULLIF(TRIM(u.name), ''), NULLIF(TRIM(ac.name), '')) AS gestor_nombre, \
+                         ac.fecha_solicitud, \
+                         ac.id, \
+                         ROW_NUMBER() OVER ( \
+                             PARTITION BY COALESCE(CAST(ac.cliente_cuenta_id AS CHAR), CONCAT(ac.numdoc, '|', ac.operacion)) \
+                             ORDER BY ac.fecha_solicitud DESC, ac.id DESC \
+                         ) AS rn \
                      FROM `{replica_schema}`.`asignar_clientes` ac \
                      LEFT JOIN `{replica_schema}`.`users` u ON u.id = ac.asesor_destino_user_id \
                      WHERE ac.estado = 'aprobada' \
-                 ) g ON (g.cliente_cuenta_id = cc.id OR (g.cliente_cuenta_id IS NULL AND g.numdoc = cc.numdoc AND g.operacion = cc.operacion)) \
-                 WHERE cc.numdoc IS NOT NULL AND TRIM(cc.numdoc) <> '' \
-                   AND NOT EXISTS ( \
-                       SELECT 1 FROM `{reports_db}`.`{exclusions_table}` ex \
-                       WHERE ex.PERIODO = ? \
-                         AND ex.DOCUMENTO = cc.numdoc \
-                         AND COALESCE(ex.ENTIDAD, '') = COALESCE(cc.entidad, '') \
-                         AND COALESCE(ex.COSECHA, '') = COALESCE(cc.cosecha, '') \
-                   ) \
-                 GROUP BY cc.numdoc, COALESCE(cc.entidad, ''), COALESCE(cc.cosecha, '') \
-                 HAVING COALESCE(MAX(g.gestor_nombre), 'SIN ASIGNAR') NOT IN ('Cancelados', 'Cancelado', 'Consorcio De Abogados Del Perú', 'Recupera Asociados', 'FinanCobro') \
-                    AND COALESCE(MAX(g.gestor_nombre), 'SIN ASIGNAR') NOT LIKE '%Sembrando%'"
+                 ), \
+                 cuentas_resueltas AS ( \
+                     SELECT \
+                         cc.id AS cuenta_id, \
+                         cc.numdoc, \
+                         COALESCE(cc.entidad, '') AS entidad, \
+                         COALESCE(cc.cosecha, '') AS cosecha, \
+                         cc.fecha_compra, \
+                         cc.nombre, \
+                         cc.dpto, \
+                         COALESCE(cc.deuda_capital, 0.00) AS deuda_capital, \
+                         COALESCE(cc.interes, 0.00) AS interes, \
+                         COALESCE(cc.deuda_total, 0.00) AS deuda_total, \
+                         COALESCE(la_id.gestor_nombre, la_op.gestor_nombre, 'SIN ASIGNAR') AS gestor_resuelto, \
+                         COALESCE(la_id.fecha_solicitud, la_op.fecha_solicitud) AS fecha_asig, \
+                         COALESCE(la_id.id, la_op.id, 0) AS asig_id \
+                     FROM `{replica_schema}`.`clientes_cuentas` cc \
+                     LEFT JOIN latest_asig la_id \
+                         ON la_id.rn = 1 AND la_id.cliente_cuenta_id = cc.id \
+                     LEFT JOIN latest_asig la_op \
+                         ON la_op.rn = 1 AND la_id.cliente_cuenta_id IS NULL \
+                        AND la_op.cliente_cuenta_id IS NULL \
+                        AND la_op.numdoc = cc.numdoc AND la_op.operacion = cc.operacion \
+                     WHERE cc.numdoc IS NOT NULL AND TRIM(cc.numdoc) <> '' \
+                       AND NOT EXISTS ( \
+                           SELECT 1 FROM `{reports_db}`.`{exclusions_table}` ex \
+                           WHERE ex.PERIODO = ? \
+                             AND ex.DOCUMENTO = cc.numdoc \
+                             AND COALESCE(ex.ENTIDAD, '') = COALESCE(cc.entidad, '') \
+                             AND COALESCE(ex.COSECHA, '') = COALESCE(cc.cosecha, '') \
+                       ) \
+                 ), \
+                 grupo_gestor AS ( \
+                     SELECT \
+                         numdoc, entidad, cosecha, gestor_resuelto, \
+                         ROW_NUMBER() OVER ( \
+                             PARTITION BY numdoc, entidad, cosecha \
+                             ORDER BY fecha_asig DESC, asig_id DESC, cuenta_id DESC \
+                         ) AS rn \
+                     FROM cuentas_resueltas \
+                 ) \
+                 SELECT \
+                     ? AS PERIODO, \
+                     MIN(cr.fecha_compra) AS FECHA_COMPRA, \
+                     cr.numdoc AS DOCUMENTO, \
+                     MIN(cr.nombre) AS TITULAR, \
+                     cr.entidad AS ENTIDAD, \
+                     cr.cosecha AS COSECHA, \
+                     MIN(cr.dpto) AS DPTO, \
+                     gg.gestor_resuelto AS GESTOR_ASIGNADO, \
+                     gg.gestor_resuelto AS NUEVO_GESTOR, \
+                     1 AS FLG_CLIENTES, \
+                     COUNT(*) AS FLG_CUENTAS, \
+                     SUM(cr.deuda_capital) AS DEUDA_CAPITAL, \
+                     SUM(cr.interes) AS INTERES, \
+                     SUM(cr.deuda_total) AS DEUDA_TOTAL, \
+                     0.00 AS ACUM_PAGO, \
+                     0.00 AS META, \
+                     NULL AS SEGMENTO, \
+                     NULL AS SUBSEGMENTO, \
+                     'SIN GESTION' AS SITUACION, \
+                     'SG' AS MC, \
+                     CASE WHEN UPPER(TRIM(gg.gestor_resuelto)) IN ('ESCALL','BKC','JYC') THEN 'OUT' ELSE 'INTERNO' END AS CANAL, \
+                     CASE WHEN UPPER(TRIM(gg.gestor_resuelto)) IN ('ESCALL','BKC','JYC') THEN 'OUT' ELSE 'KP INVEST' END AS T_CANAL, \
+                     'SINPAGOS' AS ESTADO_PAGO \
+                 FROM cuentas_resueltas cr \
+                 INNER JOIN grupo_gestor gg \
+                     ON gg.rn = 1 AND gg.numdoc = cr.numdoc AND gg.entidad = cr.entidad AND gg.cosecha = cr.cosecha \
+                 WHERE UPPER(TRIM(gg.gestor_resuelto)) NOT IN ('CANCELADOS','CANCELADO','CONSORCIO DE ABOGADOS DEL PERU','CONSORCIO DE ABOGADOS DEL PERÚ','RECUPERA ASOCIADOS','FINANCOBRO') \
+                   AND UPPER(TRIM(gg.gestor_resuelto)) NOT LIKE '%SEMBRANDO%' \
+                 GROUP BY cr.numdoc, cr.entidad, cr.cosecha, gg.gestor_resuelto"
             );
             sqlx::query(&insert_sql)
                 .bind(periodo)
@@ -642,16 +1339,88 @@ impl AsignacionesV2Generator {
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| DatabaseError::QueryFailed {
-                    target: format!("{reports_db}.asignaciones insert"),
+                    target: format!("{reports_db}.asignaciones insert opening"),
                     source: e,
                 })?;
         }
 
-        // 6. Cargar estado vigente de `asignaciones` para el periodo dentro de la transacción
+        // 7. Sincronizar `FECHA_COMPRA` dinámicamente desde `clientes_cuentas` para filas sin fecha
+        sqlx::query(&format!(
+            "UPDATE `{reports_db}`.`asignaciones` a \
+             INNER JOIN ( \
+                 SELECT numdoc, COALESCE(entidad, '') AS entidad, COALESCE(cosecha, '') AS cosecha, MIN(fecha_compra) AS fc \
+                 FROM `{replica_schema}`.`clientes_cuentas` \
+                 WHERE fecha_compra IS NOT NULL \
+                 GROUP BY numdoc, COALESCE(entidad, ''), COALESCE(cosecha, '') \
+             ) cc ON cc.numdoc = a.DOCUMENTO AND cc.entidad = COALESCE(a.ENTIDAD, '') AND cc.cosecha = COALESCE(a.COSECHA, '') \
+             SET a.FECHA_COMPRA = cc.fc \
+             WHERE a.PERIODO = ? AND a.FECHA_COMPRA IS NULL"
+        ))
+        .bind(periodo)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones sync fecha_compra"),
+            source: e,
+        })?;
+
+        // 8. Preservar `asignaciones_cuentas_apertura` existente para periodos ya publicados;
+        //    poblar solo si el periodo aún no tiene mapa de apertura (PK real: `periodo, cuenta_id`).
+        let existing_apertura: i64 = sqlx::query(&format!(
+            "SELECT COUNT(*) FROM `{reports_db}`.`asignaciones_cuentas_apertura` WHERE periodo = ?"
+        ))
+        .bind(periodo)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones_cuentas_apertura count"),
+            source: e,
+        })?
+        .get(0);
+
+        if existing_apertura == 0 {
+            let ap_res = sqlx::query(&format!(
+                "INSERT IGNORE INTO `{reports_db}`.`asignaciones_cuentas_apertura` \
+                 (periodo, reporte_id, cuenta_id, numdoc, operacion) \
+                 SELECT a.PERIODO, a.ID, cc.id, cc.numdoc, COALESCE(cc.operacion, '') \
+                 FROM `{reports_db}`.`asignaciones` a \
+                 INNER JOIN `{replica_schema}`.`clientes_cuentas` cc \
+                     ON cc.numdoc = a.DOCUMENTO \
+                    AND COALESCE(cc.entidad, '') = COALESCE(a.ENTIDAD, '') \
+                    AND COALESCE(cc.cosecha, '') = COALESCE(a.COSECHA, '') \
+                 WHERE a.PERIODO = ?"
+            ))
+            .bind(periodo)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: format!("{reports_db}.asignaciones_cuentas_apertura insert"),
+                source: e,
+            })?;
+            summary.cuentas_apertura = ap_res.rows_affected();
+        } else {
+            summary.cuentas_apertura = existing_apertura as u64;
+        }
+
+        // 9. Vinculación estricta PERIODO + PAGO_ID + REPORTE_ID (Sección 7)
+        //    - Cada pago se identifica exclusivamente por `pagos.id` (no deduplicar por monto/fecha/op).
+        //    - Excluye pagos del mes vigente (`periodo_pago < periodo`) de la fotografía de apertura.
+        //    - Diferencia VINCULADO, AMBIGUO, SIN_CORRESPONDENCIA y CARTERA_EXCLUIDA.
+        Self::link_and_aggregate_payments_tx(
+            &mut tx,
+            replica_schema,
+            reports_db,
+            periodo,
+            &exclusions_table,
+            &mut summary,
+        )
+        .await?;
+
+        // 10. Leer registros activos del periodo para distribución de metas (T_CANAL) y SITUACION/MC
         let asig_rows = sqlx::query(&format!(
             "SELECT ID, DOCUMENTO, COALESCE(ENTIDAD, '') AS ENTIDAD, COALESCE(COSECHA, '') AS COSECHA, \
-                    GESTOR_ASIGNADO, NUEVO_GESTOR, FLG_CUENTAS, DEUDA_CAPITAL, \
-                    COALESCE(CANAL, 'ASESOR') AS CANAL, SITUACION \
+                    GESTOR_ASIGNADO, NUEVO_GESTOR, DEUDA_CAPITAL, \
+                    COALESCE(NULLIF(TRIM(T_CANAL), ''), 'KP INVEST') AS T_CANAL, SITUACION \
              FROM `{reports_db}`.`asignaciones` \
              WHERE PERIODO = ? ORDER BY ID ASC"
         ))
@@ -659,321 +1428,120 @@ impl AsignacionesV2Generator {
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| DatabaseError::QueryFailed {
-            target: format!("{reports_db}.asignaciones read"),
+            target: format!("{reports_db}.asignaciones read active"),
             source: e,
         })?;
 
         struct AsigRow {
             id: u64,
-            documento: String,
-            entidad: String,
             cosecha: String,
             gestor_vigente: String,
-            canal: CanalObjetivo,
+            t_canal: TCanal,
             capital: Decimal,
             situacion: Option<String>,
         }
 
         let mut rows: Vec<AsigRow> = Vec::with_capacity(asig_rows.len());
         let mut unique_docs: HashSet<String> = HashSet::new();
-
         for r in asig_rows {
             let id: u64 = r.get("ID");
-            let documento: String = r.get("DOCUMENTO");
-            let entidad: String = r.get("ENTIDAD");
-            let cosecha: String = r.get("COSECHA");
-            if excluded_keys.contains(&(documento.clone(), entidad.clone(), cosecha.clone())) {
+            let doc: String = r.get("DOCUMENTO");
+            let ent: String = r.get("ENTIDAD");
+            let cos: String = r.get("COSECHA");
+            if excluded_keys.contains(&(doc.clone(), ent, cos.clone())) {
                 continue;
             }
-            let gestor_asig: String = r.get("GESTOR_ASIGNADO");
-            let nuevo_gestor: Option<String> = r.try_get("NUEVO_GESTOR").ok().flatten();
-            let gestor_vigente = nuevo_gestor
+            let g_asig: String = r.get("GESTOR_ASIGNADO");
+            let g_nuevo: Option<String> = r.try_get("NUEVO_GESTOR").ok().flatten();
+            let gestor_vigente = g_nuevo
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(gestor_asig.trim())
+                .unwrap_or(g_asig.trim())
                 .to_string();
             if is_excluded_operational_gestor(&gestor_vigente) {
                 continue;
             }
-            let canal_raw: String = r.get("CANAL");
-            let canal = CanalObjetivo::parse(&canal_raw).unwrap_or(CanalObjetivo::Asesor);
+            let tc_raw: String = r.get("T_CANAL");
+            let t_canal = TCanal::parse(&tc_raw).unwrap_or(TCanal::KpInvest);
             let capital: Decimal = r.get("DEUDA_CAPITAL");
             let situacion: Option<String> = r.try_get("SITUACION").ok().flatten();
 
-            unique_docs.insert(documento.clone());
+            unique_docs.insert(doc);
             summary.capital_total += capital;
             rows.push(AsigRow {
                 id,
-                documento,
-                entidad,
-                cosecha,
+                cosecha: cos,
                 gestor_vigente,
-                canal,
+                t_canal,
                 capital,
                 situacion,
             });
         }
-
         summary.registros_asignacion = rows.len() as u64;
         summary.documentos_unicos = unique_docs.len() as u64;
 
-        // 7. Reconstruir `asignaciones_cuentas_apertura` de forma idempotente para `periodo`
+        // 11. Distribución de metas hacia `asignaciones_metas_distribucion` (NUNCA DELETE en `asignaciones_metas`!)
         sqlx::query(&format!(
-            "DELETE FROM `{reports_db}`.`asignaciones_cuentas_apertura` WHERE periodo = ?"
+            "DELETE FROM `{reports_db}`.`asignaciones_metas_distribucion` WHERE PERIODO = ?"
         ))
         .bind(periodo)
         .execute(&mut *tx)
         .await
         .map_err(|e| DatabaseError::QueryFailed {
-            target: format!("{reports_db}.asignaciones_cuentas_apertura delete"),
+            target: format!("{reports_db}.asignaciones_metas_distribucion delete"),
             source: e,
         })?;
 
-        let apertura_res = sqlx::query(&format!(
-            "INSERT INTO `{reports_db}`.`asignaciones_cuentas_apertura` \
-             (periodo, reporte_id, cliente_cuenta_id, documento, operacion, entidad, cosecha, deuda_capital, deuda_total, gestor_apertura) \
-             SELECT \
-                 a.PERIODO, \
-                 a.ID, \
-                 cc.id, \
-                 cc.numdoc, \
-                 COALESCE(cc.operacion, ''), \
-                 COALESCE(cc.entidad, ''), \
-                 COALESCE(cc.cosecha, ''), \
-                 COALESCE(cc.deuda_capital, 0.00), \
-                 COALESCE(cc.deuda_total, 0.00), \
-                 a.GESTOR_ASIGNADO \
-             FROM `{reports_db}`.`asignaciones` a \
-             INNER JOIN `{replica_schema}`.`clientes_cuentas` cc \
-                 ON cc.numdoc = a.DOCUMENTO \
-                AND COALESCE(cc.entidad, '') = COALESCE(a.ENTIDAD, '') \
-                AND COALESCE(cc.cosecha, '') = COALESCE(a.COSECHA, '') \
-             WHERE a.PERIODO = ?"
-        ))
-        .bind(periodo)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| DatabaseError::QueryFailed {
-            target: format!("{reports_db}.asignaciones_cuentas_apertura insert"),
-            source: e,
-        })?;
-        summary.cuentas_apertura = apertura_res.rows_affected();
-
-        // 8. Reconstruir `asignaciones_pagos_historicos` normalizado (desde 2019, sin duplicar por operaciones múltiples)
-        sqlx::query(&format!(
-            "DELETE FROM `{reports_db}`.`asignaciones_pagos_historicos` WHERE periodo_asignacion = ?"
-        ))
-        .bind(periodo)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| DatabaseError::QueryFailed {
-            target: format!("{reports_db}.asignaciones_pagos_historicos delete"),
-            source: e,
-        })?;
-
-        // Deduplicación estricta por `pagos.id` usando subconsulta con DISTINCT `(a.ID, p.id)`
-        let pagos_hist_res = sqlx::query(&format!(
-            "INSERT INTO `{reports_db}`.`asignaciones_pagos_historicos` \
-             (periodo_asignacion, reporte_id, periodo_pago, anio_pago, monto_pagado, cantidad_pagos, ultima_fecha_pago) \
-             SELECT \
-                 ? AS periodo_asignacion, \
-                 dedup.reporte_id, \
-                 CAST(DATE_FORMAT(dedup.fecha, '%Y%m') AS UNSIGNED) AS periodo_pago, \
-                 YEAR(dedup.fecha) AS anio_pago, \
-                 COALESCE(SUM(COALESCE(dedup.monto_pagado, 0.00)), 0.00) AS monto_pagado, \
-                 COUNT(*) AS cantidad_pagos, \
-                 MAX(dedup.fecha) AS ultima_fecha_pago \
-             FROM ( \
-                 SELECT DISTINCT \
-                     a.ID AS reporte_id, \
-                     p.id AS pago_id, \
-                     p.fecha, \
-                     p.monto_pagado \
-                 FROM `{reports_db}`.`asignaciones` a \
-                 INNER JOIN `{replica_schema}`.`pagos` p \
-                     ON p.numdoc = a.DOCUMENTO \
-                    AND (p.entidad IS NULL OR p.entidad = '' OR COALESCE(a.ENTIDAD, '') = '' OR p.entidad = a.ENTIDAD) \
-                    AND (p.cosecha IS NULL OR p.cosecha = '' OR COALESCE(a.COSECHA, '') = '' OR p.cosecha = a.COSECHA) \
-                 WHERE a.PERIODO = ? \
-                   AND p.fecha IS NOT NULL \
-                   AND YEAR(p.fecha) >= 2019 \
-                   AND CAST(DATE_FORMAT(p.fecha, '%Y%m') AS UNSIGNED) <= ? \
-             ) dedup \
-             GROUP BY dedup.reporte_id, CAST(DATE_FORMAT(dedup.fecha, '%Y%m') AS UNSIGNED), YEAR(dedup.fecha)"
-        ))
-        .bind(periodo)
-        .bind(periodo)
-        .bind(periodo)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| DatabaseError::QueryFailed {
-            target: format!("{reports_db}.asignaciones_pagos_historicos insert"),
-            source: e,
-        })?;
-        summary.pagos_historicos_filas = pagos_hist_res.rows_affected();
-
-        // Actualizar acumulados dinámicos (6M anteriores, parcial del periodo, total, última fecha y estado de pago)
-        let prev_6 = previous_n_periods(periodo, 6)?;
-        let prev_6_min = *prev_6.first().unwrap_or(&periodo);
-        let prev_6_max = *prev_6.last().unwrap_or(&periodo);
-
-        sqlx::query(&format!(
-            "UPDATE `{reports_db}`.`asignaciones` a \
-             LEFT JOIN ( \
-                 SELECT \
-                     reporte_id, \
-                     COALESCE(SUM(monto_pagado), 0.00) AS total_pago, \
-                     COALESCE(SUM(CASE WHEN periodo_pago BETWEEN ? AND ? THEN monto_pagado ELSE 0.00 END), 0.00) AS pago_6m, \
-                     COALESCE(SUM(CASE WHEN periodo_pago = ? THEN monto_pagado ELSE 0.00 END), 0.00) AS pago_parcial, \
-                     MAX(ultima_fecha_pago) AS ult_fecha \
-                 FROM `{reports_db}`.`asignaciones_pagos_historicos` \
-                 WHERE periodo_asignacion = ? \
-                 GROUP BY reporte_id \
-             ) ph ON ph.reporte_id = a.ID \
-             SET a.ACUM_PAGO = COALESCE(ph.total_pago, 0.00), \
-                 a.ACUM_PAGO_6M = COALESCE(ph.pago_6m, 0.00), \
-                 a.ACUM_PAGO_PARCIAL = COALESCE(ph.pago_parcial, 0.00), \
-                 a.FECHA_ULTIMO_PAGO = ph.ult_fecha, \
-                 a.ESTADO_PAGO = CASE \
-                     WHEN COALESCE(ph.pago_parcial, 0.00) > 0 THEN 'CON PAGO EN PERIODO' \
-                     WHEN COALESCE(ph.total_pago, 0.00) > 0 THEN 'CON PAGO HISTORICO' \
-                     ELSE 'SIN PAGOS' \
-                 END \
-             WHERE a.PERIODO = ?"
-        ))
-        .bind(prev_6_min)
-        .bind(prev_6_max)
-        .bind(periodo)
-        .bind(periodo)
-        .bind(periodo)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| DatabaseError::QueryFailed {
-            target: format!("{reports_db}.asignaciones update pagos"),
-            source: e,
-        })?;
-
-        // Conciliación de pagos entre `asignaciones_pagos_historicos` y `asignaciones.ACUM_PAGO`
-        let sum_hist: Decimal = sqlx::query(&format!(
-            "SELECT COALESCE(SUM(monto_pagado), 0.00) FROM `{reports_db}`.`asignaciones_pagos_historicos` WHERE periodo_asignacion = ?"
-        ))
-        .bind(periodo)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| DatabaseError::QueryFailed {
-            target: format!("{reports_db}.asignaciones_pagos_historicos sum"),
-            source: e,
-        })?
-        .get(0);
-
-        let sum_asig_pagos: Decimal = sqlx::query(&format!(
-            "SELECT COALESCE(SUM(ACUM_PAGO), 0.00) FROM `{reports_db}`.`asignaciones` WHERE PERIODO = ?"
-        ))
-        .bind(periodo)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| DatabaseError::QueryFailed {
-            target: format!("{reports_db}.asignaciones sum pagos"),
-            source: e,
-        })?
-        .get(0);
-
-        summary.pagos_acumulado_total = sum_hist;
-        summary.pagos_conciliados = sum_hist == sum_asig_pagos;
-        if !summary.pagos_conciliados {
-            return Err(ReportError::ExecutionFailed(format!(
-                "Descuadre de conciliación de pagos en periodo {}: historicos={} vs asignaciones={}",
-                periodo, sum_hist, sum_asig_pagos
-            ))
-            .into());
-        }
-
-        // 9. Cálculo y distribución proporcional exacta de METAS + clasificaciones (SEGMENTO/SUBSEGMENTO NULL, SITUACION/MC)
-        sqlx::query(&format!(
-            "DELETE FROM `{reports_db}`.`asignaciones_metas` WHERE periodo = ?"
-        ))
-        .bind(periodo)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| DatabaseError::QueryFailed {
-            target: format!("{reports_db}.asignaciones_metas delete"),
-            source: e,
-        })?;
-
-        let mut obj_by_exact: HashMap<(CanalObjetivo, String, String), MetaObjectiveSpec> =
-            HashMap::new();
-        let mut advisors_with_cosecha_obj: HashSet<String> = HashSet::new();
-        for o in &objectives {
-            let g_norm = normalize_label(&o.gestor);
-            let c_norm = o
-                .cosecha
-                .as_deref()
-                .map(normalize_label)
-                .unwrap_or_default();
-            if o.canal == CanalObjetivo::Asesor && !c_norm.is_empty() {
-                advisors_with_cosecha_obj.insert(g_norm.clone());
-            }
-            obj_by_exact.insert((o.canal, g_norm, c_norm), o.clone());
-        }
-
-        let default_advisor_meta: Decimal = DEFAULT_INTERNAL_ADVISOR_META.parse().unwrap();
-
-        // Agrupar filas elegibles vs meta cero
-        // Clave de grupo: (CanalObjetivo, gestor_norm, cosecha_norm)
-        let mut groups: BTreeMap<(CanalObjetivo, String, String), Vec<(u64, Decimal)>> =
-            BTreeMap::new();
-        let mut zero_meta_rows: Vec<(u64, CanalObjetivo, String, String, Decimal, &'static str)> =
-            Vec::new();
+        let mut groups: BTreeMap<(TCanal, String, String), Vec<(u64, Decimal)>> = BTreeMap::new();
+        let mut zero_rows: Vec<(u64, TCanal, String, String, Decimal, &'static str)> = Vec::new();
         let mut row_meta_final: HashMap<u64, Decimal> = HashMap::with_capacity(rows.len());
 
         for r in &rows {
             let g_norm = normalize_label(&r.gestor_vigente);
             let c_norm = normalize_label(&r.cosecha);
+            if r.t_canal == TCanal::Judicial {
+                zero_rows.push((r.id, r.t_canal, g_norm, c_norm, r.capital, "CANAL_JUDICIAL"));
+                row_meta_final.insert(r.id, Decimal::new(0, 2));
+                continue;
+            }
             if is_zero_meta_gestor(&r.gestor_vigente) {
-                zero_meta_rows.push((
+                zero_rows.push((
                     r.id,
-                    r.canal,
-                    r.gestor_vigente.clone(),
-                    r.cosecha.clone(),
+                    r.t_canal,
+                    g_norm,
+                    c_norm,
                     r.capital,
                     "GESTOR_META_CERO",
                 ));
                 row_meta_final.insert(r.id, Decimal::new(0, 2));
                 continue;
             }
-            let group_cosecha = match r.canal {
-                CanalObjetivo::Empresa => c_norm,
-                CanalObjetivo::Asesor => {
-                    if advisors_with_cosecha_obj.contains(&g_norm) {
-                        c_norm
-                    } else {
-                        String::new()
-                    }
-                }
+            let group_cosecha = match r.t_canal {
+                TCanal::Out => c_norm,
+                TCanal::KpInvest | TCanal::Judicial => String::new(),
             };
             groups
-                .entry((r.canal, g_norm, group_cosecha))
+                .entry((r.t_canal, g_norm, group_cosecha))
                 .or_default()
                 .push((r.id, r.capital));
         }
 
-        summary.registros_meta_cero = zero_meta_rows.len() as u64;
-
-        let insert_meta_sql = format!(
-            "INSERT INTO `{reports_db}`.`asignaciones_metas` \
-             (periodo, reporte_id, canal, gestor, cosecha, capital_cliente, capital_total_grupo, meta_grupo, meta_asignada, es_meta_cero, motivo_meta_cero) \
+        let insert_dist_sql = format!(
+            "INSERT INTO `{reports_db}`.`asignaciones_metas_distribucion` \
+             (PERIODO, REPORTE_ID, T_CANAL, NUEVO_GESTOR, COSECHA, CAPITAL_CLIENTE, CAPITAL_TOTAL_GRUPO, META_GRUPO, META_ASIGNADA, ES_META_CERO, MOTIVO_META_CERO) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         );
 
-        for (id, canal, gestor, cosecha, capital, motivo) in zero_meta_rows {
-            sqlx::query(&insert_meta_sql)
+        summary.registros_meta_cero = zero_rows.len() as u64;
+        for (id, tc, g_norm, c_norm, cap, motivo) in zero_rows {
+            sqlx::query(&insert_dist_sql)
                 .bind(periodo)
                 .bind(id)
-                .bind(canal.as_str())
-                .bind(&gestor)
-                .bind(&cosecha)
-                .bind(capital)
+                .bind(tc.as_str())
+                .bind(&g_norm)
+                .bind(&c_norm)
+                .bind(cap)
                 .bind(Decimal::new(0, 2))
                 .bind(Decimal::new(0, 2))
                 .bind(Decimal::new(0, 2))
@@ -982,72 +1550,107 @@ impl AsignacionesV2Generator {
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| DatabaseError::QueryFailed {
-                    target: format!("{reports_db}.asignaciones_metas zero insert"),
+                    target: format!("{reports_db}.asignaciones_metas_distribucion zero insert"),
                     source: e,
                 })?;
         }
 
-        for ((canal, g_norm, c_norm), clients) in groups {
-            let total_capital: Decimal = clients.iter().map(|(_, cap)| *cap).sum();
-            let meta_opt = match obj_by_exact.get(&(canal, g_norm.clone(), c_norm.clone())) {
-                Some(spec) => Some(spec.meta_objetivo),
-                None if canal == CanalObjetivo::Asesor && c_norm.is_empty() => {
-                    Some(default_advisor_meta)
-                }
-                None => None,
-            };
+        // Rastrear grupos OUT con capital para detectar objetivos OUT no distribuidos (Sección 16)
+        let mut out_covered_cosechas: HashMap<String, HashSet<String>> = HashMap::new();
+
+        for ((tc, g_norm, c_norm), clients) in groups {
+            let total_cap: Decimal = clients.iter().map(|(_, cap)| *cap).sum();
+            let (meta_opt, motivo_cero) =
+                Self::resolve_group_meta_rule(tc, &g_norm, &c_norm, &rules, &eligibles);
 
             let Some(meta_grupo) = meta_opt else {
+                let code = motivo_cero.unwrap_or("SIN_REGLA");
                 summary.diagnostics.push(MetaValidationDiagnostic {
                     severity: "WARN".into(),
-                    code: "META_PENDING_CONFIGURATION".into(),
-                    group_key: format!("{}|{}|{}|{}", periodo, canal.as_str(), g_norm, c_norm),
-                    detail: "Grupo operativo sin objetivo configurado (pendiente de configuración comercial)".into(),
+                    code: code.into(),
+                    group_key: format!("{}|{}|{}|{}", periodo, tc.as_str(), g_norm, c_norm),
+                    detail: format!("Grupo sin regla o gestor no elegible ({code})"),
                 });
+                summary.registros_meta_cero += clients.len() as u64;
                 for (id, cap) in clients {
                     row_meta_final.insert(id, Decimal::new(0, 2));
-                    sqlx::query(&insert_meta_sql)
+                    sqlx::query(&insert_dist_sql)
                         .bind(periodo)
                         .bind(id)
-                        .bind(canal.as_str())
+                        .bind(tc.as_str())
                         .bind(&g_norm)
                         .bind(&c_norm)
                         .bind(cap)
-                        .bind(total_capital)
+                        .bind(total_cap)
                         .bind(Decimal::new(0, 2))
                         .bind(Decimal::new(0, 2))
                         .bind(1i8)
-                        .bind("PENDIENTE_CONFIGURACION")
+                        .bind(code)
                         .execute(&mut *tx)
                         .await
                         .map_err(|e| DatabaseError::QueryFailed {
-                            target: format!("{reports_db}.asignaciones_metas pending insert"),
+                            target: format!("{reports_db}.asignaciones_metas_distribucion no_rule"),
                             source: e,
                         })?;
                 }
                 continue;
             };
 
-            if total_capital <= Decimal::ZERO && meta_grupo > Decimal::ZERO {
-                summary.diagnostics.push(MetaValidationDiagnostic {
-                    severity: "WARN".into(),
-                    code: "GROUP_ZERO_CAPITAL".into(),
-                    group_key: format!("{}|{}|{}|{}", periodo, canal.as_str(), g_norm, c_norm),
-                    detail: format!(
-                        "Grupo con meta {} pero capital total <= 0; se asigna 0.00 sin prorrateo",
-                        meta_grupo
-                    ),
-                });
+            if meta_grupo.is_zero() {
+                if tc == TCanal::Out {
+                    out_covered_cosechas
+                        .entry(g_norm.clone())
+                        .or_default()
+                        .insert(c_norm.clone());
+                }
+                summary.registros_meta_cero += clients.len() as u64;
                 for (id, cap) in clients {
                     row_meta_final.insert(id, Decimal::new(0, 2));
-                    sqlx::query(&insert_meta_sql)
+                    sqlx::query(&insert_dist_sql)
                         .bind(periodo)
                         .bind(id)
-                        .bind(canal.as_str())
+                        .bind(tc.as_str())
                         .bind(&g_norm)
                         .bind(&c_norm)
                         .bind(cap)
-                        .bind(total_capital)
+                        .bind(total_cap)
+                        .bind(Decimal::new(0, 2))
+                        .bind(Decimal::new(0, 2))
+                        .bind(1i8)
+                        .bind("REGLA_META_CERO")
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| DatabaseError::QueryFailed {
+                            target: format!(
+                                "{reports_db}.asignaciones_metas_distribucion rule_zero"
+                            ),
+                            source: e,
+                        })?;
+                }
+                continue;
+            }
+
+            if total_cap <= Decimal::ZERO {
+                summary.diagnostics.push(MetaValidationDiagnostic {
+                    severity: "WARN".into(),
+                    code: "GROUP_ZERO_CAPITAL".into(),
+                    group_key: format!("{}|{}|{}|{}", periodo, tc.as_str(), g_norm, c_norm),
+                    detail: format!(
+                        "Grupo con meta {} pero capital total <= 0; importe no distribuido",
+                        meta_grupo
+                    ),
+                });
+                summary.registros_meta_cero += clients.len() as u64;
+                for (id, cap) in clients {
+                    row_meta_final.insert(id, Decimal::new(0, 2));
+                    sqlx::query(&insert_dist_sql)
+                        .bind(periodo)
+                        .bind(id)
+                        .bind(tc.as_str())
+                        .bind(&g_norm)
+                        .bind(&c_norm)
+                        .bind(cap)
+                        .bind(total_cap)
                         .bind(meta_grupo)
                         .bind(Decimal::new(0, 2))
                         .bind(1i8)
@@ -1055,7 +1658,9 @@ impl AsignacionesV2Generator {
                         .execute(&mut *tx)
                         .await
                         .map_err(|e| DatabaseError::QueryFailed {
-                            target: format!("{reports_db}.asignaciones_metas zero_cap insert"),
+                            target: format!(
+                                "{reports_db}.asignaciones_metas_distribucion zero_cap"
+                            ),
                             source: e,
                         })?;
                 }
@@ -1067,19 +1672,25 @@ impl AsignacionesV2Generator {
             summary.suma_objetivos_grupos += meta_grupo.round_dp(2);
             summary.suma_metas_asignadas += sum_group;
             summary.registros_meta_distribuida += distributed.len() as u64;
+            if tc == TCanal::Out {
+                out_covered_cosechas
+                    .entry(g_norm.clone())
+                    .or_default()
+                    .insert(c_norm.clone());
+            }
 
             let cap_lookup: HashMap<u64, Decimal> = clients.into_iter().collect();
             for (id, meta_cliente) in distributed {
                 row_meta_final.insert(id, meta_cliente);
                 let cap = cap_lookup.get(&id).copied().unwrap_or_default();
-                sqlx::query(&insert_meta_sql)
+                sqlx::query(&insert_dist_sql)
                     .bind(periodo)
                     .bind(id)
-                    .bind(canal.as_str())
+                    .bind(tc.as_str())
                     .bind(&g_norm)
                     .bind(&c_norm)
                     .bind(cap)
-                    .bind(total_capital)
+                    .bind(total_cap)
                     .bind(meta_grupo)
                     .bind(meta_cliente)
                     .bind(0i8)
@@ -1087,16 +1698,51 @@ impl AsignacionesV2Generator {
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| DatabaseError::QueryFailed {
-                        target: format!("{reports_db}.asignaciones_metas distributed insert"),
+                        target: format!("{reports_db}.asignaciones_metas_distribucion insert"),
                         source: e,
                     })?;
             }
         }
 
-        // 10. Persistir `META`, `SEGMENTO = NULL`, `SUBSEGMENTO = NULL`, `SITUACION` (conservada) y `MC` (catálogo)
-        let update_row_sql = format!(
+        // Reportar cosechas OUT con meta positiva donde una empresa elegible no tuvo capital (Sección 16)
+        if let Some(out_companies) = eligibles.get(&TCanal::Out) {
+            for company in out_companies {
+                let covered = out_covered_cosechas.get(company);
+                for ((tc, cos_key), rule) in &rules {
+                    if *tc == TCanal::Out
+                        && rule.meta > Decimal::ZERO
+                        && !covered.is_some_and(|s| s.contains(cos_key))
+                    {
+                        summary.diagnostics.push(MetaValidationDiagnostic {
+                            severity: "WARN".into(),
+                            code: "UNALLOCATED_META_OBJECTIVE".into(),
+                            group_key: format!("{}|OUT|{}|{}", periodo, company, cos_key),
+                            detail: format!(
+                                "Empresa {} sin capital elegible en cosecha {}; objetivo {} no distribuido",
+                                company, cos_key, rule.meta
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 12. Persistir `META`, `SEGMENTO = NULL`, `SUBSEGMENTO = NULL`, `SITUACION` (vacío -> SIN GESTION) y `MC`
+        sqlx::query(&format!(
+            "DELETE FROM `{reports_db}`.`asignaciones_tipificaciones_desconocidas` WHERE PERIODO = ?"
+        ))
+        .bind(periodo)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones_tipificaciones_desconocidas delete"),
+            source: e,
+        })?;
+
+        let mut unknown_tips: HashMap<String, u32> = HashMap::new();
+        let upd_asig_sql = format!(
             "UPDATE `{reports_db}`.`asignaciones` \
-             SET META = ?, SEGMENTO = NULL, SUBSEGMENTO = NULL, MC = ? \
+             SET META = ?, SEGMENTO = NULL, SUBSEGMENTO = NULL, SITUACION = ?, MC = ? \
              WHERE ID = ? AND PERIODO = ?"
         );
         for r in &rows {
@@ -1104,29 +1750,41 @@ impl AsignacionesV2Generator {
                 .get(&r.id)
                 .copied()
                 .unwrap_or_else(|| Decimal::new(0, 2));
-            let mc_val = match r
-                .situacion
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(sit) => mc_catalog.get(&normalize_label(sit)).cloned(),
-                None => {
-                    summary.registros_situacion_pendiente += 1;
-                    None
-                }
-            };
-            sqlx::query(&update_row_sql)
+            let (sit_final, mc_opt, is_unknown) =
+                resolve_situacion_and_mc(r.situacion.as_deref(), &mc_catalog);
+            if is_unknown {
+                *unknown_tips.entry(sit_final.clone()).or_insert(0) += 1;
+            }
+            let mc_str = mc_opt.map(|c| c.as_str().to_string());
+            sqlx::query(&upd_asig_sql)
                 .bind(meta_val)
-                .bind(&mc_val)
+                .bind(&sit_final)
+                .bind(&mc_str)
                 .bind(r.id)
                 .bind(periodo)
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| DatabaseError::QueryFailed {
-                    target: format!("{reports_db}.asignaciones update meta/mc"),
+                    target: format!("{reports_db}.asignaciones update meta/sit/mc"),
                     source: e,
                 })?;
+        }
+
+        summary.tipificaciones_desconocidas = unknown_tips.len() as u64;
+        for (tip, count) in unknown_tips {
+            sqlx::query(&format!(
+                "INSERT INTO `{reports_db}`.`asignaciones_tipificaciones_desconocidas` (PERIODO, TIPIFICACION, OCURRENCIAS) \
+                 VALUES (?, ?, ?)"
+            ))
+            .bind(periodo)
+            .bind(&tip)
+            .bind(count)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: format!("{reports_db}.asignaciones_tipificaciones_desconocidas insert"),
+                source: e,
+            })?;
         }
 
         if is_dry_run {
@@ -1146,5 +1804,342 @@ impl AsignacionesV2Generator {
         }
 
         Ok(summary)
+    }
+
+    async fn link_and_aggregate_payments_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+        replica_schema: &str,
+        reports_db: &str,
+        periodo: u32,
+        exclusions_table: &str,
+        summary: &mut AsignacionesV2Summary,
+    ) -> Result<()> {
+        // Cargar mapa de apertura (periodo, reporte_id, numdoc, operacion) + (entidad, cosecha) de asignaciones
+        let apertura_rows = sqlx::query(&format!(
+            "SELECT aca.reporte_id, aca.numdoc, aca.operacion, \
+                    COALESCE(a.ENTIDAD, '') AS entidad, COALESCE(a.COSECHA, '') AS cosecha \
+             FROM `{reports_db}`.`asignaciones_cuentas_apertura` aca \
+             INNER JOIN `{reports_db}`.`asignaciones` a \
+                 ON a.ID = aca.reporte_id AND a.PERIODO = aca.periodo \
+             WHERE aca.periodo = ?"
+        ))
+        .bind(periodo)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones_cuentas_apertura read"),
+            source: e,
+        })?;
+
+        type AperturaCandidate = (u64, String, String);
+        let mut by_doc_op: HashMap<(String, String), Vec<AperturaCandidate>> = HashMap::new();
+        let mut by_doc: HashMap<String, Vec<AperturaCandidate>> = HashMap::new();
+        for r in apertura_rows {
+            let rep_id: u64 = r.get("reporte_id");
+            let doc: String = r.get("numdoc");
+            let op: String = r.get("operacion");
+            let ent: String = r.get("entidad");
+            let cos: String = r.get("cosecha");
+            let entry = (rep_id, normalize_label(&ent), normalize_label(&cos));
+            if !op.trim().is_empty() {
+                by_doc_op
+                    .entry((doc.clone(), op.trim().to_string()))
+                    .or_default()
+                    .push(entry.clone());
+            }
+            by_doc.entry(doc).or_default().push(entry);
+        }
+        for list in by_doc.values_mut() {
+            list.sort_by_key(|(id, _, _)| *id);
+            list.dedup_by_key(|(id, _, _)| *id);
+        }
+
+        // Cargar cartera excluida del periodo para diferenciar CARTERA_EXCLUIDA vs SIN_CORRESPONDENCIA
+        let excl_docs: HashSet<String> = sqlx::query(&format!(
+            "SELECT DISTINCT DOCUMENTO FROM `{reports_db}`.`{exclusions_table}` WHERE PERIODO = ?"
+        ))
+        .bind(periodo)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.{exclusions_table} docs"),
+            source: e,
+        })?
+        .into_iter()
+        .map(|r| r.get::<String, _>("DOCUMENTO"))
+        .collect();
+
+        // Limpiar tablas de pagos del periodo
+        sqlx::query(&format!(
+            "DELETE FROM `{reports_db}`.`asignaciones_pagos_vinculados` WHERE PERIODO = ?"
+        ))
+        .bind(periodo)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones_pagos_vinculados delete"),
+            source: e,
+        })?;
+        sqlx::query(&format!(
+            "DELETE FROM `{reports_db}`.`asignaciones_pagos_historicos` WHERE PERIODO = ?"
+        ))
+        .bind(periodo)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones_pagos_historicos delete"),
+            source: e,
+        })?;
+
+        // Leer pagos históricos desde 2019 estrictamente anteriores al periodo de apertura (`periodo_pago < periodo`)
+        // paginados secuencialmente por `id` (sin OFFSET!)
+        let mut last_pago_id: u64 = 0;
+        let insert_link_sql = format!(
+            "INSERT INTO `{reports_db}`.`asignaciones_pagos_vinculados` \
+             (PERIODO, PAGO_ID, REPORTE_ID, PERIODO_PAGO, FECHA_PAGO, MONTO, ESTADO_VINCULO, DETALLE) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        );
+
+        let mut agg_hist: BTreeMap<(u64, u32), Decimal> = BTreeMap::new();
+        let mut rep_max_date: HashMap<u64, (u32, NaiveDate)> = HashMap::new();
+        let mut rep_total: HashMap<u64, Decimal> = HashMap::new();
+
+        loop {
+            let pago_rows = sqlx::query(&format!(
+                "SELECT id, numdoc, operacion, entidad, cosecha, COALESCE(monto_pagado, 0.00) AS monto, fecha \
+                 FROM `{replica_schema}`.`pagos` \
+                 WHERE id > ? \
+                   AND fecha IS NOT NULL \
+                   AND YEAR(fecha) >= ? \
+                   AND CAST(DATE_FORMAT(fecha, '%Y%m') AS UNSIGNED) < ? \
+                 ORDER BY id ASC LIMIT 2000"
+            ))
+            .bind(last_pago_id)
+            .bind(PAYMENT_HISTORY_START_YEAR)
+            .bind(periodo)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: format!("{replica_schema}.pagos keyset scan"),
+                source: e,
+            })?;
+
+            if pago_rows.is_empty() {
+                break;
+            }
+
+            for r in pago_rows {
+                let pago_id: u64 = r.get("id");
+                last_pago_id = pago_id;
+                let numdoc: String = r
+                    .try_get::<Option<String>, _>("numdoc")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let op: String = r
+                    .try_get::<Option<String>, _>("operacion")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let ent: String = r
+                    .try_get::<Option<String>, _>("entidad")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let cos: String = r
+                    .try_get::<Option<String>, _>("cosecha")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let monto: Decimal = r.get("monto");
+                let fecha: NaiveDate = r.get("fecha");
+                let periodo_pago: u32 = (fecha.year() as u32) * 100 + fecha.month();
+
+                let ent_norm = normalize_label(&ent);
+                let cos_norm = normalize_label(&cos);
+
+                // Candidatos por (numdoc, operacion) primero; si operacion vacía, por (numdoc, entidad, cosecha)
+                let raw_candidates: Vec<(u64, String, String)> = if !op.trim().is_empty() {
+                    by_doc_op
+                        .get(&(numdoc.clone(), op.trim().to_string()))
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    by_doc.get(&numdoc).cloned().unwrap_or_default()
+                };
+
+                let mut matched_ids: Vec<u64> = raw_candidates
+                    .into_iter()
+                    .filter(|(_, e, c)| {
+                        let ent_ok = ent_norm.is_empty() || e.is_empty() || *e == ent_norm;
+                        let cos_ok = cos_norm.is_empty() || c.is_empty() || *c == cos_norm;
+                        ent_ok && cos_ok
+                    })
+                    .map(|(id, _, _)| id)
+                    .collect();
+                matched_ids.sort_unstable();
+                matched_ids.dedup();
+
+                let (rep_id_opt, estado, detalle) = if matched_ids.len() == 1 {
+                    let rep_id = matched_ids[0];
+                    summary.payment_stats.vinculados += 1;
+                    summary.payment_stats.monto_vinculado += monto;
+                    *agg_hist
+                        .entry((rep_id, periodo_pago))
+                        .or_insert(Decimal::ZERO) += monto;
+                    *rep_total.entry(rep_id).or_insert(Decimal::ZERO) += monto;
+                    rep_max_date
+                        .entry(rep_id)
+                        .and_modify(|(mp, md)| {
+                            if fecha > *md {
+                                *mp = periodo_pago;
+                                *md = fecha;
+                            }
+                        })
+                        .or_insert((periodo_pago, fecha));
+                    (Some(rep_id), "VINCULADO", None)
+                } else if matched_ids.len() > 1 {
+                    summary.payment_stats.ambiguos += 1;
+                    summary.payment_stats.monto_ambiguo += monto;
+                    (
+                        None,
+                        "AMBIGUO",
+                        Some(format!(
+                            "Múltiples candidatos reporte_id: {:?}",
+                            matched_ids
+                        )),
+                    )
+                } else if excl_docs.contains(&numdoc) {
+                    summary.payment_stats.cartera_excluida += 1;
+                    summary.payment_stats.monto_cartera_excluida += monto;
+                    (
+                        None,
+                        "CARTERA_EXCLUIDA",
+                        Some("Documento en tabla de exclusiones".into()),
+                    )
+                } else {
+                    summary.payment_stats.sin_correspondencia += 1;
+                    summary.payment_stats.monto_sin_correspondencia += monto;
+                    (
+                        None,
+                        "SIN_CORRESPONDENCIA",
+                        Some("Sin cuenta coincidente en apertura".into()),
+                    )
+                };
+
+                sqlx::query(&insert_link_sql)
+                    .bind(periodo)
+                    .bind(pago_id)
+                    .bind(rep_id_opt)
+                    .bind(periodo_pago)
+                    .bind(fecha)
+                    .bind(monto)
+                    .bind(estado)
+                    .bind(&detalle)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(|e| DatabaseError::QueryFailed {
+                        target: format!("{reports_db}.asignaciones_pagos_vinculados insert"),
+                        source: e,
+                    })?;
+            }
+        }
+
+        // Persistir `asignaciones_pagos_historicos` (PK productiva: PERIODO, REPORTE_ID, PERIODO_PAGO)
+        let insert_hist_sql = format!(
+            "INSERT INTO `{reports_db}`.`asignaciones_pagos_historicos` \
+             (PERIODO, REPORTE_ID, PERIODO_PAGO, MONTO) VALUES (?, ?, ?, ?)"
+        );
+        for ((rep_id, per_pago), monto) in &agg_hist {
+            sqlx::query(&insert_hist_sql)
+                .bind(periodo)
+                .bind(*rep_id)
+                .bind(*per_pago)
+                .bind(*monto)
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("{reports_db}.asignaciones_pagos_historicos insert"),
+                    source: e,
+                })?;
+        }
+        summary.pagos_historicos_filas = agg_hist.len() as u64;
+
+        // Resetear pagos de apertura para `periodo` y aplicar totales + ESTADO_PAGO comercial
+        sqlx::query(&format!(
+            "UPDATE `{reports_db}`.`asignaciones` \
+             SET ACUM_PAGO = 0.00, FECHA_ULTIMO_PAGO = NULL, ESTADO_PAGO = 'SINPAGOS' \
+             WHERE PERIODO = ?"
+        ))
+        .bind(periodo)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones reset pagos"),
+            source: e,
+        })?;
+
+        let upd_pago_sql = format!(
+            "UPDATE `{reports_db}`.`asignaciones` \
+             SET ACUM_PAGO = ?, FECHA_ULTIMO_PAGO = ?, ESTADO_PAGO = ? \
+             WHERE ID = ? AND PERIODO = ?"
+        );
+        for (rep_id, total_monto) in &rep_total {
+            let (max_per, max_dt) = rep_max_date
+                .get(rep_id)
+                .map(|(p, d)| (Some(*p), Some(*d)))
+                .unwrap_or((None, None));
+            let estado_pago = format_estado_pago(periodo, max_per)?;
+            sqlx::query(&upd_pago_sql)
+                .bind(*total_monto)
+                .bind(max_dt)
+                .bind(&estado_pago)
+                .bind(*rep_id)
+                .bind(periodo)
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("{reports_db}.asignaciones update pagos"),
+                    source: e,
+                })?;
+        }
+
+        // Conciliación estricta: `asignaciones_pagos_vinculados` == `asignaciones_pagos_historicos` == `asignaciones.ACUM_PAGO`
+        let sum_hist: Decimal = sqlx::query(&format!(
+            "SELECT COALESCE(SUM(MONTO), 0.00) FROM `{reports_db}`.`asignaciones_pagos_historicos` WHERE PERIODO = ?"
+        ))
+        .bind(periodo)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones_pagos_historicos sum"),
+            source: e,
+        })?
+        .get(0);
+
+        let sum_asig: Decimal = sqlx::query(&format!(
+            "SELECT COALESCE(SUM(ACUM_PAGO), 0.00) FROM `{reports_db}`.`asignaciones` WHERE PERIODO = ?"
+        ))
+        .bind(periodo)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones sum pagos"),
+            source: e,
+        })?
+        .get(0);
+
+        summary.pagos_acumulado_total = sum_hist;
+        summary.pagos_conciliados =
+            sum_hist == sum_asig && sum_hist == summary.payment_stats.monto_vinculado;
+        if !summary.pagos_conciliados {
+            return Err(ReportError::ExecutionFailed(format!(
+                "Descuadre de conciliación de pagos en {}: vinculados={}, historicos={}, asignaciones={}",
+                periodo, summary.payment_stats.monto_vinculado, sum_hist, sum_asig
+            ))
+            .into());
+        }
+
+        Ok(())
     }
 }
