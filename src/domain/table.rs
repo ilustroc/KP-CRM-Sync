@@ -151,14 +151,15 @@ impl CrmTable {
         }
     }
 
-    /// Lista blanca exacta de las 194 columnas autorizadas por `manifest-v3.json`.
-    /// Excluye estrictamente `users.{email,email_verified_at,password,remember_token}` y `notifications.data`.
+    /// Lista blanca exacta de las 195 columnas autorizadas por `manifest-v3.json`.
+    /// Excluye estrictamente `users.{email_verified_at,password,remember_token}` y `notifications.data`.
     pub fn replicated_columns(&self) -> &'static [&'static str] {
         match self {
             Self::Migrations => &["id", "migration", "batch"],
             Self::Users => &[
                 "id",
                 "name",
+                "email",
                 "role",
                 "supervisor_id",
                 "active",

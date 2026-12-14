@@ -141,13 +141,8 @@ impl DatabaseRow {
     /// Extrae el alcance operativo completo para auditoría y reportes preservando
     /// todas las columnas autorizadas presentes (excluyendo siempre credenciales y `data`).
     pub fn extract_scope(&self) -> serde_json::Value {
-        const EXCLUDED_SECRET_KEYS: [&str; 5] = [
-            "email",
-            "email_verified_at",
-            "password",
-            "remember_token",
-            "data",
-        ];
+        const EXCLUDED_SECRET_KEYS: [&str; 4] =
+            ["email_verified_at", "password", "remember_token", "data"];
         let mut scope = serde_json::Map::new();
         for (key, val) in &self.values {
             if EXCLUDED_SECRET_KEYS.contains(&key.as_str()) {
@@ -156,6 +151,17 @@ impl DatabaseRow {
             scope.insert(key.clone(), serde_json::to_value(val).unwrap_or_default());
         }
         serde_json::Value::Object(scope)
+    }
+
+    /// Enmascara un correo electrónico para uso seguro en logs o diagnósticos sin exponer el valor completo.
+    pub fn mask_email(email: &str) -> String {
+        let trimmed = email.trim();
+        if let Some((local, domain)) = trimmed.split_once('@') {
+            let prefix: String = local.chars().take(1).collect();
+            format!("{}***@{}", prefix, domain)
+        } else {
+            "***".to_string()
+        }
     }
 
     /// Extrae el alcance exacto con el 100% de las columnas autorizadas de `table`.

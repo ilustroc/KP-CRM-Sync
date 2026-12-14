@@ -24,6 +24,7 @@
       "columns": {
         "id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
         "name": {"source": "varchar(255) NOT NULL", "replica": "varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "email": {"source": "varchar(255) NOT NULL", "replica": "varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
         "role": {"source": "enum('administrador','supervisor','asesor','soporte') NOT NULL", "replica": "enum('administrador','supervisor','asesor','soporte') CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
         "supervisor_id": {"source": "bigint(20) UNSIGNED DEFAULT NULL", "replica": "bigint unsigned DEFAULT NULL"},
         "active": {"source": "tinyint(1) NOT NULL DEFAULT 1", "replica": "tinyint(1) NOT NULL"},
@@ -491,7 +492,6 @@
   ],
   "excluded_columns": {
     "users": [
-      "email",
       "email_verified_at",
       "password",
       "remember_token"

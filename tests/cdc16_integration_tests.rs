@@ -166,7 +166,7 @@ async fn cdc16_01_schema_verification_drift_detection_and_isolation() {
         .await
         .unwrap();
     }
-    sqlx::query("ALTER TABLE kp_crm_cdc16_drift_tmp.users ADD COLUMN email VARCHAR(255) NULL")
+    sqlx::query("ALTER TABLE kp_crm_cdc16_drift_tmp.users ADD COLUMN password VARCHAR(255) NULL")
         .execute(&root_target)
         .await
         .unwrap();
@@ -174,7 +174,7 @@ async fn cdc16_01_schema_verification_drift_detection_and_isolation() {
         DatabaseService::verify_replica_v3_schema(&root_target, "kp_crm_cdc16_drift_tmp").await;
     assert!(
         drift_res.is_err(),
-        "Deriva con columna excluida 'users.email' debe fallar de forma cerrada"
+        "Deriva con columna excluida 'users.password' debe fallar de forma cerrada"
     );
     sqlx::query("DROP DATABASE IF EXISTS kp_crm_cdc16_drift_tmp")
         .execute(&root_target)
@@ -278,7 +278,7 @@ async fn cdc16_02_full_16_tables_194_columns_crud_types_and_exclusions() {
     assert_eq!(size_bytes, u64::MAX);
 
     // Modificar solo columnas excluidas sin tocar updated_at -> no debe generar dirty
-    sqlx::query("UPDATE users SET email='x@y.z', password='secret2', remember_token='tok', email_verified_at=UTC_TIMESTAMP(), updated_at=updated_at WHERE id=101")
+    sqlx::query("UPDATE users SET password='secret2', remember_token='tok', email_verified_at=UTC_TIMESTAMP(), updated_at=updated_at WHERE id=101")
         .execute(&pools.source).await.unwrap();
     sqlx::query(
         "UPDATE notifications SET data='secret-data', updated_at=updated_at WHERE id='Avisó-😀'",
@@ -1578,7 +1578,7 @@ async fn cdc16_10_full_column_audit_first_before_last_after_images() {
 
     // Verificar exclusión estricta de columnas sensibles en toda la tabla de auditoría
     let leaks: i64 = sqlx::query(&format!(
-        "SELECT COUNT(*) FROM `{}`.crm_sync_cambios WHERE JSON_CONTAINS_PATH(alcance_anterior, 'one', '$.email', '$.password', '$.remember_token', '$.email_verified_at', '$.data') OR JSON_CONTAINS_PATH(alcance_nuevo, 'one', '$.email', '$.password', '$.remember_token', '$.email_verified_at', '$.data')",
+        "SELECT COUNT(*) FROM `{}`.crm_sync_cambios WHERE JSON_CONTAINS_PATH(alcance_anterior, 'one', '$.password', '$.remember_token', '$.email_verified_at', '$.data') OR JSON_CONTAINS_PATH(alcance_nuevo, 'one', '$.password', '$.remember_token', '$.email_verified_at', '$.data')",
         cfg.control_db
     ))
     .fetch_one(&pools.target)
@@ -2153,4 +2153,161 @@ async fn cdc16_14_snapshot_disconnect_recovery_and_zero_revision_loss() {
     );
 
     proxy_handle.abort();
+}
+
+#[tokio::test]
+async fn cdc16_15_rust_prod_02_users_email_backfill_cdc_reconcile_and_exclusions() {
+    use kp_crm_sync::sync::UsersEmailBackfill;
+
+    let (cfg, pools) = reset_cdc16_env().await;
+    seed_16_graph(&pools.source).await;
+
+    // 1. Sincronizar grafo base y simular usuario existente en réplica con email NULL (pre-backfill)
+    let engine = SyncEngine::new(pools.source.clone(), pools.target.clone(), cfg.clone());
+    engine
+        .run_incremental_sync(&[], 500, 120, false, false)
+        .await
+        .unwrap();
+
+    sqlx::query(&format!(
+        "UPDATE `{}`.users SET email = NULL WHERE id = 101",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    // 2. Backfill en modo simulación no modifica la réplica
+    let dry = UsersEmailBackfill::run(&pools.source, &pools.target, &cfg, 1, true)
+        .await
+        .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.scanned_source, 1);
+    assert_eq!(dry.updated, 1);
+    let still_null: Option<String> = sqlx::query(&format!(
+        "SELECT email FROM `{}`.users WHERE id = 101",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert!(still_null.is_none());
+
+    // 3. Backfill real rellena por ID original y reejecución es 100% idempotente
+    let applied = UsersEmailBackfill::run(&pools.source, &pools.target, &cfg, 1, false)
+        .await
+        .unwrap();
+    assert_eq!(applied.updated, 1);
+    assert_eq!(applied.already_synced, 0);
+
+    let synced_email: Option<String> = sqlx::query(&format!(
+        "SELECT email FROM `{}`.users WHERE id = 101",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(synced_email.as_deref(), Some("cdc16@example.test"));
+
+    let idemp = UsersEmailBackfill::run(&pools.source, &pools.target, &cfg, 1, false)
+        .await
+        .unwrap();
+    assert_eq!(idemp.updated, 0);
+    assert_eq!(idemp.already_synced, 1);
+
+    // 4. Nuevo usuario + modificación de correo sincronizados por CDC
+    sqlx::query(
+        "INSERT INTO users (id,name,email,role,password,remember_token) VALUES (205,'Usuario Nuevo','nuevo205@example.test','asesor','pw-secret','tok-secret')",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE users SET email = 'actualizado101@example.test' WHERE id = 101")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+
+    engine
+        .run_incremental_sync(&[], 500, 120, false, false)
+        .await
+        .unwrap();
+
+    let email_101: Option<String> = sqlx::query(&format!(
+        "SELECT email FROM `{}`.users WHERE id = 101",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    let email_205: Option<String> = sqlx::query(&format!(
+        "SELECT email FROM `{}`.users WHERE id = 205",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(email_101.as_deref(), Some("actualizado101@example.test"));
+    assert_eq!(email_205.as_deref(), Some("nuevo205@example.test"));
+
+    // 5. Recuperación ante interrupción parcial del backfill (solo 1 de 2 usuarios pendiente)
+    sqlx::query(&format!(
+        "UPDATE `{}`.users SET email = NULL WHERE id = 205",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    let resume = UsersEmailBackfill::run(&pools.source, &pools.target, &cfg, 1, false)
+        .await
+        .unwrap();
+    assert_eq!(resume.scanned_source, 2);
+    assert_eq!(resume.updated, 1);
+    assert_eq!(resume.already_synced, 1);
+
+    // 6. Reconciliación completa (hashes deterministas con users.email) e integridad de relaciones
+    let rec = ReconciliationEngine::new(
+        pools.source.clone(),
+        pools.target.clone(),
+        cfg.target_schema.clone(),
+        cfg.control_db.clone(),
+        cfg.source_db_name.clone(),
+        cfg.periodo_activo,
+    );
+    let report = rec.reconcile_manifest_v3(100, false, true).await.unwrap();
+    assert_eq!(report.len(), 16);
+    for st in &report {
+        assert!(st.hashes_match, "Deriva inesperada en {}", st.table_name);
+    }
+
+    // 7. Verificar exclusión estricta de credenciales en esquema y auditoría
+    let forbidden_cols: i64 = sqlx::query(
+        "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'users' AND COLUMN_NAME IN ('password', 'remember_token', 'email_verified_at')",
+    )
+    .bind(&cfg.target_schema)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(forbidden_cols, 0);
+
+    let secret_leaks: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.crm_sync_cambios WHERE JSON_CONTAINS_PATH(alcance_anterior, 'one', '$.password', '$.remember_token', '$.email_verified_at', '$.data') OR JSON_CONTAINS_PATH(alcance_nuevo, 'one', '$.password', '$.remember_token', '$.email_verified_at', '$.data')",
+        cfg.control_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(secret_leaks, 0);
+
+    assert!(
+        DatabaseService::validate_replica_integrity_16(&pools.target, &cfg.target_schema)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

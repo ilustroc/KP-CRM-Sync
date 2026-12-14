@@ -1,6 +1,6 @@
 -- ============================================================================
 -- KP CRM Sync V3 - CDC-16 Instalacion de Origen MariaDB (Referencia/Lab)
--- Manifest SHA-256: 148abc84107eb0d99c14ce0ea04f1fc0d7b8c2c990e1a1734b235c40f46ded9f
+-- Manifest SHA-256: 65002982193c44f0fc71c4547354400ff9054e399ab416d80d76c32b6448223c
 -- Nota: En Laravel/Hostinger el instalador canonico es 'php artisan crm:cdc-v3 install'
 -- ============================================================================
 
@@ -22,8 +22,8 @@ CREATE TABLE IF NOT EXISTS `crm_sync_state_v3` (
 ) ENGINE=InnoDB;
 
 INSERT INTO `crm_sync_state_v3` (`id`, `epoch`, `capture_active`, `manifest_sha256`)
-VALUES (1, UUID(), 1, '148abc84107eb0d99c14ce0ea04f1fc0d7b8c2c990e1a1734b235c40f46ded9f')
-ON DUPLICATE KEY UPDATE `capture_active` = 1, `manifest_sha256` = '148abc84107eb0d99c14ce0ea04f1fc0d7b8c2c990e1a1734b235c40f46ded9f';
+VALUES (1, UUID(), 1, '65002982193c44f0fc71c4547354400ff9054e399ab416d80d76c32b6448223c')
+ON DUPLICATE KEY UPDATE `capture_active` = 1, `manifest_sha256` = '65002982193c44f0fc71c4547354400ff9054e399ab416d80d76c32b6448223c';
 
 DROP TRIGGER IF EXISTS `crm_cdc_v3_migrations_ai`;
 DELIMITER $$
@@ -66,7 +66,7 @@ CREATE TRIGGER `crm_cdc_v3_users_au` AFTER UPDATE ON `users` FOR EACH ROW BEGIN
     IF NOT (BINARY OLD.id <=> BINARY NEW.id) THEN INSERT INTO crm_sync_dirty_v3 (tabla, tipo_clave, fila_id, revision, fecha_utc)
     SELECT 'users', 'uint', CAST(OLD.id AS CHAR CHARACTER SET utf8mb4), UUID(), UTC_TIMESTAMP(6) 
     ON DUPLICATE KEY UPDATE fila_id = VALUES(fila_id), revision = VALUES(revision), fecha_utc = VALUES(fecha_utc); END IF;
-    IF NOT (BINARY OLD.`id` <=> BINARY NEW.`id`) OR NOT (BINARY OLD.`name` <=> BINARY NEW.`name`) OR NOT (BINARY OLD.`role` <=> BINARY NEW.`role`) OR NOT (BINARY OLD.`supervisor_id` <=> BINARY NEW.`supervisor_id`) OR NOT (BINARY OLD.`active` <=> BINARY NEW.`active`) OR NOT (BINARY OLD.`created_at` <=> BINARY NEW.`created_at`) OR NOT (BINARY OLD.`updated_at` <=> BINARY NEW.`updated_at`) THEN INSERT INTO crm_sync_dirty_v3 (tabla, tipo_clave, fila_id, revision, fecha_utc)
+    IF NOT (BINARY OLD.`id` <=> BINARY NEW.`id`) OR NOT (BINARY OLD.`name` <=> BINARY NEW.`name`) OR NOT (BINARY OLD.`email` <=> BINARY NEW.`email`) OR NOT (BINARY OLD.`role` <=> BINARY NEW.`role`) OR NOT (BINARY OLD.`supervisor_id` <=> BINARY NEW.`supervisor_id`) OR NOT (BINARY OLD.`active` <=> BINARY NEW.`active`) OR NOT (BINARY OLD.`created_at` <=> BINARY NEW.`created_at`) OR NOT (BINARY OLD.`updated_at` <=> BINARY NEW.`updated_at`) THEN INSERT INTO crm_sync_dirty_v3 (tabla, tipo_clave, fila_id, revision, fecha_utc)
     SELECT 'users', 'uint', CAST(NEW.id AS CHAR CHARACTER SET utf8mb4), UUID(), UTC_TIMESTAMP(6) 
     ON DUPLICATE KEY UPDATE fila_id = VALUES(fila_id), revision = VALUES(revision), fecha_utc = VALUES(fecha_utc); END IF;
 END$$

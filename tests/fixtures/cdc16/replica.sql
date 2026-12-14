@@ -9,12 +9,14 @@ CREATE TABLE `migrations` (
 CREATE TABLE `users` (
   `id` bigint unsigned NOT NULL,
   `name` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+  `email` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `role` enum('administrador','supervisor','asesor','soporte') CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
   `supervisor_id` bigint unsigned DEFAULT NULL,
   `active` tinyint(1) NOT NULL,
   `created_at` timestamp NULL DEFAULT NULL,
   `updated_at` timestamp NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
+  KEY `users_email_idx` (`email`),
   KEY `users_supervisor_id_idx` (`supervisor_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC;
 
