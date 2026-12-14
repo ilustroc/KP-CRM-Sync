@@ -99,8 +99,9 @@ CREATE TABLE IF NOT EXISTS `asignaciones_tipificaciones_desconocidas` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 6. Migración idempotente de las 29 configuraciones existentes de ESCALL en `asignaciones_metas`
---    hacia `asignaciones_metas_reglas` (sin ejecutar DELETE sobre `asignaciones_metas`).
-INSERT INTO `asignaciones_metas_reglas` (`PERIODO`, `T_CANAL`, `COSECHA`, `ALCANCE`, `META`, `ACTIVO`)
+--    hacia `asignaciones_metas_reglas` (sin ejecutar DELETE sobre `asignaciones_metas` y
+--    usando INSERT IGNORE para jamás sobrescribir metas modificadas posteriormente).
+INSERT IGNORE INTO `asignaciones_metas_reglas` (`PERIODO`, `T_CANAL`, `COSECHA`, `ALCANCE`, `META`, `ACTIVO`)
 SELECT
     m.`PERIODO`,
     'OUT' AS `T_CANAL`,
@@ -114,14 +115,13 @@ WHERE m.`PERIODO` = 202612
   AND UPPER(TRIM(m.`GESTOR`)) = 'ESCALL'
   AND m.`COSECHA` IS NOT NULL
   AND TRIM(m.`COSECHA`) <> ''
-  AND m.`ACTIVO` = 1
-ON DUPLICATE KEY UPDATE
-    `META` = VALUES(`META`),
-    `ACTIVO` = VALUES(`ACTIVO`);
+  AND m.`ACTIVO` = 1;
 
 -- 7. Semilla oficial verificada de las 31 configuraciones comerciales para 202612
---    (KP INVEST = 36000.00, JUDICIAL = 0.00, 29 cosechas OUT = 146678.00 por empresa)
-INSERT INTO `asignaciones_metas_reglas` (`PERIODO`, `T_CANAL`, `COSECHA`, `ALCANCE`, `META`, `ACTIVO`) VALUES
+--    (KP INVEST = 36000.00, JUDICIAL = 0.00, 29 cosechas OUT = 146678.00 por empresa).
+--    Usa INSERT IGNORE para garantizar que modificaciones comerciales posteriores en MySQL
+--    NUNCA se sobrescriban al reejecutar la migración.
+INSERT IGNORE INTO `asignaciones_metas_reglas` (`PERIODO`, `T_CANAL`, `COSECHA`, `ALCANCE`, `META`, `ACTIVO`) VALUES
     (202612, 'KP INVEST', NULL, 'POR_ASESOR', 36000.00, 1),
     (202612, 'JUDICIAL', NULL, 'TODO_CANAL', 0.00, 1),
     (202612, 'OUT', 'BBVA1', 'POR_EMPRESA_COSECHA', 0.00, 1),
@@ -152,22 +152,30 @@ INSERT INTO `asignaciones_metas_reglas` (`PERIODO`, `T_CANAL`, `COSECHA`, `ALCAN
     (202612, 'OUT', 'COMPARTAMOS_1', 'POR_EMPRESA_COSECHA', 11334.00, 1),
     (202612, 'OUT', 'COMPARTAMOS_2', 'POR_EMPRESA_COSECHA', 13334.00, 1),
     (202612, 'OUT', 'COMPARTAMOS_3', 'POR_EMPRESA_COSECHA', 13334.00, 1),
-    (202612, 'OUT', 'WANDOO_1', 'POR_EMPRESA_COSECHA', 3334.00, 1)
-ON DUPLICATE KEY UPDATE
-    `ALCANCE` = VALUES(`ALCANCE`),
-    `META` = VALUES(`META`),
-    `ACTIVO` = VALUES(`ACTIVO`);
+    (202612, 'OUT', 'WANDOO_1', 'POR_EMPRESA_COSECHA', 3334.00, 1);
 
--- 8. Empresas externas operativas vigentes para 202612 (FinanCobro explícitamente excluido)
-INSERT INTO `asignaciones_asesores_elegibles` (`PERIODO`, `T_CANAL`, `GESTOR`, `ACTIVO`) VALUES
+-- 8. Nómina de asesores internos elegibles (KP INVEST) y empresas externas (OUT) para 202612
+--    Verificada desde preflight productivo (09. GESTORES Y CANALES; excluye BOLSA, MONTOS=<250,
+--    FALLECIDO, Armando Camones, Gisella Gaona, Judiciales y FinanCobro).
+INSERT IGNORE INTO `asignaciones_asesores_elegibles` (`PERIODO`, `T_CANAL`, `GESTOR`, `ACTIVO`) VALUES
+    (202612, 'KP INVEST', 'Akemy Flores', 1),
+    (202612, 'KP INVEST', 'Cecilia Castañeda', 1),
+    (202612, 'KP INVEST', 'David Reyes', 1),
+    (202612, 'KP INVEST', 'Laura Salazar', 1),
+    (202612, 'KP INVEST', 'Lupe Basurto', 1),
+    (202612, 'KP INVEST', 'Manuel Moron', 1),
+    (202612, 'KP INVEST', 'Maria Luisa Mora', 1),
+    (202612, 'KP INVEST', 'Silvia Saravia', 1),
+    (202612, 'KP INVEST', 'Vanessa Ruiz', 1),
+    (202612, 'KP INVEST', 'Yuliana Pisfil', 1),
     (202612, 'OUT', 'ESCALL', 1),
     (202612, 'OUT', 'BKC', 1),
-    (202612, 'OUT', 'JyC', 1)
-ON DUPLICATE KEY UPDATE `ACTIVO` = VALUES(`ACTIVO`);
+    (202612, 'OUT', 'JyC', 1);
 
 -- 9. Semilla idempotente de la matriz comercial aprobada en `asignaciones_catalogo_mc`
---    Respeta estrictamente la PK productiva `SITUACION VARCHAR(100)` (sin columna ID).
-INSERT INTO `asignaciones_catalogo_mc` (`SITUACION`, `MC`, `ACTIVO`) VALUES
+--    Respeta estrictamente la PK productiva `SITUACION VARCHAR(100)` (sin columna ID) y
+--    usa INSERT IGNORE para no sobrescribir ajustes manuales posteriores.
+INSERT IGNORE INTO `asignaciones_catalogo_mc` (`SITUACION`, `MC`, `ACTIVO`) VALUES
     ('VIENEN PAGANDO', 'CD+', 1),
     ('YA_PAGO', 'CD+', 1),
     ('ABONOS_LIBRES', 'CD+', 1),
@@ -201,7 +209,4 @@ INSERT INTO `asignaciones_catalogo_mc` (`SITUACION`, `MC`, `ACTIVO`) VALUES
     ('ZONA_PELIGROSA', 'NC', 1),
     ('FS_NO_EXISTE', 'NC', 1),
     ('DIRECCION_NO_EXISTE', 'NC', 1),
-    ('SIN GESTION', 'SG', 1)
-ON DUPLICATE KEY UPDATE
-    `MC` = VALUES(`MC`),
-    `ACTIVO` = VALUES(`ACTIVO`);
+    ('SIN GESTION', 'SG', 1);

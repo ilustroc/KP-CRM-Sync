@@ -269,6 +269,79 @@ pub fn is_excluded_operational_gestor(gestor: &str) -> bool {
     )
 }
 
+/// Clasifica un gestor en `(CANAL, T_CANAL)` respetando la taxonomía productiva oficial:
+/// - `JUDICIAL` (`Alfredo Takach`, `Susana Alvarado`, o etiqueta JUDICIAL): `("INTERNO", TCanal::Judicial)`
+/// - `OUT` (`ESCALL`, `BKC`, `JyC`): `("EXTERNO", TCanal::Out)`
+/// - Resto de asesores internos: `("INTERNO", TCanal::KpInvest)`
+pub fn classify_canal_and_t_canal(gestor: &str) -> (&'static str, TCanal) {
+    let norm = normalize_label(gestor);
+    if matches!(norm.as_str(), "ALFREDO TAKACH" | "SUSANA ALVARADO") || norm.contains("JUDICIAL") {
+        return ("INTERNO", TCanal::Judicial);
+    }
+    if matches!(norm.as_str(), "ESCALL" | "BKC" | "JYC") {
+        return ("EXTERNO", TCanal::Out);
+    }
+    ("INTERNO", TCanal::KpInvest)
+}
+
+/// Evalúa la clasificación comercial efectiva de `SITUACION` y `MC` siguiendo el orden de prioridad
+/// aprobado para la fotografía de apertura de `periodo`:
+/// 1. Comportamiento de pagos históricos (`< periodo`):
+///    - Si pagó en el mes inmediato anterior (`prev_1`): `VIENEN PAGANDO` (`CD+`).
+///    - Si su último pago fue anterior a `prev_1`: `DEJARON DE PAGAR EN <ESTADO_PAGO>` (`CD+`).
+/// 2. Promesas aprobadas incumplidas (`< periodo`, nunca futuras) cuando no existen pagos aplicables:
+///    - `INCUMPLIDO <MES><YY>` (`CD+`).
+/// 3. Mejor reacción histórica (`MEJOR_REACCION`) distinta de `SIN GESTION`.
+/// 4. Situación existente no vacía (para preservar clasificaciones ya validadas).
+/// 5. Fallback final: `SIN GESTION` y `MC = SG`.
+pub fn classify_effective_situacion(
+    periodo: u32,
+    max_periodo_pago: Option<u32>,
+    max_breached_promise_period: Option<u32>,
+    mejor_reaccion: Option<&str>,
+    existing_situacion: Option<&str>,
+    catalog_fallback: &HashMap<String, CategoriaMc>,
+) -> Result<(String, Option<CategoriaMc>, bool)> {
+    // 1. Pagos históricos (< periodo)
+    if let Some(mp) = max_periodo_pago {
+        if mp < periodo {
+            let prev_1 = previous_n_periods(periodo, 1)?[0];
+            let sit = if mp >= prev_1 {
+                "VIENEN PAGANDO".to_string()
+            } else {
+                let estado_pago = format_estado_pago(periodo, Some(mp))?;
+                format!("DEJARON DE PAGAR EN {estado_pago}")
+            };
+            return Ok(resolve_situacion_and_mc(Some(&sit), catalog_fallback));
+        }
+    }
+
+    // 2. Promesas aprobadas incumplidas (< periodo; nunca futuras)
+    if let Some(bp) = max_breached_promise_period {
+        if bp < periodo {
+            let abbr = format_month_abbr(bp)?;
+            let sit = format!("INCUMPLIDO {abbr}");
+            return Ok(resolve_situacion_and_mc(Some(&sit), catalog_fallback));
+        }
+    }
+
+    // 3. Mejor reacción histórica distinta de SIN GESTION
+    if let Some(mr) = mejor_reaccion
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && normalize_label(s) != "SIN GESTION")
+    {
+        return Ok(resolve_situacion_and_mc(Some(mr), catalog_fallback));
+    }
+
+    // 4. Situación existente no vacía
+    if let Some(ex) = existing_situacion.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(resolve_situacion_and_mc(Some(ex), catalog_fallback));
+    }
+
+    // 5. Fallback comercial obligatorio
+    Ok(("SIN GESTION".to_string(), Some(CategoriaMc::Sg), false))
+}
+
 /// Devuelve los `count` periodos `YYYYMM` estrictamente anteriores a `periodo`, en orden ascendente.
 pub fn previous_n_periods(periodo: u32, count: usize) -> Result<Vec<u32>> {
     if !PeriodManager::is_valid_yyyymm(periodo) {
@@ -738,9 +811,14 @@ impl AsignacionesV2Generator {
             .into());
         }
 
-        let res =
-            Self::recalculate_groups_locked(target_pool, reports_db, periodo, groups, is_dry_run)
-                .await;
+        let res = Self::recalculate_groups_locked(
+            &mut lock_conn,
+            reports_db,
+            periodo,
+            groups,
+            is_dry_run,
+        )
+        .await;
 
         let _ = sqlx::query("SELECT RELEASE_LOCK(?)")
             .bind(ASIGNACIONES_COOPERATIVE_LOCK)
@@ -751,18 +829,19 @@ impl AsignacionesV2Generator {
     }
 
     async fn recalculate_groups_locked(
-        target_pool: &MySqlPool,
+        conn: &mut sqlx::MySqlConnection,
         reports_db: &str,
         periodo: u32,
         groups: &[IncrementalMetaGroup],
         is_dry_run: bool,
     ) -> Result<(u64, Vec<MetaValidationDiagnostic>)> {
-        let rules = Self::load_meta_rules(target_pool, reports_db, periodo).await?;
-        let eligibles = Self::load_eligible_gestores(target_pool, reports_db, periodo).await?;
+        use sqlx::Connection;
+        let rules = Self::load_meta_rules(&mut *conn, reports_db, periodo).await?;
+        let eligibles = Self::load_eligible_gestores(&mut *conn, reports_db, periodo).await?;
         let mut diagnostics = Vec::new();
         let mut updated_rows: u64 = 0;
 
-        let mut tx = target_pool
+        let mut tx = conn
             .begin()
             .await
             .map_err(|e| DatabaseError::TransactionError {
@@ -976,18 +1055,21 @@ impl AsignacionesV2Generator {
         Ok((updated_rows, diagnostics))
     }
 
-    async fn load_meta_rules(
-        pool: &MySqlPool,
+    async fn load_meta_rules<'e, E>(
+        executor: E,
         reports_db: &str,
         periodo: u32,
-    ) -> Result<HashMap<(TCanal, String), MetaRuleSpec>> {
+    ) -> Result<HashMap<(TCanal, String), MetaRuleSpec>>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::MySql>,
+    {
         let rows = sqlx::query(&format!(
             "SELECT PERIODO, T_CANAL, COSECHA, ALCANCE, META \
              FROM `{reports_db}`.`asignaciones_metas_reglas` \
              WHERE PERIODO = ? AND ACTIVO = 1"
         ))
         .bind(periodo)
-        .fetch_all(pool)
+        .fetch_all(executor)
         .await
         .map_err(|e| DatabaseError::QueryFailed {
             target: format!("{reports_db}.asignaciones_metas_reglas"),
@@ -1039,18 +1121,21 @@ impl AsignacionesV2Generator {
         Ok(map)
     }
 
-    async fn load_eligible_gestores(
-        pool: &MySqlPool,
+    async fn load_eligible_gestores<'e, E>(
+        executor: E,
         reports_db: &str,
         periodo: u32,
-    ) -> Result<HashMap<TCanal, HashSet<String>>> {
+    ) -> Result<HashMap<TCanal, HashSet<String>>>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::MySql>,
+    {
         let rows = sqlx::query(&format!(
             "SELECT T_CANAL, GESTOR \
              FROM `{reports_db}`.`asignaciones_asesores_elegibles` \
              WHERE PERIODO = ? AND ACTIVO = 1"
         ))
         .bind(periodo)
-        .fetch_all(pool)
+        .fetch_all(executor)
         .await
         .map_err(|e| DatabaseError::QueryFailed {
             target: format!("{reports_db}.asignaciones_asesores_elegibles"),
@@ -1242,7 +1327,7 @@ impl AsignacionesV2Generator {
         if existing_count == 0 {
             let insert_sql = format!(
                 "INSERT INTO `{reports_db}`.`asignaciones` \
-                 (PERIODO, FECHA_COMPRA, DOCUMENTO, TITULAR, ENTIDAD, COSECHA, DPTO, \
+                 (PERIODO, CADENA, DOCUMENTO, TITULAR, ENTIDAD, COSECHA, DEPARTAMENTO, ANIO_CASTIGO, \
                   GESTOR_ASIGNADO, NUEVO_GESTOR, FLG_CLIENTES, FLG_CUENTAS, \
                   DEUDA_CAPITAL, INTERES, DEUDA_TOTAL, ACUM_PAGO, META, \
                   SEGMENTO, SUBSEGMENTO, SITUACION, MC, CANAL, T_CANAL, ESTADO_PAGO) \
@@ -1268,9 +1353,9 @@ impl AsignacionesV2Generator {
                          cc.numdoc, \
                          COALESCE(cc.entidad, '') AS entidad, \
                          COALESCE(cc.cosecha, '') AS cosecha, \
-                         cc.fecha_compra, \
                          cc.nombre, \
                          cc.dpto, \
+                         YEAR(cc.fecha_castigo) AS anio_castigo, \
                          COALESCE(cc.deuda_capital, 0.00) AS deuda_capital, \
                          COALESCE(cc.interes, 0.00) AS interes, \
                          COALESCE(cc.deuda_total, 0.00) AS deuda_total, \
@@ -1304,12 +1389,13 @@ impl AsignacionesV2Generator {
                  ) \
                  SELECT \
                      ? AS PERIODO, \
-                     MIN(cr.fecha_compra) AS FECHA_COMPRA, \
+                     CONCAT(cr.numdoc, '-', cr.entidad, '-', cr.cosecha) AS CADENA, \
                      cr.numdoc AS DOCUMENTO, \
                      MIN(cr.nombre) AS TITULAR, \
                      cr.entidad AS ENTIDAD, \
                      cr.cosecha AS COSECHA, \
-                     MIN(cr.dpto) AS DPTO, \
+                     MIN(cr.dpto) AS DEPARTAMENTO, \
+                     MIN(cr.anio_castigo) AS ANIO_CASTIGO, \
                      gg.gestor_resuelto AS GESTOR_ASIGNADO, \
                      gg.gestor_resuelto AS NUEVO_GESTOR, \
                      1 AS FLG_CLIENTES, \
@@ -1323,8 +1409,12 @@ impl AsignacionesV2Generator {
                      NULL AS SUBSEGMENTO, \
                      'SIN GESTION' AS SITUACION, \
                      'SG' AS MC, \
-                     CASE WHEN UPPER(TRIM(gg.gestor_resuelto)) IN ('ESCALL','BKC','JYC') THEN 'OUT' ELSE 'INTERNO' END AS CANAL, \
-                     CASE WHEN UPPER(TRIM(gg.gestor_resuelto)) IN ('ESCALL','BKC','JYC') THEN 'OUT' ELSE 'KP INVEST' END AS T_CANAL, \
+                     CASE WHEN UPPER(TRIM(gg.gestor_resuelto)) IN ('ESCALL','BKC','JYC') THEN 'EXTERNO' ELSE 'INTERNO' END AS CANAL, \
+                     CASE \
+                         WHEN UPPER(TRIM(gg.gestor_resuelto)) IN ('ALFREDO TAKACH','SUSANA ALVARADO') OR UPPER(TRIM(gg.gestor_resuelto)) LIKE '%JUDICIAL%' THEN 'JUDICIAL' \
+                         WHEN UPPER(TRIM(gg.gestor_resuelto)) IN ('ESCALL','BKC','JYC') THEN 'OUT' \
+                         ELSE 'KP INVEST' \
+                     END AS T_CANAL, \
                      'SINPAGOS' AS ESTADO_PAGO \
                  FROM cuentas_resueltas cr \
                  INNER JOIN grupo_gestor gg \
@@ -1344,27 +1434,7 @@ impl AsignacionesV2Generator {
                 })?;
         }
 
-        // 7. Sincronizar `FECHA_COMPRA` dinámicamente desde `clientes_cuentas` para filas sin fecha
-        sqlx::query(&format!(
-            "UPDATE `{reports_db}`.`asignaciones` a \
-             INNER JOIN ( \
-                 SELECT numdoc, COALESCE(entidad, '') AS entidad, COALESCE(cosecha, '') AS cosecha, MIN(fecha_compra) AS fc \
-                 FROM `{replica_schema}`.`clientes_cuentas` \
-                 WHERE fecha_compra IS NOT NULL \
-                 GROUP BY numdoc, COALESCE(entidad, ''), COALESCE(cosecha, '') \
-             ) cc ON cc.numdoc = a.DOCUMENTO AND cc.entidad = COALESCE(a.ENTIDAD, '') AND cc.cosecha = COALESCE(a.COSECHA, '') \
-             SET a.FECHA_COMPRA = cc.fc \
-             WHERE a.PERIODO = ? AND a.FECHA_COMPRA IS NULL"
-        ))
-        .bind(periodo)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| DatabaseError::QueryFailed {
-            target: format!("{reports_db}.asignaciones sync fecha_compra"),
-            source: e,
-        })?;
-
-        // 8. Preservar `asignaciones_cuentas_apertura` existente para periodos ya publicados;
+        // 7. Preservar `asignaciones_cuentas_apertura` existente para periodos ya publicados;
         //    poblar solo si el periodo aún no tiene mapa de apertura (PK real: `periodo, cuenta_id`).
         let existing_apertura: i64 = sqlx::query(&format!(
             "SELECT COUNT(*) FROM `{reports_db}`.`asignaciones_cuentas_apertura` WHERE periodo = ?"
@@ -1402,11 +1472,11 @@ impl AsignacionesV2Generator {
             summary.cuentas_apertura = existing_apertura as u64;
         }
 
-        // 9. Vinculación estricta PERIODO + PAGO_ID + REPORTE_ID (Sección 7)
+        // 8. Vinculación estricta PERIODO + PAGO_ID + REPORTE_ID (Sección 7)
         //    - Cada pago se identifica exclusivamente por `pagos.id` (no deduplicar por monto/fecha/op).
         //    - Excluye pagos del mes vigente (`periodo_pago < periodo`) de la fotografía de apertura.
         //    - Diferencia VINCULADO, AMBIGUO, SIN_CORRESPONDENCIA y CARTERA_EXCLUIDA.
-        Self::link_and_aggregate_payments_tx(
+        let rep_max_pago_period = Self::link_and_aggregate_payments_tx(
             &mut tx,
             replica_schema,
             reports_db,
@@ -1416,11 +1486,16 @@ impl AsignacionesV2Generator {
         )
         .await?;
 
+        // 9. Cargar promesas aprobadas incumplidas (< periodo; nunca futuras) por reporte_id
+        let rep_max_breached_promise =
+            Self::load_breached_promises_tx(&mut tx, replica_schema, reports_db, periodo).await?;
+
         // 10. Leer registros activos del periodo para distribución de metas (T_CANAL) y SITUACION/MC
         let asig_rows = sqlx::query(&format!(
             "SELECT ID, DOCUMENTO, COALESCE(ENTIDAD, '') AS ENTIDAD, COALESCE(COSECHA, '') AS COSECHA, \
                     GESTOR_ASIGNADO, NUEVO_GESTOR, DEUDA_CAPITAL, \
-                    COALESCE(NULLIF(TRIM(T_CANAL), ''), 'KP INVEST') AS T_CANAL, SITUACION \
+                    COALESCE(NULLIF(TRIM(T_CANAL), ''), 'KP INVEST') AS T_CANAL, \
+                    SITUACION, MEJOR_REACCION \
              FROM `{reports_db}`.`asignaciones` \
              WHERE PERIODO = ? ORDER BY ID ASC"
         ))
@@ -1439,6 +1514,7 @@ impl AsignacionesV2Generator {
             t_canal: TCanal,
             capital: Decimal,
             situacion: Option<String>,
+            mejor_reaccion: Option<String>,
         }
 
         let mut rows: Vec<AsigRow> = Vec::with_capacity(asig_rows.len());
@@ -1466,6 +1542,7 @@ impl AsignacionesV2Generator {
             let t_canal = TCanal::parse(&tc_raw).unwrap_or(TCanal::KpInvest);
             let capital: Decimal = r.get("DEUDA_CAPITAL");
             let situacion: Option<String> = r.try_get("SITUACION").ok().flatten();
+            let mejor_reaccion: Option<String> = r.try_get("MEJOR_REACCION").ok().flatten();
 
             unique_docs.insert(doc);
             summary.capital_total += capital;
@@ -1476,6 +1553,7 @@ impl AsignacionesV2Generator {
                 t_canal,
                 capital,
                 situacion,
+                mejor_reaccion,
             });
         }
         summary.registros_asignacion = rows.len() as u64;
@@ -1750,8 +1828,14 @@ impl AsignacionesV2Generator {
                 .get(&r.id)
                 .copied()
                 .unwrap_or_else(|| Decimal::new(0, 2));
-            let (sit_final, mc_opt, is_unknown) =
-                resolve_situacion_and_mc(r.situacion.as_deref(), &mc_catalog);
+            let (sit_final, mc_opt, is_unknown) = classify_effective_situacion(
+                periodo,
+                rep_max_pago_period.get(&r.id).copied(),
+                rep_max_breached_promise.get(&r.id).copied(),
+                r.mejor_reaccion.as_deref(),
+                r.situacion.as_deref(),
+                &mc_catalog,
+            )?;
             if is_unknown {
                 *unknown_tips.entry(sit_final.clone()).or_insert(0) += 1;
             }
@@ -1813,7 +1897,7 @@ impl AsignacionesV2Generator {
         periodo: u32,
         exclusions_table: &str,
         summary: &mut AsignacionesV2Summary,
-    ) -> Result<()> {
+    ) -> Result<HashMap<u64, u32>> {
         // Cargar mapa de apertura (periodo, reporte_id, numdoc, operacion) + (entidad, cosecha) de asignaciones
         let apertura_rows = sqlx::query(&format!(
             "SELECT aca.reporte_id, aca.numdoc, aca.operacion, \
@@ -2068,7 +2152,7 @@ impl AsignacionesV2Generator {
         // Resetear pagos de apertura para `periodo` y aplicar totales + ESTADO_PAGO comercial
         sqlx::query(&format!(
             "UPDATE `{reports_db}`.`asignaciones` \
-             SET ACUM_PAGO = 0.00, FECHA_ULTIMO_PAGO = NULL, ESTADO_PAGO = 'SINPAGOS' \
+             SET ACUM_PAGO = 0.00, ESTADO_PAGO = 'SINPAGOS' \
              WHERE PERIODO = ?"
         ))
         .bind(periodo)
@@ -2081,18 +2165,14 @@ impl AsignacionesV2Generator {
 
         let upd_pago_sql = format!(
             "UPDATE `{reports_db}`.`asignaciones` \
-             SET ACUM_PAGO = ?, FECHA_ULTIMO_PAGO = ?, ESTADO_PAGO = ? \
+             SET ACUM_PAGO = ?, ESTADO_PAGO = ? \
              WHERE ID = ? AND PERIODO = ?"
         );
         for (rep_id, total_monto) in &rep_total {
-            let (max_per, max_dt) = rep_max_date
-                .get(rep_id)
-                .map(|(p, d)| (Some(*p), Some(*d)))
-                .unwrap_or((None, None));
+            let max_per = rep_max_date.get(rep_id).map(|(p, _)| *p);
             let estado_pago = format_estado_pago(periodo, max_per)?;
             sqlx::query(&upd_pago_sql)
                 .bind(*total_monto)
-                .bind(max_dt)
                 .bind(&estado_pago)
                 .bind(*rep_id)
                 .bind(periodo)
@@ -2140,6 +2220,82 @@ impl AsignacionesV2Generator {
             .into());
         }
 
-        Ok(())
+        let rep_max_period: HashMap<u64, u32> = rep_max_date
+            .into_iter()
+            .map(|(rep_id, (max_p, _))| (rep_id, max_p))
+            .collect();
+        Ok(rep_max_period)
+    }
+
+    /// Carga el periodo máximo (`YYYYMM < periodo`) de promesas aprobadas incumplidas por `reporte_id`,
+    /// enlazando mediante `promesa_operaciones` o `FIND_IN_SET` sobre `asignaciones_cuentas_apertura`.
+    /// Nunca considera incumplida una promesa con fecha futura (`>= primer día de periodo`).
+    async fn load_breached_promises_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+        replica_schema: &str,
+        reports_db: &str,
+        periodo: u32,
+    ) -> Result<HashMap<u64, u32>> {
+        let cutoff = NaiveDate::from_ymd_opt((periodo / 100) as i32, periodo % 100, 1)
+            .ok_or(ReportError::InvalidPeriod(periodo))?;
+
+        let has_promesas: i64 = sqlx::query(
+            "SELECT COUNT(*) FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'promesas_pago'",
+        )
+        .bind(replica_schema)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{replica_schema}.promesas_pago exists"),
+            source: e,
+        })?
+        .get(0);
+
+        if has_promesas == 0 {
+            return Ok(HashMap::new());
+        }
+
+        let rows = sqlx::query(&format!(
+            "SELECT aca.reporte_id, \
+                    MAX(YEAR(COALESCE(p.fecha_pago, p.fecha_promesa)) * 100 + MONTH(COALESCE(p.fecha_pago, p.fecha_promesa))) AS max_bp \
+             FROM `{reports_db}`.`asignaciones_cuentas_apertura` aca \
+             INNER JOIN `{replica_schema}`.`promesas_pago` p \
+                 ON p.numdoc = aca.numdoc \
+             LEFT JOIN `{replica_schema}`.`promesa_operaciones` po \
+                 ON po.promesa_id = p.id \
+             WHERE aca.periodo = ? \
+               AND LOWER(TRIM(COALESCE(p.workflow_estado, ''))) = 'aprobada' \
+               AND LOWER(TRIM(COALESCE(p.estado, ''))) NOT IN ('cumplida', 'pagada', 'vigente') \
+               AND COALESCE(p.fecha_pago, p.fecha_promesa) < ? \
+               AND ( \
+                   (po.operacion IS NOT NULL AND po.operacion = aca.operacion) \
+                   OR (po.operacion IS NULL AND p.operacion IS NOT NULL AND FIND_IN_SET(aca.operacion, REPLACE(p.operacion, ' ', '')) > 0) \
+               ) \
+             GROUP BY aca.reporte_id"
+        ))
+        .bind(periodo)
+        .bind(cutoff)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{replica_schema}.promesas_pago breached query"),
+            source: e,
+        })?;
+
+        let mut map = HashMap::with_capacity(rows.len());
+        for r in rows {
+            let rid: u64 = r.get("reporte_id");
+            let max_bp: Option<u32> = r
+                .try_get::<Option<i64>, _>("max_bp")
+                .ok()
+                .flatten()
+                .map(|v| v as u32)
+                .or_else(|| r.try_get::<Option<u32>, _>("max_bp").ok().flatten());
+            if let Some(bp) = max_bp {
+                map.insert(rid, bp);
+            }
+        }
+        Ok(map)
     }
 }

@@ -1,4 +1,5 @@
 use crate::error::{DatabaseError, ReportError, Result};
+use crate::reports::asignaciones_v2::{AsignacionesV2Generator, IncrementalMetaGroup, TCanal};
 use crate::reports::incremental::{
     AffectedClientGroup, IncrementalReportResolver, IncrementalReportSummary,
 };
@@ -206,7 +207,139 @@ impl ReportExecutor {
             "sp_refresh_nuevo_gestor_incremental completado"
         );
 
+        // Integración efectiva de recálculo incremental de metas (RUST-PROD-03):
+        // cuando el refresh incremental aplicó cambios reales de NUEVO_GESTOR,
+        // recalcula únicamente los grupos afectados (gestor anterior + gestor nuevo).
+        if apply && summary.actualizados > 0 {
+            Self::recalculate_metas_after_incremental_refresh(
+                pool,
+                reports_db,
+                summary.periodo,
+                active_period_lima,
+                &summary.execution_id,
+            )
+            .await?;
+        }
+
         Ok(summary)
+    }
+
+    /// Recalcula las metas únicamente para los grupos `(T_CANAL, NUEVO_GESTOR, COSECHA)`
+    /// afectados por un `run_id` de `sp_refresh_nuevo_gestor_incremental`, leyendo
+    /// `asignaciones_log_gestores` cuando existen reglas activas en `asignaciones_metas_reglas`.
+    async fn recalculate_metas_after_incremental_refresh(
+        pool: &MySqlPool,
+        reports_db: &str,
+        periodo: u32,
+        active_period_lima: u32,
+        execution_id: &str,
+    ) -> Result<()> {
+        let has_rules_table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'asignaciones_metas_reglas'",
+        )
+        .bind(reports_db)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones_metas_reglas check"),
+            source: e,
+        })?;
+
+        if has_rules_table == 0 {
+            return Ok(());
+        }
+
+        let active_rules: i64 = sqlx::query_scalar(&format!(
+            "SELECT COUNT(*) FROM `{reports_db}`.`asignaciones_metas_reglas` \
+             WHERE PERIODO = ? AND ACTIVO = 1"
+        ))
+        .bind(periodo)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones_metas_reglas count"),
+            source: e,
+        })?;
+
+        if active_rules == 0 {
+            return Ok(());
+        }
+
+        let changed_rows = sqlx::query(&format!(
+            "SELECT l.gestor_anterior, l.gestor_nuevo, \
+                    COALESCE(NULLIF(TRIM(a.T_CANAL), ''), 'KP INVEST') AS t_canal, \
+                    COALESCE(a.COSECHA, '') AS cosecha \
+             FROM `{reports_db}`.`asignaciones_log_gestores` l \
+             INNER JOIN `{reports_db}`.`asignaciones` a \
+                 ON a.ID = l.reporte_id AND a.PERIODO = l.periodo \
+             WHERE l.run_id = ? AND l.periodo = ?"
+        ))
+        .bind(execution_id)
+        .bind(periodo)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones_log_gestores meta recalc"),
+            source: e,
+        })?;
+
+        if changed_rows.is_empty() {
+            return Ok(());
+        }
+
+        let mut meta_groups: Vec<IncrementalMetaGroup> = Vec::with_capacity(changed_rows.len() * 2);
+        for r in changed_rows {
+            let g_prev: Option<String> = r.try_get("gestor_anterior").ok().flatten();
+            let g_new: Option<String> = r.try_get("gestor_nuevo").ok().flatten();
+            let tc_str: String = r.get("t_canal");
+            let cosecha: String = r.get("cosecha");
+            let t_canal = TCanal::parse(&tc_str).unwrap_or(TCanal::KpInvest);
+            let cos_opt = if t_canal == TCanal::Out {
+                Some(cosecha)
+            } else {
+                None
+            };
+
+            if let Some(prev) = g_prev.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                meta_groups.push(IncrementalMetaGroup {
+                    t_canal,
+                    nuevo_gestor: prev.to_string(),
+                    cosecha: cos_opt.clone(),
+                });
+            }
+            if let Some(next) = g_new.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                meta_groups.push(IncrementalMetaGroup {
+                    t_canal,
+                    nuevo_gestor: next.to_string(),
+                    cosecha: cos_opt,
+                });
+            }
+        }
+
+        if meta_groups.is_empty() {
+            return Ok(());
+        }
+
+        let (updated, diagnostics) = AsignacionesV2Generator::recalculate_metas_for_groups(
+            pool,
+            reports_db,
+            periodo,
+            active_period_lima,
+            &meta_groups,
+            false,
+        )
+        .await?;
+
+        tracing::info!(
+            periodo = periodo,
+            execution_id = %execution_id,
+            groups_requested = meta_groups.len(),
+            rows_recalculated = updated,
+            diagnostics_count = diagnostics.len(),
+            "Recálculo incremental de metas aplicado tras refresh de NUEVO_GESTOR"
+        );
+        Ok(())
     }
 
     /// Resuelve cambios desde `crm_sync_cambios` para `run_ids` dados y ejecuta

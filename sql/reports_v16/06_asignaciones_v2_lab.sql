@@ -29,36 +29,35 @@ BEGIN
 END$$
 DELIMITER ;
 
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'CADENA', 'VARCHAR(120) NULL DEFAULT NULL');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'FECHA_COMPRA', 'DATE NULL DEFAULT NULL');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'TITULAR', 'VARCHAR(180) NULL DEFAULT NULL');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'FLG_CLIENTES', 'INT NOT NULL DEFAULT 1');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'TIPO_MONTO', 'VARCHAR(40) NULL DEFAULT NULL');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'ANIO_CASTIGO', 'SMALLINT NULL DEFAULT NULL');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'DPTO', 'VARCHAR(80) NULL DEFAULT NULL');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'ZONA', 'VARCHAR(40) NULL DEFAULT NULL');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'R_KAPITAL', 'VARCHAR(40) NULL DEFAULT NULL');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'EDAD', 'SMALLINT NULL DEFAULT NULL');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'CADENA', 'VARCHAR(150) NULL DEFAULT NULL');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'TITULAR', 'VARCHAR(200) NULL DEFAULT NULL');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'FLG_CLIENTES', 'TINYINT UNSIGNED NULL DEFAULT 1');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'TIPO_MONTO', 'VARCHAR(80) NULL DEFAULT NULL');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'ANIO_CASTIGO', 'SMALLINT UNSIGNED NULL DEFAULT NULL');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'DEPARTAMENTO', 'VARCHAR(80) NULL DEFAULT NULL');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'ZONA', 'VARCHAR(80) NULL DEFAULT NULL');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'R_KAPITAL', 'VARCHAR(50) NULL DEFAULT NULL');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'EDAD', 'TINYINT UNSIGNED NULL DEFAULT NULL');
 CALL `sp_lab_add_col_if_missing`('asignaciones', 'SEXO', 'VARCHAR(20) NULL DEFAULT NULL');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'ESTADO_CIVIL', 'VARCHAR(40) NULL DEFAULT NULL');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'ESTADO_CIVIL', 'VARCHAR(50) NULL DEFAULT NULL');
 CALL `sp_lab_add_col_if_missing`('asignaciones', 'SEGMENTO', 'VARCHAR(100) NULL DEFAULT NULL');
 CALL `sp_lab_add_col_if_missing`('asignaciones', 'SUBSEGMENTO', 'VARCHAR(100) NULL DEFAULT NULL');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'MC', 'VARCHAR(10) NULL DEFAULT NULL');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'SITUACION', 'VARCHAR(120) NULL DEFAULT NULL');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'MEJOR_REACCION', 'VARCHAR(120) NULL DEFAULT NULL');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'ULTIMA_GESTION', 'VARCHAR(120) NULL DEFAULT NULL');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'MEJOR_GESTION_MES', 'VARCHAR(120) NULL DEFAULT NULL');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'MC', 'VARCHAR(100) NULL DEFAULT NULL');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'SITUACION', 'VARCHAR(100) NULL DEFAULT NULL');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'MEJOR_REACCION', 'VARCHAR(150) NULL DEFAULT NULL');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'ULTIMA_GESTION', 'VARCHAR(150) NULL DEFAULT NULL');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'MEJOR_GESTION_OCTUBRE', 'VARCHAR(150) NULL DEFAULT NULL');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'MEJOR_GESTION_NOVIEMBRE', 'VARCHAR(150) NULL DEFAULT NULL');
 CALL `sp_lab_add_col_if_missing`('asignaciones', 'CEL1', 'VARCHAR(30) NULL DEFAULT NULL');
 CALL `sp_lab_add_col_if_missing`('asignaciones', 'CEL2', 'VARCHAR(30) NULL DEFAULT NULL');
 CALL `sp_lab_add_col_if_missing`('asignaciones', 'CEL3', 'VARCHAR(30) NULL DEFAULT NULL');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'ORIGEN', 'VARCHAR(80) NULL DEFAULT NULL');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'CANAL', 'VARCHAR(40) NOT NULL DEFAULT ''INTERNO''');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'T_CANAL', 'VARCHAR(40) NOT NULL DEFAULT ''KP INVEST''');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'META', 'DECIMAL(18,2) NOT NULL DEFAULT 0.00');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'INTERES', 'DECIMAL(18,2) NOT NULL DEFAULT 0.00');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'DEUDA_TOTAL', 'DECIMAL(18,2) NOT NULL DEFAULT 0.00');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'FECHA_ULTIMO_PAGO', 'DATE NULL DEFAULT NULL');
-CALL `sp_lab_add_col_if_missing`('asignaciones', 'ESTADO_PAGO', 'VARCHAR(30) NOT NULL DEFAULT ''SINPAGOS''');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'ORIGEN', 'VARCHAR(100) NULL DEFAULT NULL');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'CANAL', 'VARCHAR(100) NULL DEFAULT ''INTERNO''');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'T_CANAL', 'VARCHAR(100) NULL DEFAULT ''KP INVEST''');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'META', 'DECIMAL(18,2) NULL DEFAULT 0.00');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'INTERES', 'DECIMAL(18,2) NULL DEFAULT 0.00');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'DEUDA_TOTAL', 'DECIMAL(18,2) NULL DEFAULT 0.00');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'ESTADO_PAGO', 'VARCHAR(80) NULL DEFAULT ''SINPAGOS''');
 
 DROP PROCEDURE IF EXISTS `sp_lab_add_col_if_missing`;
 
@@ -252,7 +251,6 @@ CREATE OR REPLACE VIEW `vw_data_operativa_kp` AS
 SELECT
     a.`ID`,
     a.`PERIODO`,
-    a.`FECHA_COMPRA`,
     a.`DOCUMENTO` AS `NRO_DOC_TIT`,
     a.`TITULAR`,
     a.`ENTIDAD`,
@@ -271,7 +269,7 @@ SELECT
     COALESCE(NULLIF(TRIM(a.`MC`), ''), cat.`MC`, 'SG') AS `MC`,
     COALESCE(NULLIF(TRIM(a.`MEJOR_REACCION`), ''), 'SIN GESTION') AS `MEJOR_REACCION`,
     COALESCE(NULLIF(TRIM(a.`ULTIMA_GESTION`), ''), 'SIN GESTION') AS `ULTIMA_GESTION`,
-    COALESCE(NULLIF(TRIM(a.`MEJOR_GESTION_MES`), ''), 'SIN GESTION') AS `MEJOR_GESTION_MES`,
+    COALESCE(NULLIF(TRIM(a.`MEJOR_GESTION_NOVIEMBRE`), ''), 'SIN GESTION') AS `MEJOR GESTION NOVIEMBRE`,
     a.`CEL1`,
     a.`CEL2`,
     a.`CEL3`,
@@ -281,4 +279,5 @@ FROM `asignaciones` a
 LEFT JOIN `asignaciones_catalogo_mc` cat
     ON cat.`SITUACION` = a.`SITUACION`
    AND cat.`ACTIVO` = 1
-WHERE a.`T_CANAL` = 'KP INVEST';
+WHERE a.`T_CANAL` = 'KP INVEST'
+  AND UPPER(TRIM(COALESCE(a.`NUEVO_GESTOR`, ''))) NOT IN ('FALLECIDO', 'FALLECIDOS', 'ARMANDO CAMONES');
