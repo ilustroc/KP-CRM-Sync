@@ -2479,9 +2479,9 @@ impl AsignacionesV2Generator {
              WHERE a.PERIODO = ? \
              ON DUPLICATE KEY UPDATE \
                PERIODO_GESTION = VALUES(PERIODO_GESTION), \
-               MEJOR_REACCION = COALESCE(VALUES(MEJOR_REACCION), MEJOR_REACCION), \
-               ULTIMA_GESTION = COALESCE(VALUES(ULTIMA_GESTION), ULTIMA_GESTION), \
-               MEJOR_GESTION_MES_ANT = COALESCE(MEJOR_GESTION_MES_ANT, VALUES(MEJOR_GESTION_MES_ANT))"
+               MEJOR_REACCION = COALESCE(VALUES(MEJOR_REACCION), `{reports_db}`.`asignaciones_gestiones_mensuales`.MEJOR_REACCION), \
+               ULTIMA_GESTION = COALESCE(VALUES(ULTIMA_GESTION), `{reports_db}`.`asignaciones_gestiones_mensuales`.ULTIMA_GESTION), \
+               MEJOR_GESTION_MES_ANT = COALESCE(`{reports_db}`.`asignaciones_gestiones_mensuales`.MEJOR_GESTION_MES_ANT, VALUES(MEJOR_GESTION_MES_ANT))"
         ))
         .bind(prev_period)
         .bind(periodo)
