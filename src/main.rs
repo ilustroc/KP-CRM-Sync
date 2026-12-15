@@ -651,5 +651,37 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
             );
             Ok(())
         }
+        Commands::BackfillHistoricalPq(args) => {
+            if args.dry_run && args.apply {
+                return Err(SyncAppError::Config(error::ConfigError::InvalidValue {
+                    key: "backfill-historical-pq".into(),
+                    message: "--dry-run y --apply son mutuamente excluyentes".into(),
+                }));
+            }
+            config.validate_reports_command(args.apply)?;
+            let is_dry_run = !args.apply;
+            let target_pool = DbPools::init_target_only(config).await?;
+            let summary =
+                reports::AsignacionesV2Generator::backfill_historical_powerquery_metadata(
+                    &target_pool,
+                    &config.target_schema,
+                    &config.reports_db,
+                    args.periodo,
+                    is_dry_run,
+                )
+                .await?;
+            println!(
+                "=== BACKFILL HISTÓRICO POWER QUERY ({}) ===\n  Periodo: {}\n  Registros históricos (solo lectura): {}\n  Pagos desde asignaciones_pagos_historicos: {}\n  Pagos recuperados desde fotografía física: {}\n  Suma columnas visibles PQ: {}\n  Suma ACUM_PAGO histórico: {}\n  Conciliado: {}\n",
+                if summary.dry_run { "SIMULACIÓN" } else { "APPLY" },
+                summary.periodo,
+                summary.registros,
+                summary.pagos_desde_historicos,
+                summary.pagos_desde_fotografia_fisica,
+                summary.suma_visibles,
+                summary.suma_acum_pago_historico,
+                summary.conciliado
+            );
+            Ok(())
+        }
     }
 }

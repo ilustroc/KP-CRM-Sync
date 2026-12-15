@@ -54,6 +54,24 @@ pub enum Commands {
 
     /// Ejecuta el generador mensual independiente de Asignaciones V2 (pagos históricos, metas y clasificaciones)
     AsignacionesV2(AsignacionesV2Args),
+
+    /// Genera metadatos y estructuras auxiliares de Power Query para un periodo histórico SIN modificar `asignaciones`
+    BackfillHistoricalPq(BackfillHistoricalPqArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct BackfillHistoricalPqArgs {
+    /// Periodo histórico YYYYMM a procesar (p. ej. 202611)
+    #[arg(long)]
+    pub periodo: u32,
+
+    /// Ejecuta en modo simulación (rollback transaccional)
+    #[arg(long, default_value_t = false)]
+    pub dry_run: bool,
+
+    /// Persiste metadatos y tablas auxiliares de Power Query (nunca modifica `asignaciones`)
+    #[arg(long, default_value_t = false)]
+    pub apply: bool,
 }
 
 #[derive(Args, Debug, Clone)]

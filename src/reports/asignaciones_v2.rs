@@ -210,6 +210,88 @@ pub struct IncrementalMetaGroup {
     pub cosecha: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoricalPqBackfillSummary {
+    pub periodo: u32,
+    pub dry_run: bool,
+    pub registros: u64,
+    pub pagos_desde_historicos: u64,
+    pub pagos_desde_fotografia_fisica: u64,
+    pub suma_visibles: Decimal,
+    pub suma_acum_pago_historico: Decimal,
+    pub conciliado: bool,
+}
+
+/// Jerarquía productiva de tipificaciones de gestión (menor puntuación = mejor gestión).
+/// Respeta la precedencia comercial `CD+` > `CD-` > `CI` > `NC` > `SG`.
+pub fn tipificacion_priority_rank(tip: &str) -> u16 {
+    let norm = normalize_tipificacion(tip);
+    match norm.as_str() {
+        "YA_PAGO" => 10,
+        "SEGUIMIENTO_CONVENIO_VIGENTE" => 15,
+        "ABONOS_LIBRES" => 20,
+        "CLIENTE_PAGO_PARCIALMENTE_DEUDA" => 25,
+        "PROPUESTA_DE_PAGO" => 30,
+        "NEGOCIACION" => 35,
+        "RECORDATORIO_DE_PROMESAS" => 40,
+        "CITA_TELEFONICA" => 45,
+        "CITA" => 46,
+        "RECIBIDO_POR_TITULAR" => 50,
+        "DIFICULTAD_DE_PAGO" => 60,
+        "CLIENTE_INSOLVENTE" => 62,
+        "CLIENTE_LOCALIZADO_SIN_INTERES" => 64,
+        "CLIENTE_RENUENTE" => 66,
+        "DESACUERDO" => 68,
+        "CLIENTE_CORTA_LA_LLAMADA" => 69,
+        "MENSAJE_CON_CONYUGE" => 70,
+        "MENSAJE_CON_FAMILIAR" => 72,
+        "RECIBIDO_POR_FAMILIAR" => 74,
+        "MENSAJE_CON_TERCERO" => 76,
+        "FALLECIDO" => 78,
+        "TELEFONO_EQUIVOCADO" => 79,
+        "BAJO_PUERTA" => 80,
+        "CLIENTE_SE_MUDO" => 81,
+        "NO_VIVE_EN_DIRECCION" => 82,
+        "CORTAN_LLAMADA" => 83,
+        "CASILLA_DE_VOZ" => 84,
+        "DIRECCION_INCOMPLETA" => 85,
+        "NO_CONTESTA" => 86,
+        "ZONA_PELIGROSA" => 87,
+        "FS_NO_EXISTE" => 88,
+        "DIRECCION_NO_EXISTE" => 89,
+        "" | "SIN_GESTION" => 999,
+        _ => 500,
+    }
+}
+
+/// Parsea el nombre de una columna física histórica de pagos en `asignaciones`
+/// (p. ej. `ACUM_2019` -> `201912`, `PAG_ENE26` -> `202601`, `PAG_SET26` -> `202609`).
+pub fn parse_physical_payment_column(col: &str) -> Option<u32> {
+    let up = col.trim().to_ascii_uppercase();
+    if let Some(rest) = up.strip_prefix("ACUM_") {
+        if rest.len() == 4 && rest.chars().all(|c| c.is_ascii_digit()) {
+            let y: u32 = rest.parse().ok()?;
+            if (2019..=2099).contains(&y) {
+                return Some(y * 100 + 12);
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = up.strip_prefix("PAG_") {
+        if rest.len() == 5 {
+            let abbr = &rest[..3];
+            let yy_str = &rest[3..5];
+            let yy: u32 = yy_str.parse().ok()?;
+            let month = MONTH_ABBR_ES
+                .iter()
+                .position(|m| *m == abbr)
+                .map(|idx| (idx + 1) as u32)?;
+            return Some((2000 + yy) * 100 + month);
+        }
+    }
+    None
+}
+
 /// Normaliza cadenas de gestores y tipificaciones (mayúsculas, sin tildes, espacios colapsados).
 pub fn normalize_label(raw: &str) -> String {
     raw.trim()
@@ -1489,7 +1571,7 @@ impl AsignacionesV2Generator {
         if existing_count == 0 {
             Self::enrich_opening_commercial_fields_tx(&mut tx, reports_db, periodo).await?;
         }
-        Self::sync_monthly_gestiones_tx(&mut tx, reports_db, periodo).await?;
+        Self::sync_monthly_gestiones_tx(&mut tx, reports_db, periodo, false).await?;
 
         // 7b. Preservar `asignaciones_cuentas_apertura` existente para periodos ya publicados;
         //    poblar solo si el periodo aún no tiene mapa de apertura (PK real: `periodo, cuenta_id`).
@@ -2440,12 +2522,15 @@ impl AsignacionesV2Generator {
     }
 
     /// Sincroniza la fuente mensual normalizada `asignaciones_gestiones_mensuales` para `periodo`
-    /// con `PERIODO_GESTION = mes_anterior`. Nunca reutiliza `MEJOR_GESTION_NOVIEMBRE` para
-    /// periodos distintos de `202612`.
+    /// con `PERIODO_GESTION = mes_anterior`, integrando la fuente productiva real de
+    /// `kpinvest_konnexia` (`gestiones` con jerarquía comercial productiva y/o
+    /// `rpt_gestiones_telefonos`), y usando únicamente columnas históricas físicas (`202610`/`202611`)
+    /// cuando no exista información en `kpinvest_konnexia`.
     async fn sync_monthly_gestiones_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
         reports_db: &str,
         periodo: u32,
+        read_only_asignaciones: bool,
     ) -> Result<()> {
         let has_gm: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM information_schema.TABLES \
@@ -2491,6 +2576,191 @@ impl AsignacionesV2Generator {
             target: format!("{reports_db}.asignaciones_gestiones_mensuales upsert"),
             source: e,
         })?;
+
+        let konnexia_db = std::env::var("KP_SYNC_KONNEXIA_DB")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "kpinvest_konnexia".to_string());
+
+        let has_konnexia_gestiones: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'gestiones'",
+        )
+        .bind(&konnexia_db)
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap_or(0);
+
+        if has_konnexia_gestiones > 0 {
+            let period_start = NaiveDate::from_ymd_opt((periodo / 100) as i32, periodo % 100, 1)
+                .ok_or(ReportError::InvalidPeriod(periodo))?;
+            let prev_start =
+                NaiveDate::from_ymd_opt((prev_period / 100) as i32, prev_period % 100, 1)
+                    .ok_or(ReportError::InvalidPeriod(prev_period))?;
+
+            let g_rows = sqlx::query(&format!(
+                "SELECT a.ID AS reporte_id, g.id AS gestion_id, \
+                        TRIM(g.tipificacion) AS tipificacion, g.fecha_gestion \
+                 FROM `{reports_db}`.`asignaciones` a \
+                 INNER JOIN `{konnexia_db}`.`gestiones` g \
+                     ON g.documento COLLATE utf8mb4_unicode_ci = a.DOCUMENTO COLLATE utf8mb4_unicode_ci \
+                 WHERE a.PERIODO = ? \
+                   AND g.fecha_gestion < ? \
+                   AND g.tipificacion IS NOT NULL AND TRIM(g.tipificacion) <> ''"
+            ))
+            .bind(periodo)
+            .bind(period_start)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: format!("{konnexia_db}.gestiones monthly read"),
+                source: e,
+            })?;
+
+            struct GestionAgg {
+                best_hist: Option<(u16, chrono::NaiveDateTime, u64, String)>,
+                last_hist: Option<(chrono::NaiveDateTime, u64, String)>,
+                best_prev_month: Option<(u16, chrono::NaiveDateTime, u64, String)>,
+            }
+            let mut by_rep: HashMap<u64, GestionAgg> = HashMap::new();
+            let prev_start_dt = prev_start.and_hms_opt(0, 0, 0).unwrap();
+
+            for r in g_rows {
+                let rid: u64 = r.get("reporte_id");
+                let gid: u64 = r.get("gestion_id");
+                let tip: String = r.get("tipificacion");
+                let dt: chrono::NaiveDateTime = r.get("fecha_gestion");
+                let rank = tipificacion_priority_rank(&tip);
+
+                let agg = by_rep.entry(rid).or_insert(GestionAgg {
+                    best_hist: None,
+                    last_hist: None,
+                    best_prev_month: None,
+                });
+
+                let better = |cur: &Option<(u16, chrono::NaiveDateTime, u64, String)>| -> bool {
+                    match cur {
+                        None => true,
+                        Some((cr, cdt, cgid, _)) => {
+                            rank < *cr
+                                || (rank == *cr && (dt > *cdt || (dt == *cdt && gid > *cgid)))
+                        }
+                    }
+                };
+
+                if better(&agg.best_hist) {
+                    agg.best_hist = Some((rank, dt, gid, tip.clone()));
+                }
+                let newer = match &agg.last_hist {
+                    None => true,
+                    Some((cdt, cgid, _)) => dt > *cdt || (dt == *cdt && gid > *cgid),
+                };
+                if newer {
+                    agg.last_hist = Some((dt, gid, tip.clone()));
+                }
+                if dt >= prev_start_dt && better(&agg.best_prev_month) {
+                    agg.best_prev_month = Some((rank, dt, gid, tip));
+                }
+            }
+
+            for (rid, agg) in by_rep {
+                let best_h = agg.best_hist.map(|(_, _, _, t)| t);
+                let last_h = agg.last_hist.map(|(_, _, t)| t);
+                let best_m = agg.best_prev_month.map(|(_, _, _, t)| t);
+                sqlx::query(&format!(
+                    "UPDATE `{reports_db}`.`asignaciones_gestiones_mensuales` \
+                     SET MEJOR_REACCION = COALESCE(?, MEJOR_REACCION), \
+                         ULTIMA_GESTION = COALESCE(?, ULTIMA_GESTION), \
+                         MEJOR_GESTION_MES_ANT = COALESCE(?, MEJOR_GESTION_MES_ANT) \
+                     WHERE PERIODO = ? AND REPORTE_ID = ?"
+                ))
+                .bind(&best_h)
+                .bind(&last_h)
+                .bind(&best_m)
+                .bind(periodo)
+                .bind(rid)
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!(
+                        "{reports_db}.asignaciones_gestiones_mensuales update konnexia"
+                    ),
+                    source: e,
+                })?;
+
+                if !read_only_asignaciones {
+                    sqlx::query(&format!(
+                        "UPDATE `{reports_db}`.`asignaciones` \
+                         SET MEJOR_REACCION = COALESCE(?, MEJOR_REACCION), \
+                             ULTIMA_GESTION = COALESCE(?, ULTIMA_GESTION) \
+                         WHERE PERIODO = ? AND ID = ?"
+                    ))
+                    .bind(&best_h)
+                    .bind(&last_h)
+                    .bind(periodo)
+                    .bind(rid)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(|e| DatabaseError::QueryFailed {
+                        target: format!("{reports_db}.asignaciones sync konnexia gestiones"),
+                        source: e,
+                    })?;
+                }
+            }
+        }
+
+        let has_rpt_gt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'rpt_gestiones_telefonos'",
+        )
+        .bind(&konnexia_db)
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap_or(0);
+
+        if has_rpt_gt > 0 {
+            sqlx::query(&format!(
+                "UPDATE `{reports_db}`.`asignaciones_gestiones_mensuales` gm \
+                 INNER JOIN `{reports_db}`.`asignaciones` a \
+                     ON a.PERIODO = gm.PERIODO AND a.ID = gm.REPORTE_ID \
+                 INNER JOIN `{konnexia_db}`.`rpt_gestiones_telefonos` r \
+                     ON r.Documento COLLATE utf8mb4_unicode_ci = a.DOCUMENTO COLLATE utf8mb4_unicode_ci \
+                 SET gm.MEJOR_REACCION = COALESCE(gm.MEJOR_REACCION, NULLIF(TRIM(r.Mejor_Resultado_12_Meses), '')), \
+                     gm.ULTIMA_GESTION = COALESCE(gm.ULTIMA_GESTION, NULLIF(TRIM(r.Resultado_Mensual), '')), \
+                     gm.MEJOR_GESTION_MES_ANT = COALESCE(gm.MEJOR_GESTION_MES_ANT, NULLIF(TRIM(r.Resultado_Mensual), '')) \
+                 WHERE gm.PERIODO = ?"
+            ))
+            .bind(periodo)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: format!("{reports_db}.asignaciones_gestiones_mensuales update rpt_gt"),
+                source: e,
+            })?;
+
+            if !read_only_asignaciones {
+                sqlx::query(&format!(
+                    "UPDATE `{reports_db}`.`asignaciones` a \
+                     INNER JOIN `{konnexia_db}`.`rpt_gestiones_telefonos` r \
+                         ON r.Documento COLLATE utf8mb4_unicode_ci = a.DOCUMENTO COLLATE utf8mb4_unicode_ci \
+                     SET a.CEL1 = COALESCE(NULLIF(TRIM(a.CEL1), ''), NULLIF(TRIM(r.Telefono1), '')), \
+                         a.CEL2 = COALESCE(NULLIF(TRIM(a.CEL2), ''), NULLIF(TRIM(r.Telefono2), '')), \
+                         a.CEL3 = COALESCE(NULLIF(TRIM(a.CEL3), ''), NULLIF(TRIM(r.Telefono3), '')), \
+                         a.MEJOR_REACCION = COALESCE(NULLIF(TRIM(a.MEJOR_REACCION), ''), NULLIF(TRIM(r.Mejor_Resultado_12_Meses), '')), \
+                         a.ULTIMA_GESTION = COALESCE(NULLIF(TRIM(a.ULTIMA_GESTION), ''), NULLIF(TRIM(r.Resultado_Mensual), '')) \
+                     WHERE a.PERIODO = ?"
+                ))
+                .bind(periodo)
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("{reports_db}.asignaciones enrich konnexia telefonos"),
+                    source: e,
+                })?;
+            }
+        }
+
         Ok(())
     }
 
@@ -3009,12 +3279,18 @@ impl AsignacionesV2Generator {
 
     /// Genera metadatos y estructuras auxiliares de Power Query para un periodo histórico
     /// publicado (p. ej. noviembre 2026 = `202611`) **SIN modificar ningún registro de `asignaciones`**.
+    ///
+    /// Si `asignaciones_pagos_historicos` aún no contiene información normalizada para ese periodo,
+    /// recupera los acumulados directamente desde las columnas físicas originales de la fotografía
+    /// (`ACUM_2019..ACUM_2025`, `PAG_ENE26..PAG_OCT26`, filtrando estrictamente `< historical_periodo`)
+    /// sin modificar `asignaciones` ni inventar pagos, y verifica que `SUM(visibles) == ACUM_PAGO`.
     pub async fn backfill_historical_powerquery_metadata(
         target_pool: &MySqlPool,
         replica_schema: &str,
         reports_db: &str,
         historical_periodo: u32,
-    ) -> Result<u64> {
+        is_dry_run: bool,
+    ) -> Result<HistoricalPqBackfillSummary> {
         if !PeriodManager::is_valid_yyyymm(historical_periodo) {
             return Err(ReportError::InvalidPeriod(historical_periodo).into());
         }
@@ -3040,7 +3316,16 @@ impl AsignacionesV2Generator {
 
         if count_hist == 0 {
             tx.rollback().await.ok();
-            return Ok(0);
+            return Ok(HistoricalPqBackfillSummary {
+                periodo: historical_periodo,
+                dry_run: is_dry_run,
+                registros: 0,
+                pagos_desde_historicos: 0,
+                pagos_desde_fotografia_fisica: 0,
+                suma_visibles: Decimal::ZERO,
+                suma_acum_pago_historico: Decimal::ZERO,
+                conciliado: true,
+            });
         }
 
         Self::sync_powerquery_cosechas_and_metadata_tx(
@@ -3051,7 +3336,7 @@ impl AsignacionesV2Generator {
         )
         .await?;
 
-        Self::sync_monthly_gestiones_tx(&mut tx, reports_db, historical_periodo).await?;
+        Self::sync_monthly_gestiones_tx(&mut tx, reports_db, historical_periodo, true).await?;
 
         let hist_rows = sqlx::query(&format!(
             "SELECT REPORTE_ID, PERIODO_PAGO, MONTO \
@@ -3067,15 +3352,87 @@ impl AsignacionesV2Generator {
         })?;
 
         let mut agg_hist: BTreeMap<(u64, u32), Decimal> = BTreeMap::new();
-        for r in hist_rows {
-            let rid: u64 = r.get("REPORTE_ID");
-            let pp: u32 = r
-                .try_get::<i32, _>("PERIODO_PAGO")
-                .map(|v| v as u32)
-                .or_else(|_| r.try_get::<u32, _>("PERIODO_PAGO"))
-                .unwrap_or(0);
-            let m: Decimal = r.get("MONTO");
-            *agg_hist.entry((rid, pp)).or_insert(Decimal::ZERO) += m;
+        let mut pagos_desde_historicos: u64 = 0;
+        let mut pagos_desde_fotografia_fisica: u64 = 0;
+
+        if !hist_rows.is_empty() {
+            for r in hist_rows {
+                let rid: u64 = r.get("REPORTE_ID");
+                let pp: u32 = r
+                    .try_get::<i32, _>("PERIODO_PAGO")
+                    .map(|v| v as u32)
+                    .or_else(|_| r.try_get::<u32, _>("PERIODO_PAGO"))
+                    .unwrap_or(0);
+                let m: Decimal = r.get("MONTO");
+                if pp < historical_periodo {
+                    *agg_hist.entry((rid, pp)).or_insert(Decimal::ZERO) += m;
+                    pagos_desde_historicos += 1;
+                }
+            }
+        } else {
+            let all_cols: Vec<String> = sqlx::query_scalar(
+                "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
+                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'asignaciones'",
+            )
+            .bind(reports_db)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: format!("{reports_db}.asignaciones columns inspect"),
+                source: e,
+            })?;
+
+            let phys_cols: Vec<(String, u32)> = all_cols
+                .into_iter()
+                .filter_map(|c| {
+                    let pp = parse_physical_payment_column(&c)?;
+                    if pp < historical_periodo {
+                        Some((c, pp))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            if !phys_cols.is_empty() {
+                let col_select = phys_cols
+                    .iter()
+                    .map(|(c, _)| format!("COALESCE(`{c}`, 0.00) AS `{c}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut last_id: u64 = 0;
+                loop {
+                    let batch = sqlx::query(&format!(
+                        "SELECT ID, {col_select} \
+                         FROM `{reports_db}`.`asignaciones` \
+                         WHERE PERIODO = ? AND ID > ? \
+                         ORDER BY ID ASC LIMIT 5000"
+                    ))
+                    .bind(historical_periodo)
+                    .bind(last_id)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(|e| DatabaseError::QueryFailed {
+                        target: format!("{reports_db}.asignaciones historical physical read"),
+                        source: e,
+                    })?;
+
+                    if batch.is_empty() {
+                        break;
+                    }
+                    last_id = batch.last().unwrap().get("ID");
+                    for r in batch {
+                        let rid: u64 = r.get("ID");
+                        for (c_name, pp) in &phys_cols {
+                            let val: Decimal = r.try_get(c_name.as_str()).unwrap_or(Decimal::ZERO);
+                            if !val.is_zero() {
+                                *agg_hist.entry((rid, *pp)).or_insert(Decimal::ZERO) += val;
+                                pagos_desde_fotografia_fisica += 1;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         Self::sync_powerquery_payment_summary_tx(
@@ -3086,14 +3443,58 @@ impl AsignacionesV2Generator {
         )
         .await?;
 
-        tx.commit()
-            .await
-            .map_err(|e| DatabaseError::TransactionError {
-                target: format!("{reports_db} historical pq backfill commit"),
-                source: e,
-            })?;
+        let suma_visibles: Decimal = sqlx::query_scalar(&format!(
+            "SELECT COALESCE(SUM(ACUM_ANIOS_COMPLETOS + ACUM_PARCIAL_VENTANA + PAG_M6 + PAG_M5 + PAG_M4 + PAG_M3 + PAG_M2 + PAG_M1), 0.00) \
+             FROM `{reports_db}`.`asignaciones_pagos_resumen_pq` WHERE PERIODO = ?"
+        ))
+        .bind(historical_periodo)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones_pagos_resumen_pq hist sum"),
+            source: e,
+        })?;
 
-        Ok(count_hist as u64)
+        let suma_acum_pago_historico: Decimal = sqlx::query_scalar(&format!(
+            "SELECT COALESCE(SUM(ACUM_PAGO), 0.00) \
+             FROM `{reports_db}`.`asignaciones` WHERE PERIODO = ?"
+        ))
+        .bind(historical_periodo)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones hist acum_pago sum"),
+            source: e,
+        })?;
+
+        let conciliado = suma_visibles == suma_acum_pago_historico;
+
+        if is_dry_run {
+            tx.rollback()
+                .await
+                .map_err(|e| DatabaseError::TransactionError {
+                    target: format!("{reports_db} historical pq backfill dry_run rollback"),
+                    source: e,
+                })?;
+        } else {
+            tx.commit()
+                .await
+                .map_err(|e| DatabaseError::TransactionError {
+                    target: format!("{reports_db} historical pq backfill commit"),
+                    source: e,
+                })?;
+        }
+
+        Ok(HistoricalPqBackfillSummary {
+            periodo: historical_periodo,
+            dry_run: is_dry_run,
+            registros: count_hist as u64,
+            pagos_desde_historicos,
+            pagos_desde_fotografia_fisica,
+            suma_visibles,
+            suma_acum_pago_historico,
+            conciliado,
+        })
     }
 
     /// Carga el periodo máximo (`YYYYMM < periodo`) de promesas aprobadas incumplidas por `reporte_id`,
