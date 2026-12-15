@@ -651,32 +651,5 @@ async fn run_app(cli: Cli, config: &mut AppConfig) -> Result<()> {
             );
             Ok(())
         }
-        Commands::ExportAsignacion(args) => {
-            let periodo = args
-                .periodo
-                .unwrap_or_else(reports::PeriodManager::current_period_lima);
-            let target_pool = DbPools::init_target_only(config).await?;
-            let out_path = args.output.as_deref().map(std::path::Path::new);
-            let summary = reports::AsignacionesExcelExporter::export_period(
-                &target_pool,
-                &config.target_schema,
-                &config.reports_db,
-                periodo,
-                out_path,
-            )
-            .await?;
-            println!(
-                "=== EXPORTADOR EXCEL ASIGNACIONES V2 ===\n  Periodo: {}\n  Archivo: {}\n  Filas exportadas: {}\n  Columnas: {}\n  Capital total: {}\n  Meta total: {}\n  Pagos acumulados: {}\n  Duración: {} ms\n",
-                summary.periodo,
-                summary.output_path,
-                summary.total_rows,
-                summary.total_columns,
-                summary.total_capital,
-                summary.total_meta,
-                summary.total_acum_pago,
-                summary.elapsed_ms
-            );
-            Ok(())
-        }
     }
 }

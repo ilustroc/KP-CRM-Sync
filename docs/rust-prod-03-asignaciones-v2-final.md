@@ -14,7 +14,7 @@
 | `ESTADO_PAGO` | Usaba `CON PAGO HISTORICO` / `CON PAGO EN PERIODO` / `SIN PAGOS` | Nomenclatura comercial oficial: `SINPAGOS`, `2019..2025`, `ENE26..NOV26` (con `SET` para setiembre) |
 | `SITUACION` y `MC` | Dejaba `SITUACION` vacía y catálogo incompleto | Vacío/NULL -> `SITUACION = 'SIN GESTION'`, `MC = 'SG'`; matriz completa de 5 categorías distinguiendo `CLIENTE_CORTA_LA_LLAMADA` (`CD-`) de `CORTAN_LLAMADA` (`NC`); tipificaciones desconocidas registradas en `asignaciones_tipificaciones_desconocidas` |
 | Vistas productivas | Reemplazaba las 3 vistas con versiones simplificadas sin `kp_gold`/`kpinvest_konnexia` | Vistas productivas reales adaptadas fielmente desde `SHOW CREATE VIEW` en `sql/migrations/03_rust_prod_03_views_prod.sql` (periodo dinámico `America/Lima`, `SITUACION` real sin `NULL` constante en `vw_data_operativa_kp`, preservando todos los campos, alias y consumidores de `kp_gold` y `kpinvest_konnexia`) |
-| Exportador Excel | No existía exportador `.xlsx` real | Exportador streaming de memoria constante (`rust_xlsxwriter 0.106`, `add_worksheet_with_constant_memory`) con resolución dinámica de `FECHA_COMPRA` desde `clientes_cuentas`, `DEPARTAMENTO` y `MEJOR_GESTION_<MES_ANTERIOR>`. Benchmark medido 238,712 × 51: **4,952 KB (~4.84 MB) `VmHWM`**, **9.03 s**, archivo 37.0 MB |
+| Consumo analítico | Exportación local de archivos `.xlsx` | Retirado en RUST-PROD-05: consumo directo desde MySQL mediante `vw_asignaciones_powerquery` + `vw_asignaciones_powerquery_metadata` (`docs/rust-prod-05-powerquery.md`) |
 
 ---
 
@@ -58,12 +58,12 @@ mysql --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf kp_control -e "UPDA
 /opt/kp-crm-sync-rust/kp-crm-sync backfill-users-email --dry-run
 /opt/kp-crm-sync-rust/kp-crm-sync backfill-users-email --apply --batch-size 500
 
-# 2. RUST-PROD-03 Asignaciones V2 (aditivo, INSERT IGNORE sin sobrescribir metas modificadas)
+# 2. RUST-PROD-03/05 Asignaciones V2 y Power Query (aditivo, INSERT IGNORE sin sobrescribir metas modificadas)
 mysql --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf kp_reportes < sql/migrations/02_asignaciones_v2_schema_and_views.sql
+mysql --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf kp_reportes < sql/migrations/04_powerquery_views_and_readonly_user.sql
 # 3. Vistas productivas adaptadas desde SHOW CREATE VIEW real (periodo dinámico America/Lima + SITUACION real)
 mysql --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf kp_reportes < sql/migrations/03_rust_prod_03_views_prod.sql
 /opt/kp-crm-sync-rust/kp-crm-sync asignaciones-v2 --dry-run --periodo 202612
-/opt/kp-crm-sync-rust/kp-crm-sync export-asignacion --periodo 202612 --output "/tmp/ASIGNACION DICIEMBRE 2026.xlsx"
 
 sudo systemctl start kp-crm-sync-rust.timer
 ```
@@ -78,7 +78,7 @@ sudo systemctl start kp-crm-sync-rust.timer
 4. **Taxonomía real `CANAL` / `T_CANAL`**: `JUDICIAL` (`Alfredo Takach`, `Susana Alvarado`) -> `CANAL='INTERNO', T_CANAL='JUDICIAL', META=0.00`; `OUT` (`ESCALL`, `BKC`, `JyC`) -> `CANAL='EXTERNO', T_CANAL='OUT'`; asesores internos -> `CANAL='INTERNO', T_CANAL='KP INVEST'`.
 5. **Recálculo incremental de metas integrado**: `ReportExecutor::refresh_nuevo_gestor_incremental_with_active_period` invoca automáticamente `AsignacionesV2Generator::recalculate_metas_for_groups` para los grupos anterior y nuevo registrados en `asignaciones_log_gestores` tras aplicar cambios (`apply && actualizados > 0`).
 6. **Protección de metas y nómina oficial**: `sql/migrations/02_asignaciones_v2_schema_and_views.sql` usa `INSERT IGNORE` (nunca sobrescribe metas comerciales modificadas) y precarga los 10 asesores internos elegibles confirmados (`Akemy Flores`, `Cecilia Castañeda`, `David Reyes`, `Laura Salazar`, `Lupe Basurto`, `Manuel Moron`, `Maria Luisa Mora`, `Silvia Saravia`, `Vanessa Ruiz`, `Yuliana Pisfil`) + 3 empresas `OUT` (`ESCALL`, `BKC`, `JyC`).
-7. **Benchmark real de exportador Excel (238,712 filas × 51 columnas)**: `rust_xlsxwriter 0.106` con `add_worksheet_with_constant_memory()` verificado en Linux x86_64 `--release` con **4,952 KB (~4.84 MB) de peak RSS (`VmHWM`)**, **9,026 ms** y archivo `.xlsx` válido de **38,791,628 bytes**.
+7. **Consumo Power Query (RUST-PROD-05)**: el exportador `.xlsx` fue retirado en favor de `vw_asignaciones_powerquery` + `vw_asignaciones_powerquery_metadata` (`sql/migrations/04_powerquery_views_and_readonly_user.sql`), verificado con 238,712 filas × 51 columnas en **1.16 s** (`EXPLAIN ANALYZE`, `eq_ref`, cero filesort/temp tables).
 
 ### Reversión
 ```bash
@@ -98,4 +98,4 @@ sudo systemctl start kp-crm-sync-rust.timer
 4. **Taxonomía real `CANAL` / `T_CANAL`**: `JUDICIAL` (`Alfredo Takach`, `Susana Alvarado`) -> `CANAL='INTERNO', T_CANAL='JUDICIAL', META=0.00`; `OUT` (`ESCALL`, `BKC`, `JyC`) -> `CANAL='EXTERNO', T_CANAL='OUT'`; asesores internos -> `CANAL='INTERNO', T_CANAL='KP INVEST'`.
 5. **Recálculo incremental de metas integrado**: `ReportExecutor::refresh_nuevo_gestor_incremental_with_active_period` invoca automáticamente `AsignacionesV2Generator::recalculate_metas_for_groups` para los grupos anterior y nuevo registrados en `asignaciones_log_gestores` tras aplicar cambios (`apply && actualizados > 0`).
 6. **Protección de metas y nómina oficial**: `sql/migrations/02_asignaciones_v2_schema_and_views.sql` usa `INSERT IGNORE` (nunca sobrescribe metas comerciales modificadas) y precarga los 10 asesores internos elegibles confirmados (`Akemy Flores`, `Cecilia Castañeda`, `David Reyes`, `Laura Salazar`, `Lupe Basurto`, `Manuel Moron`, `Maria Luisa Mora`, `Silvia Saravia`, `Vanessa Ruiz`, `Yuliana Pisfil`) + 3 empresas `OUT` (`ESCALL`, `BKC`, `JyC`).
-7. **Benchmark real de exportador Excel (238,712 filas × 51 columnas)**: `rust_xlsxwriter 0.106` con `add_worksheet_with_constant_memory()` verificado en Linux x86_64 `--release` con **4,952 KB (~4.84 MB) de peak RSS (`VmHWM`)**, **9,026 ms** y archivo `.xlsx` válido de **38,791,628 bytes**.
+7. **Consumo Power Query (RUST-PROD-05)**: el exportador `.xlsx` fue retirado en favor de `vw_asignaciones_powerquery` + `vw_asignaciones_powerquery_metadata` (`sql/migrations/04_powerquery_views_and_readonly_user.sql`), verificado con 238,712 filas × 51 columnas en **1.16 s** (`EXPLAIN ANALYZE`, `eq_ref`, cero filesort/temp tables).

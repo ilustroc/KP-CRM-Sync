@@ -863,12 +863,12 @@ fn rust16_transient_snapshot_error_classification() {
 }
 
 #[test]
-fn asignaciones_v2_rust_prod_03_metas_payments_mc_and_excel_headers() {
+fn asignaciones_v2_rust_prod_05_metas_payments_mc_and_powerquery_headers() {
     use kp_crm_sync::reports::{
-        build_excel_headers, build_payment_columns_layout, distribute_group_meta,
-        excel_filename_for_period, format_estado_pago, is_excluded_operational_gestor,
-        is_zero_meta_gestor, mejor_gestion_header, resolve_situacion_and_mc, validate_meta_rules,
-        AlcanceMeta, CategoriaMc, MetaRuleSpec, TCanal,
+        build_payment_columns_layout, build_powerquery_commercial_headers, distribute_group_meta,
+        format_estado_pago, is_excluded_operational_gestor, is_zero_meta_gestor,
+        mejor_gestion_header, resolve_situacion_and_mc, validate_meta_rules, AlcanceMeta,
+        CategoriaMc, MetaRuleSpec, TCanal,
     };
     use rust_decimal::Decimal;
     use std::collections::HashMap;
@@ -1008,8 +1008,8 @@ fn asignaciones_v2_rust_prod_03_metas_payments_mc_and_excel_headers() {
     assert!(is_excluded_operational_gestor("FinanCobro"));
     assert!(is_excluded_operational_gestor("Cancelados"));
 
-    // 4. Columnas dinámicas de pagos y encabezados Excel (202612 = 51 cols, 202701, 202707)
-    let (h_dec, p_dec) = build_excel_headers(202612).unwrap();
+    // 4. Columnas dinámicas de pagos y encabezados Power Query (202612 = 51 cols, 202701, 202707)
+    let (h_dec, p_dec) = build_powerquery_commercial_headers(202612).unwrap();
     assert_eq!(h_dec.len(), 51);
     assert!(!h_dec.contains(&"ID".to_string()));
     assert!(!h_dec.contains(&"PERIODO".to_string()));
@@ -1093,19 +1093,6 @@ fn asignaciones_v2_rust_prod_03_metas_payments_mc_and_excel_headers() {
             "PAG_MAY27",
             "PAG_JUN27"
         ]
-    );
-
-    assert_eq!(
-        excel_filename_for_period(202612).unwrap(),
-        "ASIGNACION DICIEMBRE 2026.xlsx"
-    );
-    assert_eq!(
-        excel_filename_for_period(202701).unwrap(),
-        "ASIGNACION ENERO 2027.xlsx"
-    );
-    assert_eq!(
-        excel_filename_for_period(202702).unwrap(),
-        "ASIGNACION FEBRERO 2027.xlsx"
     );
 
     // 5. ESTADO_PAGO comercial (SINPAGOS, años históricos, abreviaturas mensuales reales)
