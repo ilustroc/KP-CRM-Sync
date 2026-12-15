@@ -1816,32 +1816,33 @@ async fn test_rust_prod_06_5000_deferred_and_42926_pending_no_starvation() {
 ///   conservando intactos sus metadatos históricos de trazabilidad.
 #[tokio::test]
 async fn test_rust_prod_06_persistent_exceptions_cdc_progress_and_resolution() {
-    let (cfg, pools) = reset_reports_lab().await;
+    let (mut cfg, pools) = reset_reports_lab().await;
+    cfg.execute_reports = false;
     let active_period = cfg.periodo_activo;
     ensure_excluidas_table(&pools.target, &cfg.reports_db, active_period).await;
 
     // Sembrar usuarios, cuentas y asignaciones iniciales
     sqlx::query(
-        "INSERT INTO users (id, name, email, role, active) VALUES \
-         (1, 'Asesor Activo', 'activo@kp.test', 'asesor', 1), \
-         (2, 'Cancelados', 'cancelados@kp.test', 'asesor', 1), \
-         (3, 'Asesor Nuevo', 'nuevo@kp.test', 'asesor', 1)",
+        "INSERT INTO users (id, name, email, role, password) VALUES \
+         (1, 'Asesor Activo', 'activo@kp.test', 'asesor', 'pw'), \
+         (2, 'Cancelados', 'cancelados@kp.test', 'asesor', 'pw'), \
+         (3, 'Asesor Nuevo', 'nuevo@kp.test', 'asesor', 'pw')",
     )
     .execute(&pools.source)
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO clientes_cuentas (id, numdoc, operacion, entidad, cartera, deuda_capital) VALUES \
-         (1, 'DOC-PERSIST-EXC', 'OP-EXC-01', 'BCP', 'CARTERA_A', 500.00), \
-         (2, 'DOC-NEW-CDC', 'OP-CDC-02', 'BCP', 'CARTERA_A', 600.00)",
+        "INSERT INTO clientes_cuentas (id, numdoc, operacion, entidad, cosecha) VALUES \
+         (1, 'DOC-PERSIST-EXC', 'OP-EXC-01', 'BCP', '2026-12'), \
+         (2, 'DOC-NEW-CDC', 'OP-CDC-02', 'BCP', '2026-12')",
     )
     .execute(&pools.source)
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO asignar_clientes (id, cliente_cuenta_id, numdoc, operacion, asesor_destino_user_id, name, estado, fecha_solicitud) VALUES \
-         (1, 1, 'DOC-PERSIST-EXC', 'OP-EXC-01', 2, 'Cancelados', 'aprobada', '2026-12-01 10:00:00'), \
-         (2, 2, 'DOC-NEW-CDC', 'OP-CDC-02', 1, 'Asesor Activo', 'aprobada', '2026-12-01 10:00:00')",
+        "INSERT INTO asignar_clientes (id, cliente_cuenta_id, numdoc, operacion, asesor_destino_user_id, name, fecha_solicitud, estado) VALUES \
+         (1, 1, 'DOC-PERSIST-EXC', 'OP-EXC-01', 2, 'Cancelados', '2026-12-01 10:00:00', 'aprobada'), \
+         (2, 2, 'DOC-NEW-CDC', 'OP-CDC-02', 1, 'Asesor Activo', '2026-12-01 10:00:00', 'aprobada')",
     )
     .execute(&pools.source)
     .await
