@@ -1,5 +1,8 @@
 use crate::error::{DatabaseError, ReportError, Result};
-use crate::reports::asignaciones_v2::{AsignacionesV2Generator, IncrementalMetaGroup, TCanal};
+use crate::reports::asignaciones_v2::{
+    classify_canal_and_t_canal, normalize_label, AsignacionesV2Generator, IncrementalMetaGroup,
+    TCanal,
+};
 use crate::reports::incremental::{
     AffectedClientGroup, IncrementalReportResolver, IncrementalReportSummary,
 };
@@ -207,10 +210,12 @@ impl ReportExecutor {
             "sp_refresh_nuevo_gestor_incremental completado"
         );
 
-        // Integración efectiva de recálculo incremental de metas (RUST-PROD-03):
-        // cuando el refresh incremental aplicó cambios reales de NUEVO_GESTOR,
-        // recalcula únicamente los grupos afectados (gestor anterior + gestor nuevo).
-        if apply && summary.actualizados > 0 {
+        // Integración efectiva de recálculo incremental de metas (RUST-PROD-03/05):
+        // - Actualiza consistentemente CANAL y T_CANAL en reasignaciones entre canales
+        //   (OUT <-> KP INVEST <-> JUDICIAL), preservando GESTOR_ASIGNADO.
+        // - Registra grupos pendientes en `asignaciones_metas_recalc_pendientes` para
+        //   recuperar ante interrupciones incluso si una reejecución devuelve `actualizados = 0`.
+        if apply {
             Self::recalculate_metas_after_incremental_refresh(
                 pool,
                 reports_db,
@@ -224,9 +229,10 @@ impl ReportExecutor {
         Ok(summary)
     }
 
-    /// Recalcula las metas únicamente para los grupos `(T_CANAL, NUEVO_GESTOR, COSECHA)`
-    /// afectados por un `run_id` de `sp_refresh_nuevo_gestor_incremental`, leyendo
-    /// `asignaciones_log_gestores` cuando existen reglas activas en `asignaciones_metas_reglas`.
+    /// Actualiza `CANAL`/`T_CANAL` tras cambios de `NUEVO_GESTOR`, encola en
+    /// `asignaciones_metas_recalc_pendientes` ambos grupos (anterior con su canal original y
+    /// nuevo con su canal vigente), drena cualquier grupo pendiente de corridas interrumpidas
+    /// previas y marca `done` únicamente tras el COMMIT exitoso de `recalculate_metas_for_groups`.
     async fn recalculate_metas_after_incremental_refresh(
         pool: &MySqlPool,
         reports_db: &str,
@@ -266,9 +272,17 @@ impl ReportExecutor {
             return Ok(());
         }
 
+        let has_pending_tbl: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'asignaciones_metas_recalc_pendientes'",
+        )
+        .bind(reports_db)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+
         let changed_rows = sqlx::query(&format!(
-            "SELECT l.gestor_anterior, l.gestor_nuevo, \
-                    COALESCE(NULLIF(TRIM(a.T_CANAL), ''), 'KP INVEST') AS t_canal, \
+            "SELECT l.reporte_id, l.gestor_anterior, l.gestor_nuevo, \
                     COALESCE(a.COSECHA, '') AS cosecha \
              FROM `{reports_db}`.`asignaciones_log_gestores` l \
              INNER JOIN `{reports_db}`.`asignaciones` a \
@@ -284,36 +298,114 @@ impl ReportExecutor {
             source: e,
         })?;
 
-        if changed_rows.is_empty() {
-            return Ok(());
-        }
-
         let mut meta_groups: Vec<IncrementalMetaGroup> = Vec::with_capacity(changed_rows.len() * 2);
+
         for r in changed_rows {
+            let reporte_id: u64 = r.get("reporte_id");
             let g_prev: Option<String> = r.try_get("gestor_anterior").ok().flatten();
             let g_new: Option<String> = r.try_get("gestor_nuevo").ok().flatten();
-            let tc_str: String = r.get("t_canal");
             let cosecha: String = r.get("cosecha");
-            let t_canal = TCanal::parse(&tc_str).unwrap_or(TCanal::KpInvest);
-            let cos_opt = if t_canal == TCanal::Out {
-                Some(cosecha)
-            } else {
-                None
-            };
 
-            if let Some(prev) = g_prev.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            // 1. Actualizar consistentemente CANAL y T_CANAL vigentes según `gestor_nuevo`
+            //    (preservando GESTOR_ASIGNADO intacto como fotografía de apertura).
+            if let Some(next) = g_new.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let (new_canal, new_t_canal) = classify_canal_and_t_canal(next);
+                sqlx::query(&format!(
+                    "UPDATE `{reports_db}`.`asignaciones` \
+                     SET CANAL = ?, T_CANAL = ? \
+                     WHERE ID = ? AND PERIODO = ?"
+                ))
+                .bind(new_canal)
+                .bind(new_t_canal.as_str())
+                .bind(reporte_id)
+                .bind(periodo)
+                .execute(pool)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("{reports_db}.asignaciones update canal/t_canal"),
+                    source: e,
+                })?;
+
+                let cos_new = if new_t_canal == TCanal::Out {
+                    Some(cosecha.clone())
+                } else {
+                    None
+                };
                 meta_groups.push(IncrementalMetaGroup {
-                    t_canal,
-                    nuevo_gestor: prev.to_string(),
-                    cosecha: cos_opt.clone(),
+                    t_canal: new_t_canal,
+                    nuevo_gestor: next.to_string(),
+                    cosecha: cos_new,
                 });
             }
-            if let Some(next) = g_new.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+
+            // 2. Construir el grupo anterior usando su PROPIO T_CANAL (crítico en reasignaciones entre canales)
+            if let Some(prev) = g_prev.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let (_, prev_t_canal) = classify_canal_and_t_canal(prev);
+                let cos_prev = if prev_t_canal == TCanal::Out {
+                    Some(cosecha)
+                } else {
+                    None
+                };
                 meta_groups.push(IncrementalMetaGroup {
-                    t_canal,
-                    nuevo_gestor: next.to_string(),
-                    cosecha: cos_opt,
+                    t_canal: prev_t_canal,
+                    nuevo_gestor: prev.to_string(),
+                    cosecha: cos_prev,
                 });
+            }
+        }
+
+        // 3. Persistir grupos en cola duradera y drenar cualquier pendiente previo interrumpido
+        if has_pending_tbl > 0 {
+            for g in &meta_groups {
+                let c_key = g
+                    .cosecha
+                    .as_deref()
+                    .map(normalize_label)
+                    .unwrap_or_default();
+                sqlx::query(&format!(
+                    "INSERT INTO `{reports_db}`.`asignaciones_metas_recalc_pendientes` \
+                     (PERIODO, T_CANAL, NUEVO_GESTOR, COSECHA_KEY, ESTADO, RUN_ID) \
+                     VALUES (?, ?, ?, ?, 'pending', ?) \
+                     ON DUPLICATE KEY UPDATE ESTADO = 'pending', RUN_ID = VALUES(RUN_ID)"
+                ))
+                .bind(periodo)
+                .bind(g.t_canal.as_str())
+                .bind(normalize_label(&g.nuevo_gestor))
+                .bind(&c_key)
+                .bind(execution_id)
+                .execute(pool)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("{reports_db}.asignaciones_metas_recalc_pendientes enqueue"),
+                    source: e,
+                })?;
+            }
+
+            let pending_rows = sqlx::query(&format!(
+                "SELECT T_CANAL, NUEVO_GESTOR, COSECHA_KEY \
+                 FROM `{reports_db}`.`asignaciones_metas_recalc_pendientes` \
+                 WHERE PERIODO = ? AND ESTADO = 'pending'"
+            ))
+            .bind(periodo)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: format!("{reports_db}.asignaciones_metas_recalc_pendientes read"),
+                source: e,
+            })?;
+
+            meta_groups.clear();
+            for pr in pending_rows {
+                let tc_s: String = pr.get("T_CANAL");
+                let ng: String = pr.get("NUEVO_GESTOR");
+                let ck: String = pr.get("COSECHA_KEY");
+                if let Some(tc) = TCanal::parse(&tc_s) {
+                    meta_groups.push(IncrementalMetaGroup {
+                        t_canal: tc,
+                        nuevo_gestor: ng,
+                        cosecha: if ck.is_empty() { None } else { Some(ck) },
+                    });
+                }
             }
         }
 
@@ -330,6 +422,31 @@ impl ReportExecutor {
             false,
         )
         .await?;
+
+        if has_pending_tbl > 0 {
+            for g in &meta_groups {
+                let c_key = g
+                    .cosecha
+                    .as_deref()
+                    .map(normalize_label)
+                    .unwrap_or_default();
+                sqlx::query(&format!(
+                    "UPDATE `{reports_db}`.`asignaciones_metas_recalc_pendientes` \
+                     SET ESTADO = 'done' \
+                     WHERE PERIODO = ? AND T_CANAL = ? AND NUEVO_GESTOR = ? AND COSECHA_KEY = ?"
+                ))
+                .bind(periodo)
+                .bind(g.t_canal.as_str())
+                .bind(normalize_label(&g.nuevo_gestor))
+                .bind(&c_key)
+                .execute(pool)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("{reports_db}.asignaciones_metas_recalc_pendientes mark done"),
+                    source: e,
+                })?;
+            }
+        }
 
         tracing::info!(
             periodo = periodo,
@@ -389,7 +506,7 @@ impl ReportExecutor {
         )
         .await?;
         let exec_id = Uuid::new_v4().to_string();
-        Self::refresh_nuevo_gestor_incremental_with_active_period(
+        let summary = Self::refresh_nuevo_gestor_incremental_with_active_period(
             pool,
             reports_db,
             periodo,
@@ -399,7 +516,79 @@ impl ReportExecutor {
             &groups,
             active_period_lima,
         )
-        .await
+        .await?;
+
+        // Actualización incremental de pagos CDC (`tabla = 'pagos'`) solo para documentos afectados
+        if apply && !run_ids.is_empty() {
+            let pay_docs =
+                Self::resolve_affected_payment_docs_for_runs(pool, control_db, run_ids).await?;
+            if !pay_docs.is_empty() {
+                let updated_pay = AsignacionesV2Generator::refresh_incremental_payments(
+                    pool,
+                    target_schema,
+                    reports_db,
+                    periodo,
+                    active_period_lima,
+                    &pay_docs,
+                )
+                .await?;
+                tracing::info!(
+                    periodo = periodo,
+                    docs = pay_docs.len(),
+                    reportes_actualizados = updated_pay,
+                    "Actualización incremental de pagos CDC aplicada"
+                );
+            }
+        }
+
+        Ok(summary)
+    }
+
+    async fn resolve_affected_payment_docs_for_runs(
+        pool: &MySqlPool,
+        control_db: &str,
+        run_ids: &[String],
+    ) -> Result<Vec<String>> {
+        if run_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; run_ids.len()].join(", ");
+        let sql = format!(
+            "SELECT alcance_anterior, alcance_nuevo \
+             FROM `{control_db}`.`crm_sync_cambios` \
+             WHERE tabla = 'pagos' AND run_id IN ({placeholders})"
+        );
+        let mut q = sqlx::query(&sql);
+        for rid in run_ids {
+            q = q.bind(rid);
+        }
+        let rows = q
+            .fetch_all(pool)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: format!("{control_db}.crm_sync_cambios pagos"),
+                source: e,
+            })?;
+
+        let mut docs = std::collections::BTreeSet::new();
+        for r in rows {
+            for col in ["alcance_anterior", "alcance_nuevo"] {
+                let raw: Option<String> = r.try_get(col).ok().flatten();
+                if let Some(s) = raw {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&s) {
+                        if let Some(nd) = val
+                            .get("numdoc")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                        {
+                            docs.insert(nd.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(docs.into_iter().collect())
     }
 
     /// Procesa las tareas pendientes de `crm_sync_reportes_pendientes` de manera incremental,

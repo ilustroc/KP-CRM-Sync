@@ -60,6 +60,9 @@ async fn reset_prod_v2_lab() -> (AppConfig, DbPools) {
     let pools = DbPools::init(&cfg).await.unwrap();
 
     for t in [
+        "asignaciones_metas_recalc_pendientes",
+        "asignaciones_gestiones_mensuales",
+        "asignaciones_pagos_anuales_pq",
         "asignaciones_pagos_resumen_pq",
         "asignaciones_periodo_metadata",
         "asignaciones_cosechas_fechas",
@@ -577,7 +580,7 @@ async fn prod_v2_02_payments_linkage_opening_generation_excel_export_and_dec_to_
     .get(0);
     assert_eq!(ctrl_cnt, 2);
 
-    // 5. Verificar vista SQL de consumo Power Query (`vw_asignaciones_powerquery` + `vw_asignaciones_powerquery_metadata`)
+    // 5. Verificar vista SQL de consumo Power Query (`vw_asignaciones_powerquery` + `vw_asignaciones_pagos_anuales_pq` + `vw_asignaciones_powerquery_metadata`)
     let pq_rows = sqlx::query(&format!(
         "SELECT * FROM `{}`.vw_asignaciones_powerquery WHERE PERIODO = 202612 ORDER BY COSECHA ASC",
         cfg.reports_db
@@ -586,8 +589,9 @@ async fn prod_v2_02_payments_linkage_opening_generation_excel_export_and_dec_to_
     .await
     .unwrap();
     assert_eq!(pq_rows.len(), 2);
-    // 2 columnas técnicas (PERIODO, ID) + 51 columnas comerciales exactas = 53 columnas
-    assert_eq!(pq_rows[0].columns().len(), 53);
+    // 2 columnas técnicas (PERIODO, ID) + 35 base + ACUM_ANIOS_COMPLETOS + ACUM_PARCIAL_VENTANA + PAG_M6..M1 + ACUM_PAGO + ESTADO_PAGO = 47 columnas base
+    // (los acumulados anuales detallados se pivotan dinámicamente desde `vw_asignaciones_pagos_anuales_pq` sin límite fijo de año!)
+    assert_eq!(pq_rows[0].columns().len(), 47);
     assert_eq!(pq_rows[0].columns()[0].name(), "PERIODO");
     assert_eq!(pq_rows[0].columns()[1].name(), "ID");
     assert_eq!(pq_rows[0].columns()[2].name(), "CADENA");
@@ -595,16 +599,17 @@ async fn prod_v2_02_payments_linkage_opening_generation_excel_export_and_dec_to_
     assert_eq!(pq_rows[0].columns()[4].name(), "NRO_DOC_TIT");
     assert_eq!(pq_rows[0].columns()[22].name(), "MEJOR_GESTION_MES_ANT");
     assert_eq!(pq_rows[0].columns()[36].name(), "DEUDA_TOTAL");
-    assert_eq!(pq_rows[0].columns()[44].name(), "ACUM_PARCIAL_VENTANA");
-    assert_eq!(pq_rows[0].columns()[50].name(), "PAG_M1");
-    assert_eq!(pq_rows[0].columns()[51].name(), "ACUM_PAGO");
-    assert_eq!(pq_rows[0].columns()[52].name(), "ESTADO_PAGO");
+    assert_eq!(pq_rows[0].columns()[37].name(), "ACUM_ANIOS_COMPLETOS");
+    assert_eq!(pq_rows[0].columns()[38].name(), "ACUM_PARCIAL_VENTANA");
+    assert_eq!(pq_rows[0].columns()[44].name(), "PAG_M1");
+    assert_eq!(pq_rows[0].columns()[45].name(), "ACUM_PAGO");
+    assert_eq!(pq_rows[0].columns()[46].name(), "ESTADO_PAGO");
     // Validar tipos y valores reales (FECHA_COMPRA DATE, NRO_DOC_TIT con ceros, montos DECIMAL exactos)
     let fc_0: chrono::NaiveDate = pq_rows[0].get("FECHA_COMPRA");
     assert_eq!(fc_0, chrono::NaiveDate::from_ymd_opt(2023, 5, 10).unwrap());
     assert_eq!(pq_rows[0].get::<String, _>("NRO_DOC_TIT"), "00123456");
     assert_eq!(
-        pq_rows[0].get::<Decimal, _>("ACUM_2025"),
+        pq_rows[0].get::<Decimal, _>("ACUM_ANIOS_COMPLETOS"),
         Decimal::from_str("200.00").unwrap()
     );
     assert_eq!(
@@ -622,22 +627,53 @@ async fn prod_v2_02_payments_linkage_opening_generation_excel_export_and_dec_to_
         Decimal::from_str("1500.00").unwrap()
     );
 
+    // Verificar acumulados anuales normalizados en `vw_asignaciones_pagos_anuales_pq`
+    let annual_rows = sqlx::query(&format!(
+        "SELECT ANIO, ETIQUETA, ES_PARCIAL, MONTO FROM `{}`.vw_asignaciones_pagos_anuales_pq \
+         WHERE PERIODO = 202612 ORDER BY ANIO ASC",
+        cfg.reports_db
+    ))
+    .fetch_all(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(annual_rows.len(), 2);
+    assert_eq!(annual_rows[0].get::<String, _>("ETIQUETA"), "ACUM_2025");
+    assert_eq!(annual_rows[0].get::<i8, _>("ES_PARCIAL"), 0);
+    assert_eq!(
+        annual_rows[0].get::<Decimal, _>("MONTO"),
+        Decimal::from_str("200.00").unwrap()
+    );
+    assert_eq!(
+        annual_rows[1].get::<String, _>("ETIQUETA"),
+        "ACUM_ENE_MAY26"
+    );
+    assert_eq!(annual_rows[1].get::<i8, _>("ES_PARCIAL"), 1);
+    assert_eq!(
+        annual_rows[1].get::<Decimal, _>("MONTO"),
+        Decimal::from_str("1000.00").unwrap()
+    );
+
     // Validar metadatos dinámicos de encabezados para 202612
     let meta_dec = sqlx::query(&format!(
-        "SELECT ETIQUETA_MEJOR_GESTION_MES_ANT, ETIQUETA_ACUM_PARCIAL, ETIQUETA_PAG_M6, ETIQUETA_PAG_M1 \
+        "SELECT ANIOS_COMPLETOS_HASTA, TIENE_PARCIAL, ETIQUETA_MEJOR_GESTION_MES_ANT, ETIQUETA_ACUM_PARCIAL, ETIQUETA_PAG_M6, ETIQUETA_PAG_M1 \
          FROM `{}`.vw_asignaciones_powerquery_metadata WHERE PERIODO = 202612",
         cfg.reports_db
     ))
     .fetch_one(&pools.target)
     .await
     .unwrap();
+    assert_eq!(meta_dec.get::<u16, _>("ANIOS_COMPLETOS_HASTA"), 2025);
+    assert_eq!(meta_dec.get::<i8, _>("TIENE_PARCIAL"), 1);
     assert_eq!(
         meta_dec.get::<String, _>("ETIQUETA_MEJOR_GESTION_MES_ANT"),
         "MEJOR GESTION NOVIEMBRE"
     );
     assert_eq!(
-        meta_dec.get::<String, _>("ETIQUETA_ACUM_PARCIAL"),
-        "ACUM_ENE_MAY26"
+        meta_dec
+            .try_get::<Option<String>, _>("ETIQUETA_ACUM_PARCIAL")
+            .unwrap()
+            .as_deref(),
+        Some("ACUM_ENE_MAY26")
     );
     assert_eq!(meta_dec.get::<String, _>("ETIQUETA_PAG_M6"), "PAG_JUN26");
     assert_eq!(meta_dec.get::<String, _>("ETIQUETA_PAG_M1"), "PAG_NOV26");
@@ -1032,4 +1068,363 @@ async fn prod_v2_04_powerquery_view_explain_all_channels_and_no_pii_leak() {
             extra
         );
     }
+}
+
+/// Prueba integrada de los puntos 1, 2, 3, 4 y 5 de la Validación Final Power Query:
+/// - Punto 3: Reasignación entre canales (`OUT -> KP INVEST`, `KP INVEST -> JUDICIAL`,
+///   `JUDICIAL -> OUT`) actualizando `CANAL`/`T_CANAL` vigentes, preservando `GESTOR_ASIGNADO`,
+///   recalculando ambos grupos independientemente y recuperando pendientes tras interrupción.
+/// - Punto 4: Actualización incremental de pagos (`INSERT` tardío, `UPDATE`, `DELETE`) sobre
+///   `asignaciones_pagos_vinculados`, `asignaciones_pagos_historicos`, `asignaciones_pagos_anuales_pq`,
+///   `asignaciones_pagos_resumen_pq`, `ACUM_PAGO`, `ESTADO_PAGO`, `SITUACION` y `MC`.
+/// - Punto 5: Backfill de metadatos históricos de `202611` sin modificar la fotografía histórica.
+/// - Punto 2: Apertura de `202701` hereda demográficos y usa `PERIODO_GESTION = 202612` (no noviembre).
+#[tokio::test]
+async fn prod_v2_05_cross_channel_reassignments_incremental_payments_and_historical_backfill() {
+    let (cfg, pools) = reset_prod_v2_lab().await;
+    seed_31_rules_and_eligibles(&pools.target, &cfg.reports_db, 202612).await;
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.users (id, name, email, role, active) VALUES \
+         (1, 'ASESOR UNO', 'u1@kp.pe', 'asesor', 1), \
+         (2, 'ESCALL', 'escall@kp.pe', 'asesor', 1), \
+         (3, 'Alfredo Takach', 'at@kp.pe', 'asesor', 1)",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.clientes_cuentas (id, numdoc, operacion, entidad, cosecha, nombre, dpto, fecha_compra, deuda_capital, interes, deuda_total) VALUES \
+         (401, '00500001', 'OP401', 'ENT_A', 'CAJAAQP1', 'CLI CROSS 1', 'LIMA', '2024-03-10', 1000.00, 0.00, 1000.00), \
+         (402, '00500002', 'OP402', 'ENT_A', 'CAJAAQP1', 'CLI CROSS 2', 'LIMA', '2024-03-10', 1000.00, 0.00, 1000.00), \
+         (403, '00500003', 'OP403', 'ENT_A', 'CAJAAQP1', 'CLI KP BASE', 'LIMA', '2024-03-10', 1000.00, 0.00, 1000.00)",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    // Inicialmente: 401 y 402 en ESCALL (OUT, CAJAAQP1 meta 2000 -> 1000 c/u); 403 en ASESOR UNO (KP INVEST, 36000)
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignar_clientes (id, numdoc, operacion, cliente_cuenta_id, name, asesor_destino_user_id, fecha_solicitud, estado, origen) VALUES \
+         (41, '00500001', 'OP401', 401, 'ESCALL', 2, '2026-11-10 10:00:00', 'aprobada', 'carga_masiva'), \
+         (42, '00500002', 'OP402', 402, 'ESCALL', 2, '2026-11-10 10:00:00', 'aprobada', 'carga_masiva'), \
+         (43, '00500003', 'OP403', 403, 'ASESOR UNO', 1, '2026-11-10 10:00:00', 'aprobada', 'carga_masiva')",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    AsignacionesV2Generator::run(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.reports_db,
+        202612,
+        202612,
+        false,
+    )
+    .await
+    .unwrap();
+
+    // Agregar datos demográficos/teléfono en 202612 para verificar herencia en apertura de 202701
+    sqlx::query(&format!(
+        "UPDATE `{}`.asignaciones SET ZONA = 'LIMA NORTE', CEL1 = '987654321', MEJOR_GESTION_NOVIEMBRE = 'NEGOCIACION' \
+         WHERE PERIODO = 202612 AND DOCUMENTO = '00500003'",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    // 1. Reasignación OUT -> KP INVEST (00500001: ESCALL -> ASESOR UNO)
+    //    y KP INVEST -> JUDICIAL (00500003: ASESOR UNO -> Alfredo Takach)
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignar_clientes (id, numdoc, operacion, cliente_cuenta_id, name, asesor_destino_user_id, fecha_solicitud, estado, origen) VALUES \
+         (44, '00500001', 'OP401', 401, 'ASESOR UNO', 1, '2026-12-05 12:00:00', 'aprobada', 'carga_masiva'), \
+         (45, '00500003', 'OP403', 403, 'Alfredo Takach', 3, '2026-12-05 12:00:00', 'aprobada', 'carga_masiva')",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    use kp_crm_sync::reports::{AffectedClientGroup, ReportExecutor};
+    let inc = ReportExecutor::refresh_nuevo_gestor_incremental_with_active_period(
+        &pools.target,
+        &cfg.reports_db,
+        202612,
+        &[202612],
+        true,
+        &uuid::Uuid::new_v4().to_string(),
+        &[
+            AffectedClientGroup {
+                numdoc: "00500001".into(),
+                entidad: Some("ENT_A".into()),
+                cosecha: Some("CAJAAQP1".into()),
+            },
+            AffectedClientGroup {
+                numdoc: "00500003".into(),
+                entidad: Some("ENT_A".into()),
+                cosecha: Some("CAJAAQP1".into()),
+            },
+        ],
+        202612,
+    )
+    .await
+    .unwrap();
+    assert_eq!(inc.actualizados, 2);
+
+    // Verificar:
+    // - 00500001: GESTOR_ASIGNADO='ESCALL' (preservado!), NUEVO_GESTOR='ASESOR UNO', CANAL='INTERNO', T_CANAL='KP INVEST', META=36000.00
+    // - 00500002: único cliente restante en ESCALL/CAJAAQP1 -> META recalculada de 1000.00 a 2000.00!
+    // - 00500003: GESTOR_ASIGNADO='ASESOR UNO', NUEVO_GESTOR='Alfredo Takach', CANAL='INTERNO', T_CANAL='JUDICIAL', META=0.00!
+    let cross_rows = sqlx::query(&format!(
+        "SELECT DOCUMENTO, GESTOR_ASIGNADO, NUEVO_GESTOR, CANAL, T_CANAL, META \
+         FROM `{}`.asignaciones WHERE PERIODO = 202612 ORDER BY DOCUMENTO ASC",
+        cfg.reports_db
+    ))
+    .fetch_all(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(cross_rows[0].get::<String, _>("GESTOR_ASIGNADO"), "ESCALL");
+    assert_eq!(cross_rows[0].get::<String, _>("NUEVO_GESTOR"), "ASESOR UNO");
+    assert_eq!(cross_rows[0].get::<String, _>("CANAL"), "INTERNO");
+    assert_eq!(cross_rows[0].get::<String, _>("T_CANAL"), "KP INVEST");
+    assert_eq!(
+        cross_rows[0].get::<Decimal, _>("META"),
+        Decimal::from_str("36000.00").unwrap()
+    );
+    assert_eq!(
+        cross_rows[1].get::<Decimal, _>("META"),
+        Decimal::from_str("2000.00").unwrap(),
+        "Grupo anterior OUT (ESCALL/CAJAAQP1) debe recalcularse a 2000.00 tras salida de 00500001"
+    );
+    assert_eq!(
+        cross_rows[2].get::<String, _>("GESTOR_ASIGNADO"),
+        "ASESOR UNO"
+    );
+    assert_eq!(cross_rows[2].get::<String, _>("T_CANAL"), "JUDICIAL");
+    assert_eq!(
+        cross_rows[2].get::<Decimal, _>("META"),
+        Decimal::from_str("0.00").unwrap()
+    );
+
+    // 2. Recuperación ante interrupción: simular un pendiente en `asignaciones_metas_recalc_pendientes`
+    //    con META desactualizada en 00500002 y reejecutar con `actualizados = 0`
+    sqlx::query(&format!(
+        "UPDATE `{}`.asignaciones SET META = 999.00 WHERE PERIODO = 202612 AND DOCUMENTO = '00500002'",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignaciones_metas_recalc_pendientes (PERIODO, T_CANAL, NUEVO_GESTOR, COSECHA_KEY, ESTADO, RUN_ID) \
+         VALUES (202612, 'OUT', 'ESCALL', 'CAJAAQP1', 'pending', 'sim-crash-run') \
+         ON DUPLICATE KEY UPDATE ESTADO = 'pending'",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    let recovery = ReportExecutor::refresh_nuevo_gestor_incremental_with_active_period(
+        &pools.target,
+        &cfg.reports_db,
+        202612,
+        &[202612],
+        true,
+        &uuid::Uuid::new_v4().to_string(),
+        &[],
+        202612,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovery.actualizados, 0);
+    let recovered_meta: Decimal = sqlx::query_scalar(&format!(
+        "SELECT META FROM `{}`.asignaciones WHERE PERIODO = 202612 AND DOCUMENTO = '00500002'",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(
+        recovered_meta,
+        Decimal::from_str("2000.00").unwrap(),
+        "La reejecución debe drenar pendientes de recálculo incluso cuando actualizados = 0"
+    );
+
+    // 3. Actualización incremental de pagos CDC (INSERT tardío -> UPDATE -> DELETE) solo para 00500001
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.pagos (id, lote_id, numdoc, operacion, entidad, cosecha, monto_pagado, fecha) VALUES \
+         (9001, 1, '00500001', 'OP401', 'ENT_A', 'CAJAAQP1', 350.00, '2026-11-25')",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    let u_ins = AsignacionesV2Generator::refresh_incremental_payments(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.reports_db,
+        202612,
+        202612,
+        &["00500001".into()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(u_ins, 1);
+
+    let pq_after_ins = sqlx::query(&format!(
+        "SELECT PAG_M1, ACUM_PAGO, ESTADO_PAGO, SITUACION, MC \
+         FROM `{}`.vw_asignaciones_powerquery WHERE PERIODO = 202612 AND NRO_DOC_TIT = '00500001'",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(
+        pq_after_ins.get::<Decimal, _>("PAG_M1"),
+        Decimal::from_str("350.00").unwrap()
+    );
+    assert_eq!(
+        pq_after_ins.get::<Decimal, _>("ACUM_PAGO"),
+        Decimal::from_str("350.00").unwrap()
+    );
+    assert_eq!(pq_after_ins.get::<String, _>("ESTADO_PAGO"), "NOV26");
+    assert_eq!(pq_after_ins.get::<String, _>("SITUACION"), "VIENEN PAGANDO");
+    assert_eq!(pq_after_ins.get::<String, _>("MC"), "CD+");
+
+    // DELETE del pago 9001 -> debe revertir ACUM_PAGO=0, ESTADO_PAGO=SINPAGOS, SITUACION=SIN GESTION, MC=SG
+    sqlx::query(&format!(
+        "DELETE FROM `{}`.pagos WHERE id = 9001",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    AsignacionesV2Generator::refresh_incremental_payments(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.reports_db,
+        202612,
+        202612,
+        &["00500001".into()],
+    )
+    .await
+    .unwrap();
+    let pq_after_del = sqlx::query(&format!(
+        "SELECT ACUM_PAGO, ESTADO_PAGO, SITUACION, MC \
+         FROM `{}`.vw_asignaciones_powerquery WHERE PERIODO = 202612 AND NRO_DOC_TIT = '00500001'",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(
+        pq_after_del.get::<Decimal, _>("ACUM_PAGO"),
+        Decimal::from_str("0.00").unwrap()
+    );
+    assert_eq!(pq_after_del.get::<String, _>("ESTADO_PAGO"), "SINPAGOS");
+    assert_eq!(pq_after_del.get::<String, _>("SITUACION"), "SIN GESTION");
+    assert_eq!(pq_after_del.get::<String, _>("MC"), "SG");
+
+    // 4. Punto 5: Periodo histórico 202611 — backfill de metadatos sin modificar fotografía original
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignaciones (PERIODO, DOCUMENTO, ENTIDAD, COSECHA, GESTOR_ASIGNADO, NUEVO_GESTOR, DEUDA_CAPITAL, ACUM_PAGO, ESTADO_PAGO, SITUACION, MC, MEJOR_GESTION_OCTUBRE) \
+         VALUES (202611, '00500001', 'ENT_A', 'CAJAAQP1', 'ESCALL', 'ESCALL', 1000.00, 120.00, 'OCT26', 'VIENEN PAGANDO', 'CD+', 'PROMESA_OCT')",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    let hist_count = AsignacionesV2Generator::backfill_historical_powerquery_metadata(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.reports_db,
+        202611,
+    )
+    .await
+    .unwrap();
+    assert_eq!(hist_count, 1);
+    let meta_nov = sqlx::query(&format!(
+        "SELECT ETIQUETA_MEJOR_GESTION_MES_ANT, ETIQUETA_ACUM_PARCIAL, ETIQUETA_PAG_M6, ETIQUETA_PAG_M1 \
+         FROM `{}`.vw_asignaciones_powerquery_metadata WHERE PERIODO = 202611",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(
+        meta_nov.get::<String, _>("ETIQUETA_MEJOR_GESTION_MES_ANT"),
+        "MEJOR GESTION OCTUBRE"
+    );
+    assert_eq!(
+        meta_nov
+            .try_get::<Option<String>, _>("ETIQUETA_ACUM_PARCIAL")
+            .unwrap()
+            .as_deref(),
+        Some("ACUM_ENE_ABR26")
+    );
+    assert_eq!(meta_nov.get::<String, _>("ETIQUETA_PAG_M6"), "PAG_MAY26");
+    assert_eq!(meta_nov.get::<String, _>("ETIQUETA_PAG_M1"), "PAG_OCT26");
+
+    // Verificar que la vista de 202611 muestra su propia gestión de octubre y NO noviembre
+    let pq_nov = sqlx::query(&format!(
+        "SELECT MEJOR_GESTION_MES_ANT, SITUACION, FECHA_COMPRA \
+         FROM `{}`.vw_asignaciones_powerquery WHERE PERIODO = 202611",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(
+        pq_nov.get::<String, _>("MEJOR_GESTION_MES_ANT"),
+        "PROMESA_OCT"
+    );
+    assert_eq!(pq_nov.get::<String, _>("SITUACION"), "VIENEN PAGANDO");
+
+    // 5. Punto 2: Apertura de 202701 hereda ZONA/CEL1 y NO reutiliza MEJOR_GESTION_NOVIEMBRE
+    sqlx::query(&format!(
+        "CREATE TABLE IF NOT EXISTS `{}`.asignaciones_excluidas_202701 LIKE `{}`.asignaciones_excluidas_202612",
+        cfg.reports_db, cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    seed_31_rules_and_eligibles(&pools.target, &cfg.reports_db, 202701).await;
+    AsignacionesV2Generator::run(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.reports_db,
+        202701,
+        202701,
+        false,
+    )
+    .await
+    .unwrap();
+    let pq_jan = sqlx::query(&format!(
+        "SELECT ZONA, CEL1, MEJOR_GESTION_MES_ANT \
+         FROM `{}`.vw_asignaciones_powerquery WHERE PERIODO = 202701 AND NRO_DOC_TIT = '00500003'",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(pq_jan.get::<String, _>("ZONA"), "LIMA NORTE");
+    assert_eq!(pq_jan.get::<String, _>("CEL1"), "987654321");
+    assert_eq!(
+        pq_jan.get::<String, _>("MEJOR_GESTION_MES_ANT"),
+        "SIN GESTION",
+        "Apertura de enero 2027 NO debe reutilizar MEJOR_GESTION_NOVIEMBRE"
+    );
+    sqlx::query(&format!(
+        "DROP TABLE IF EXISTS `{}`.asignaciones_excluidas_202701",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
 }

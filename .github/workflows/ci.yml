@@ -3,7 +3,10 @@ name: KP CRM Sync V3 - CI Pipeline
 on:
   push:
     branches:
+      - main
       - feature/**
+      - fix/**
+      - refactor/**
       - bugfix/**
       - develop
   pull_request:
@@ -137,6 +140,17 @@ jobs:
 
       - name: Run incremental report 1/10/100/500/1000 benchmark suite
         run: bash scripts/benchmark_reports.sh
+
+      - name: Run Power Query 238,712-row SQL and CDC concurrency benchmark
+        run: bash scripts/benchmark_powerquery.sh
+
+      - name: Upload Power Query SQL benchmark measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: powerquery-sql-benchmark-results
+          path: target/powerquery-results/
+          retention-days: 30
 
       - name: Upload reproducible benchmark measurements
         if: always()

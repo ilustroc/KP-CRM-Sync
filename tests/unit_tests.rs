@@ -1095,6 +1095,126 @@ fn asignaciones_v2_rust_prod_05_metas_payments_mc_and_powerquery_headers() {
         ]
     );
 
+    // 4b. Escenarios futuros obligatorios: Agosto 2027, Enero 2028 y Agosto 2028
+    //     Verifica que el número de columnas aumenta dinámicamente sin mezclar años
+    let aug27_cols = build_payment_columns_layout(202708).unwrap();
+    let aug27_h: Vec<&str> = aug27_cols.iter().map(|c| c.header.as_str()).collect();
+    assert_eq!(
+        aug27_h,
+        vec![
+            "ACUM_2019",
+            "ACUM_2020",
+            "ACUM_2021",
+            "ACUM_2022",
+            "ACUM_2023",
+            "ACUM_2024",
+            "ACUM_2025",
+            "ACUM_2026",
+            "ACUM_ENE27",
+            "PAG_FEB27",
+            "PAG_MAR27",
+            "PAG_ABR27",
+            "PAG_MAY27",
+            "PAG_JUN27",
+            "PAG_JUL27"
+        ]
+    );
+    assert_eq!(
+        build_powerquery_commercial_headers(202708).unwrap().0.len(),
+        52
+    );
+
+    let jan28_cols = build_payment_columns_layout(202801).unwrap();
+    let jan28_h: Vec<&str> = jan28_cols.iter().map(|c| c.header.as_str()).collect();
+    assert_eq!(
+        jan28_h,
+        vec![
+            "ACUM_2019",
+            "ACUM_2020",
+            "ACUM_2021",
+            "ACUM_2022",
+            "ACUM_2023",
+            "ACUM_2024",
+            "ACUM_2025",
+            "ACUM_2026",
+            "ACUM_ENE_JUN27",
+            "PAG_JUL27",
+            "PAG_AGO27",
+            "PAG_SET27",
+            "PAG_OCT27",
+            "PAG_NOV27",
+            "PAG_DIC27"
+        ]
+    );
+    assert_eq!(
+        build_powerquery_commercial_headers(202801).unwrap().0.len(),
+        52
+    );
+
+    let aug28_cols = build_payment_columns_layout(202808).unwrap();
+    let aug28_h: Vec<&str> = aug28_cols.iter().map(|c| c.header.as_str()).collect();
+    assert_eq!(
+        aug28_h,
+        vec![
+            "ACUM_2019",
+            "ACUM_2020",
+            "ACUM_2021",
+            "ACUM_2022",
+            "ACUM_2023",
+            "ACUM_2024",
+            "ACUM_2025",
+            "ACUM_2026",
+            "ACUM_2027",
+            "ACUM_ENE28",
+            "PAG_FEB28",
+            "PAG_MAR28",
+            "PAG_ABR28",
+            "PAG_MAY28",
+            "PAG_JUN28",
+            "PAG_JUL28"
+        ]
+    );
+    assert_eq!(
+        build_powerquery_commercial_headers(202808).unwrap().0.len(),
+        53
+    );
+
+    // Verificar partición mutuamente excluyente (SUM columnas == ACUM_PAGO) en los 6 periodos clave
+    let sample_payments = vec![
+        (201905u32, Decimal::from_str("100.00").unwrap()),
+        (202512u32, Decimal::from_str("200.00").unwrap()),
+        (202604u32, Decimal::from_str("300.00").unwrap()),
+        (202611u32, Decimal::from_str("400.00").unwrap()),
+        (202612u32, Decimal::from_str("500.00").unwrap()),
+        (202701u32, Decimal::from_str("600.00").unwrap()),
+        (202705u32, Decimal::from_str("700.00").unwrap()),
+        (202711u32, Decimal::from_str("800.00").unwrap()),
+        (202801u32, Decimal::from_str("900.00").unwrap()),
+        (202806u32, Decimal::from_str("1000.00").unwrap()),
+    ];
+    for per in [202612u32, 202701, 202707, 202708, 202801, 202808] {
+        let layout = build_payment_columns_layout(per).unwrap();
+        let expected_total: Decimal = sample_payments
+            .iter()
+            .filter(|(p, _)| *p < per)
+            .map(|(_, m)| *m)
+            .sum();
+        let bucket_sum: Decimal = layout
+            .iter()
+            .map(|col| {
+                sample_payments
+                    .iter()
+                    .filter(|(p, _)| *p < per && col.matches_period(*p))
+                    .map(|(_, m)| *m)
+                    .sum::<Decimal>()
+            })
+            .sum();
+        assert_eq!(
+            bucket_sum, expected_total,
+            "SUM(columnas visibles) debe coincidir exactamente con ACUM_PAGO en periodo {per}"
+        );
+    }
+
     // 5. ESTADO_PAGO comercial (SINPAGOS, años históricos, abreviaturas mensuales reales)
     assert_eq!(format_estado_pago(202612, None).unwrap(), "SINPAGOS");
     assert_eq!(format_estado_pago(202612, Some(201905)).unwrap(), "2019");
