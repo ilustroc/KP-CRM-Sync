@@ -1372,3 +1372,33 @@ fn asignaciones_v2_rust_prod_05_metas_payments_mc_and_powerquery_headers() {
     assert_eq!(parse_physical_payment_column("PAG_OCT26"), Some(202610));
     assert_eq!(parse_physical_payment_column("ACUM_PAGO"), None);
 }
+
+#[test]
+fn test_rust_prod_06_deferred_backoff_and_fair_retry_budget() {
+    use kp_crm_sync::reports::{
+        deferred_backoff_secs, deferred_retry_budget, DEFERRED_BACKOFF_SECS_ATTEMPT_1,
+        DEFERRED_BACKOFF_SECS_ATTEMPT_2, DEFERRED_BACKOFF_SECS_ATTEMPT_3,
+        DEFERRED_BACKOFF_SECS_ATTEMPT_4, DEFERRED_BACKOFF_SECS_MAX, DEFERRED_RETRY_MAX_BATCH,
+    };
+
+    // 1. Backoff progresivo y acotado (nunca agota ni descarta tareas deferred)
+    assert_eq!(deferred_backoff_secs(0), 0);
+    assert_eq!(deferred_backoff_secs(1), DEFERRED_BACKOFF_SECS_ATTEMPT_1);
+    assert_eq!(deferred_backoff_secs(2), DEFERRED_BACKOFF_SECS_ATTEMPT_2);
+    assert_eq!(deferred_backoff_secs(3), DEFERRED_BACKOFF_SECS_ATTEMPT_3);
+    assert_eq!(deferred_backoff_secs(4), DEFERRED_BACKOFF_SECS_ATTEMPT_4);
+    assert_eq!(deferred_backoff_secs(5), DEFERRED_BACKOFF_SECS_MAX);
+    assert_eq!(deferred_backoff_secs(100), DEFERRED_BACKOFF_SECS_MAX);
+    assert!(deferred_backoff_secs(1) < deferred_backoff_secs(2));
+    assert!(deferred_backoff_secs(2) < deferred_backoff_secs(3));
+    assert!(deferred_backoff_secs(3) < deferred_backoff_secs(4));
+    assert!(deferred_backoff_secs(4) < deferred_backoff_secs(5));
+
+    // 2. Presupuesto equitativo: pending/failed siempre tienen prioridad absoluta
+    assert_eq!(deferred_retry_budget(5000, 5000), 0);
+    assert_eq!(deferred_retry_budget(5000, 6000), 0);
+    assert_eq!(deferred_retry_budget(5000, 4900), 100);
+    assert_eq!(deferred_retry_budget(5000, 4000), DEFERRED_RETRY_MAX_BATCH);
+    assert_eq!(deferred_retry_budget(5000, 0), DEFERRED_RETRY_MAX_BATCH);
+    assert_eq!(deferred_retry_budget(100, 0), 100);
+}

@@ -1442,11 +1442,26 @@ async fn report_07_transition_dec_2026_to_jan_2027_and_unpublished_queue_preserv
     .await
     .unwrap();
 
-    // Ejecutar 6 ciclos de 5 minutos con excepción activa:
+    // Ejecutar 1 ciclo inicial + verificar que 5 ciclos inmediatos NO generan reintentos en bucle,
+    // y luego 5 ciclos adicionales respetando la ventana de backoff controlada:
     // - 202612 queda bloqueado por histórico (sin tocar ID=101 en asignaciones)
     // - ID=201 en 202701 se actualiza válidamente a 'Asesor Dic'
-    // - ID=202 genera excepción 'EXCLUIR', quedando la tarea en 'deferred' durante >5 reintentos sin perderse
-    for iter in 1..=6u32 {
+    // - ID=202 genera excepción 'EXCLUIR', quedando la tarea en 'deferred' durante >5 reintentos controlados sin perderse
+    let completed_first = ReportExecutor::process_pending_reports_incremental_with_active_period(
+        &single_pool,
+        &cfg.target_schema,
+        &cfg.control_db,
+        &cfg.reports_db,
+        &[202701],
+        true,
+        true,
+        202701,
+    )
+    .await
+    .unwrap();
+    assert_eq!(completed_first, 0);
+
+    for iter in 1..=5u32 {
         let completed = ReportExecutor::process_pending_reports_incremental_with_active_period(
             &single_pool,
             &cfg.target_schema,
@@ -1459,7 +1474,47 @@ async fn report_07_transition_dec_2026_to_jan_2027_and_unpublished_queue_preserv
         )
         .await
         .unwrap();
-        assert_eq!(completed, 0, "iter {iter}");
+        assert_eq!(completed, 0, "immediate iter {iter}");
+    }
+    let intentos_after_immediate: u32 = sqlx::query(&format!(
+        "SELECT intentos FROM `{}`.crm_sync_reportes_pendientes WHERE run_id = ?",
+        cfg.control_db
+    ))
+    .bind(&run_jan)
+    .fetch_one(&single_pool)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(
+        intentos_after_immediate, 1,
+        "Backoff controlado debe evitar ciclos de reintentos inmediatos sobre excepciones persistentes"
+    );
+
+    for iter in 2..=6u32 {
+        let backoff = kp_crm_sync::reports::deferred_backoff_secs(iter - 1) + 5;
+        sqlx::query(&format!(
+            "UPDATE `{}`.crm_sync_reportes_pendientes SET updated_at_utc = UTC_TIMESTAMP(6) - INTERVAL ? SECOND WHERE run_id = ?",
+            cfg.control_db
+        ))
+        .bind(backoff)
+        .bind(&run_jan)
+        .execute(&single_pool)
+        .await
+        .unwrap();
+
+        let completed = ReportExecutor::process_pending_reports_incremental_with_active_period(
+            &single_pool,
+            &cfg.target_schema,
+            &cfg.control_db,
+            &cfg.reports_db,
+            &[202701],
+            true,
+            true,
+            202701,
+        )
+        .await
+        .unwrap();
+        assert_eq!(completed, 0, "controlled backoff iter {iter}");
     }
 
     let snap_jan = snapshot_asignaciones(&single_pool, &cfg.reports_db).await;
@@ -1504,6 +1559,18 @@ async fn report_07_transition_dec_2026_to_jan_2027_and_unpublished_queue_preserv
         cfg.control_db
     ))
     .bind(sync_resolve.run_id.to_string())
+    .execute(&single_pool)
+    .await
+    .unwrap();
+
+    // Simular vencimiento de backoff para el reintento controlado de la tarea `deferred` ya resuelta
+    let resolve_backoff = kp_crm_sync::reports::deferred_backoff_secs(6) + 5;
+    sqlx::query(&format!(
+        "UPDATE `{}`.crm_sync_reportes_pendientes SET updated_at_utc = UTC_TIMESTAMP(6) - INTERVAL ? SECOND WHERE run_id = ?",
+        cfg.control_db
+    ))
+    .bind(resolve_backoff)
+    .bind(&run_jan)
     .execute(&single_pool)
     .await
     .unwrap();
@@ -1558,4 +1625,488 @@ async fn report_07_transition_dec_2026_to_jan_2027_and_unpublished_queue_preserv
         .execute(&single_pool)
         .await
         .unwrap();
+}
+
+/// RUST-PROD-06 Prueba 1:
+/// 5,000 tareas `deferred` antiguas (incluso con backoff vencido) y 42,926 tareas `pending`:
+/// - `fetch_pending_incremental` debe priorizar 100% las tareas `pending` hasta agotar el lote de 5,000.
+/// - Al disminuir `pending` por debajo de 5,000, incorpora `pending` primero y luego una porción
+///   equitativa acotada (`DEFERRED_RETRY_MAX_BATCH`) de tareas `deferred` elegibles en orden round-robin
+///   (`updated_at_utc ASC, id ASC`).
+#[tokio::test]
+async fn test_rust_prod_06_5000_deferred_and_42926_pending_no_starvation() {
+    use kp_crm_sync::reports::{ReportQueue, DEFERRED_RETRY_MAX_BATCH};
+
+    let (cfg, pools) = reset_reports_lab().await;
+    let active_period = cfg.periodo_activo;
+
+    // 1. Insertar 5,000 tareas `deferred` antiguas (IDs más bajos, updated_at_utc hace 1 día)
+    let deferred_total: usize = 5_000;
+    let pending_total: usize = 42_926;
+    let chunk_size: usize = 1_000;
+
+    let mut inserted_deferred = 0usize;
+    while inserted_deferred < deferred_total {
+        let n = (deferred_total - inserted_deferred).min(chunk_size);
+        let mut values = Vec::with_capacity(n);
+        for i in 0..n {
+            let idx = inserted_deferred + i + 1;
+            values.push(format!(
+                "('00000000-0000-4000-8000-{idx:012}', 'sp_refresh_nuevo_gestor', {active_period}, 'deferred', 1, 'excepcion comercial previa', JSON_OBJECT('estado_revision','pendiente_revision','excepciones_count',12), UTC_TIMESTAMP(6) - INTERVAL 1 DAY, UTC_TIMESTAMP(6) - INTERVAL 1 DAY)"
+            ));
+        }
+        let sql = format!(
+            "INSERT INTO `{}`.crm_sync_reportes_pendientes \
+             (run_id, reporte_codigo, periodo, estado, intentos, ultimo_error, metadatos_alcance, created_at_utc, updated_at_utc) VALUES {}",
+            cfg.control_db,
+            values.join(",")
+        );
+        sqlx::query(&sql).execute(&pools.target).await.unwrap();
+        inserted_deferred += n;
+    }
+
+    // 2. Insertar 42,926 tareas `pending` posteriores
+    let mut inserted_pending = 0usize;
+    while inserted_pending < pending_total {
+        let n = (pending_total - inserted_pending).min(chunk_size);
+        let mut values = Vec::with_capacity(n);
+        for i in 0..n {
+            let idx = inserted_pending + i + 1;
+            values.push(format!(
+                "('11111111-1111-4000-8000-{idx:012}', 'sp_refresh_nuevo_gestor', {active_period}, 'pending', 0, NULL, NULL, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))"
+            ));
+        }
+        let sql = format!(
+            "INSERT INTO `{}`.crm_sync_reportes_pendientes \
+             (run_id, reporte_codigo, periodo, estado, intentos, ultimo_error, metadatos_alcance, created_at_utc, updated_at_utc) VALUES {}",
+            cfg.control_db,
+            values.join(",")
+        );
+        sqlx::query(&sql).execute(&pools.target).await.unwrap();
+        inserted_pending += n;
+    }
+
+    // Verificar volumen exacto sembrado
+    let deferred_count: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.crm_sync_reportes_pendientes WHERE estado = 'deferred'",
+        cfg.control_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    let pending_count: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.crm_sync_reportes_pendientes WHERE estado = 'pending'",
+        cfg.control_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(deferred_count, 5_000);
+    assert_eq!(pending_count, 42_926);
+
+    // 3. Primer fetch de 5,000: debe devolver EXCLUSIVAMENTE tareas `pending` (cero bloqueo por deferred)
+    let batch_1 =
+        ReportQueue::fetch_pending_incremental(&pools.target, &cfg.control_db, 5000, false)
+            .await
+            .unwrap();
+    assert_eq!(batch_1.len(), 5000);
+    assert!(
+        batch_1.iter().all(|item| item.estado == "pending"),
+        "Ninguna tarea deferred antigua debe bloquear un lote lleno de tareas pending"
+    );
+    assert!(batch_1.windows(2).all(|w| w[0].id < w[1].id));
+
+    // 4. Completar primer lote de 5,000 pending y confirmar avance consecutivo en segundo lote
+    let batch_1_ids: Vec<u64> = batch_1.iter().map(|i| i.id).collect();
+    let max_batch_1_id = *batch_1_ids.last().unwrap();
+    ReportQueue::mark_batch_status(
+        &pools.target,
+        &cfg.control_db,
+        &batch_1_ids,
+        "completed",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let batch_2 =
+        ReportQueue::fetch_pending_incremental(&pools.target, &cfg.control_db, 5000, false)
+            .await
+            .unwrap();
+    assert_eq!(batch_2.len(), 5000);
+    assert!(batch_2.iter().all(|item| item.estado == "pending"));
+    assert!(batch_2[0].id > max_batch_1_id);
+
+    // 5. Drenar casi todas las pendientes dejando solo 120 `pending`:
+    //    el siguiente fetch debe traer las 120 `pending` PRIMERO y luego exactamente DEFERRED_RETRY_MAX_BATCH `deferred`
+    let cutoff_id: u64 = sqlx::query(&format!(
+        "SELECT id FROM `{}`.crm_sync_reportes_pendientes WHERE estado = 'pending' ORDER BY id DESC LIMIT 1 OFFSET 119",
+        cfg.control_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    sqlx::query(&format!(
+        "UPDATE `{}`.crm_sync_reportes_pendientes SET estado = 'completed', completed_at_utc = UTC_TIMESTAMP(6) \
+         WHERE estado = 'pending' AND id < ?",
+        cfg.control_db
+    ))
+    .bind(cutoff_id)
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    let mixed_batch =
+        ReportQueue::fetch_pending_incremental(&pools.target, &cfg.control_db, 5000, false)
+            .await
+            .unwrap();
+    assert_eq!(mixed_batch.len(), 120 + DEFERRED_RETRY_MAX_BATCH);
+    assert!(mixed_batch[..120].iter().all(|i| i.estado == "pending"));
+    assert!(mixed_batch[120..].iter().all(|i| i.estado == "deferred"));
+
+    // 6. Rotación equitativa (round-robin): al completar las 120 pending y actualizar las 500 deferred
+    //    reintentadas, el siguiente ciclo selecciona las SIGUIENTES 500 deferred distintas (sin repetir)
+    let last_pending_ids: Vec<u64> = mixed_batch[..120].iter().map(|i| i.id).collect();
+    let first_deferred_ids: Vec<u64> = mixed_batch[120..].iter().map(|i| i.id).collect();
+    ReportQueue::mark_batch_status(
+        &pools.target,
+        &cfg.control_db,
+        &last_pending_ids,
+        "completed",
+        None,
+    )
+    .await
+    .unwrap();
+    let meta = serde_json::json!({
+        "estado_revision": "pendiente_revision",
+        "excepciones_count": 12
+    });
+    ReportQueue::mark_batch_deferred_with_exceptions(
+        &pools.target,
+        &cfg.control_db,
+        &first_deferred_ids,
+        "reintento diferido controlado",
+        &meta,
+    )
+    .await
+    .unwrap();
+
+    let next_deferred_batch =
+        ReportQueue::fetch_pending_incremental(&pools.target, &cfg.control_db, 5000, false)
+            .await
+            .unwrap();
+    assert_eq!(next_deferred_batch.len(), DEFERRED_RETRY_MAX_BATCH);
+    assert!(next_deferred_batch.iter().all(|i| i.estado == "deferred"));
+    let first_set: std::collections::HashSet<u64> = first_deferred_ids.into_iter().collect();
+    assert!(
+        next_deferred_batch
+            .iter()
+            .all(|i| !first_set.contains(&i.id)),
+        "Las tareas deferred recién reintentadas entran en backoff y ceden turno a las siguientes"
+    );
+}
+
+/// RUST-PROD-06 Pruebas 2, 3 y 4:
+/// - Excepciones persistentes NO generan ciclos de reintentos inmediatos y respetan backoff exponencial.
+/// - Nuevos cambios CDC se procesan y completan sin quedar contaminados por tareas `deferred` coexistentes.
+/// - Una vez resuelta la excepción en CRM, el reintento controlado completa la tarea `deferred`
+///   conservando intactos sus metadatos históricos de trazabilidad.
+#[tokio::test]
+async fn test_rust_prod_06_persistent_exceptions_cdc_progress_and_resolution() {
+    let (cfg, pools) = reset_reports_lab().await;
+    let active_period = cfg.periodo_activo;
+    ensure_excluidas_table(&pools.target, &cfg.reports_db, active_period).await;
+
+    // Sembrar usuarios, cuentas y asignaciones iniciales
+    sqlx::query(
+        "INSERT INTO users (id, name, email, role, active) VALUES \
+         (1, 'Asesor Activo', 'activo@kp.test', 'asesor', 1), \
+         (2, 'Cancelados', 'cancelados@kp.test', 'asesor', 1), \
+         (3, 'Asesor Nuevo', 'nuevo@kp.test', 'asesor', 1)",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO clientes_cuentas (id, numdoc, operacion, entidad, cartera, deuda_capital) VALUES \
+         (1, 'DOC-PERSIST-EXC', 'OP-EXC-01', 'BCP', 'CARTERA_A', 500.00), \
+         (2, 'DOC-NEW-CDC', 'OP-CDC-02', 'BCP', 'CARTERA_A', 600.00)",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO asignar_clientes (id, cliente_cuenta_id, numdoc, operacion, asesor_destino_user_id, name, estado, fecha_solicitud) VALUES \
+         (1, 1, 'DOC-PERSIST-EXC', 'OP-EXC-01', 2, 'Cancelados', 'aprobada', '2026-12-01 10:00:00'), \
+         (2, 2, 'DOC-NEW-CDC', 'OP-CDC-02', 1, 'Asesor Activo', 'aprobada', '2026-12-01 10:00:00')",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+
+    let engine = SyncEngine::new(pools.source.clone(), pools.target.clone(), cfg.clone());
+    let init_sync = engine
+        .run_incremental_sync(&[], 500, 60, false, false)
+        .await
+        .unwrap();
+    let exc_run_id = init_sync.run_id.to_string();
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignaciones (ID,PERIODO,DOCUMENTO,ENTIDAD,COSECHA,GESTOR_ASIGNADO,NUEVO_GESTOR,FLG_CUENTAS,DEUDA_CAPITAL,ACUM_PAGO) VALUES \
+         (501, ?, 'DOC-PERSIST-EXC', 'BCP', '2026-12', 'Gestor Inicial', 'Gestor Inicial', 1, 500.00, 0.00), \
+         (502, ?, 'DOC-NEW-CDC', 'BCP', '2026-12', 'Gestor Inicial', 'Asesor Activo', 1, 600.00, 0.00)",
+        cfg.reports_db
+    ))
+    .bind(active_period)
+    .bind(active_period)
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    // 1. Primer procesamiento: DOC-PERSIST-EXC dispara excepción 'EXCLUIR' -> tarea pasa a deferred (intentos = 1)
+    let c1 = ReportExecutor::process_pending_reports_incremental_with_active_period(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.control_db,
+        &cfg.reports_db,
+        &cfg.enabled_periods,
+        true,
+        true,
+        active_period,
+    )
+    .await
+    .unwrap();
+    assert_eq!(c1, 0);
+
+    // 2. Prueba 2: 4 ejecuciones inmediatas NO deben reprocesar la excepción persistente
+    for _ in 0..4 {
+        let c_imm = ReportExecutor::process_pending_reports_incremental_with_active_period(
+            &pools.target,
+            &cfg.target_schema,
+            &cfg.control_db,
+            &cfg.reports_db,
+            &cfg.enabled_periods,
+            true,
+            true,
+            active_period,
+        )
+        .await
+        .unwrap();
+        assert_eq!(c_imm, 0);
+    }
+
+    let row_after_imm = sqlx::query(&format!(
+        "SELECT estado, intentos, CAST(metadatos_alcance AS CHAR) AS meta FROM `{}`.crm_sync_reportes_pendientes WHERE run_id = ?",
+        cfg.control_db
+    ))
+    .bind(&exc_run_id)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(row_after_imm.get::<String, _>("estado"), "deferred");
+    assert_eq!(row_after_imm.get::<u32, _>("intentos"), 1);
+    assert!(row_after_imm.get::<String, _>("meta").contains("EXCLUIR"));
+
+    // 3. Simular vencimiento de backoff intento 1 (15 min) -> reintenta 1 vez (intentos = 2)
+    let b1 = kp_crm_sync::reports::deferred_backoff_secs(1) + 5;
+    sqlx::query(&format!(
+        "UPDATE `{}`.crm_sync_reportes_pendientes SET updated_at_utc = UTC_TIMESTAMP(6) - INTERVAL ? SECOND WHERE run_id = ?",
+        cfg.control_db
+    ))
+    .bind(b1)
+    .bind(&exc_run_id)
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    let _ = ReportExecutor::process_pending_reports_incremental_with_active_period(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.control_db,
+        &cfg.reports_db,
+        &cfg.enabled_periods,
+        true,
+        true,
+        active_period,
+    )
+    .await
+    .unwrap();
+
+    // Retroceder solo 15 min (menor al backoff de intento 2 = 30 min): NO debe reintentar todavía
+    sqlx::query(&format!(
+        "UPDATE `{}`.crm_sync_reportes_pendientes SET updated_at_utc = UTC_TIMESTAMP(6) - INTERVAL ? SECOND WHERE run_id = ?",
+        cfg.control_db
+    ))
+    .bind(b1)
+    .bind(&exc_run_id)
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    let _ = ReportExecutor::process_pending_reports_incremental_with_active_period(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.control_db,
+        &cfg.reports_db,
+        &cfg.enabled_periods,
+        true,
+        true,
+        active_period,
+    )
+    .await
+    .unwrap();
+    let intentos_b2_wait: u32 = sqlx::query(&format!(
+        "SELECT intentos FROM `{}`.crm_sync_reportes_pendientes WHERE run_id = ?",
+        cfg.control_db
+    ))
+    .bind(&exc_run_id)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(intentos_b2_wait, 2);
+
+    // 4. Prueba 3: Nuevo cambio CDC coexistiendo incluso con una tarea `deferred` elegible en el mismo ciclo:
+    //    el nuevo cambio CDC debe completarse sin contaminarse y actualizar asignaciones.
+    let b2 = kp_crm_sync::reports::deferred_backoff_secs(2) + 5;
+    sqlx::query(&format!(
+        "UPDATE `{}`.crm_sync_reportes_pendientes SET updated_at_utc = UTC_TIMESTAMP(6) - INTERVAL ? SECOND WHERE run_id = ?",
+        cfg.control_db
+    ))
+    .bind(b2)
+    .bind(&exc_run_id)
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "UPDATE asignar_clientes SET asesor_destino_user_id = 3, name = 'Asesor Nuevo', fecha_solicitud = '2026-12-01 11:00:00' WHERE id = 2",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+    let cdc_sync = engine
+        .run_incremental_sync(&[], 500, 60, false, false)
+        .await
+        .unwrap();
+    let cdc_run_id = cdc_sync.run_id.to_string();
+
+    let completed_cdc = ReportExecutor::process_pending_reports_incremental_with_active_period(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.control_db,
+        &cfg.reports_db,
+        &cfg.enabled_periods,
+        true,
+        true,
+        active_period,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        completed_cdc, 1,
+        "El nuevo cambio CDC debe completarse aislado de la tarea deferred persistente"
+    );
+
+    let cdc_estado: String = sqlx::query(&format!(
+        "SELECT estado FROM `{}`.crm_sync_reportes_pendientes WHERE run_id = ?",
+        cfg.control_db
+    ))
+    .bind(&cdc_run_id)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(cdc_estado, "completed");
+
+    let snap_mid = snapshot_asignaciones(&pools.target, &cfg.reports_db).await;
+    assert_eq!(snap_mid[&502].nuevo_gestor.as_deref(), Some("Asesor Nuevo"));
+    assert_eq!(
+        snap_mid[&501].nuevo_gestor.as_deref(),
+        Some("Gestor Inicial"),
+        "La excepción persistente no debe alterarse artificialmente"
+    );
+
+    let exc_still = sqlx::query(&format!(
+        "SELECT estado, intentos, CAST(metadatos_alcance AS CHAR) AS meta FROM `{}`.crm_sync_reportes_pendientes WHERE run_id = ?",
+        cfg.control_db
+    ))
+    .bind(&exc_run_id)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(exc_still.get::<String, _>("estado"), "deferred");
+    assert_eq!(exc_still.get::<u32, _>("intentos"), 3);
+    assert!(exc_still.get::<String, _>("meta").contains("EXCLUIR"));
+
+    // 5. Prueba 4: Resolver la excepción en CRM, sincronizar y reintentar tras backoff sin pérdida de metadatos
+    sqlx::query(
+        "UPDATE asignar_clientes SET asesor_destino_user_id = 3, name = 'Asesor Nuevo', fecha_solicitud = '2026-12-01 12:00:00' WHERE id = 1",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+    let resolve_sync = engine
+        .run_incremental_sync(&[], 500, 60, false, false)
+        .await
+        .unwrap();
+    let resolve_run_id = resolve_sync.run_id.to_string();
+
+    let b3 = kp_crm_sync::reports::deferred_backoff_secs(3) + 5;
+    sqlx::query(&format!(
+        "UPDATE `{}`.crm_sync_reportes_pendientes SET updated_at_utc = UTC_TIMESTAMP(6) - INTERVAL ? SECOND WHERE run_id = ?",
+        cfg.control_db
+    ))
+    .bind(b3)
+    .bind(&exc_run_id)
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    let completed_resolved =
+        ReportExecutor::process_pending_reports_incremental_with_active_period(
+            &pools.target,
+            &cfg.target_schema,
+            &cfg.control_db,
+            &cfg.reports_db,
+            &cfg.enabled_periods,
+            true,
+            true,
+            active_period,
+        )
+        .await
+        .unwrap();
+    assert_eq!(completed_resolved, 2);
+
+    let snap_final = snapshot_asignaciones(&pools.target, &cfg.reports_db).await;
+    assert_eq!(
+        snap_final[&501].nuevo_gestor.as_deref(),
+        Some("Asesor Nuevo")
+    );
+
+    let exc_final = sqlx::query(&format!(
+        "SELECT estado, CAST(metadatos_alcance AS CHAR) AS meta FROM `{}`.crm_sync_reportes_pendientes WHERE run_id = ?",
+        cfg.control_db
+    ))
+    .bind(&exc_run_id)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(exc_final.get::<String, _>("estado"), "completed");
+    assert!(
+        exc_final.get::<String, _>("meta").contains("EXCLUIR"),
+        "Los metadatos de excepciones deben preservarse intactos tras la resolución para trazabilidad"
+    );
+
+    let resolve_estado: String = sqlx::query(&format!(
+        "SELECT estado FROM `{}`.crm_sync_reportes_pendientes WHERE run_id = ?",
+        cfg.control_db
+    ))
+    .bind(&resolve_run_id)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(resolve_estado, "completed");
 }
