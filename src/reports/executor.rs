@@ -768,8 +768,13 @@ impl ReportExecutor {
             return Ok(0);
         }
 
-        let mut by_period: BTreeMap<u32, Vec<crate::reports::queue::PendingReportItem>> =
-            BTreeMap::new();
+        // Agrupar por (periodo, is_deferred): `false` (pending/failed) siempre se ejecuta primero
+        // y aislado de `true` (deferred) para que excepciones persistentes en tareas diferidas
+        // jamás contaminen ni bloqueen el avance de nuevas tareas pendientes.
+        let mut by_period_and_lane: BTreeMap<
+            (u32, bool),
+            Vec<crate::reports::queue::PendingReportItem>,
+        > = BTreeMap::new();
         let mut historical_ids = Vec::new();
         let mut unauthorized_ids = Vec::new();
         for item in pending {
@@ -789,11 +794,15 @@ impl ReportExecutor {
                 unauthorized_ids.push(item.id);
                 continue;
             }
+            let is_deferred = item.estado == "deferred";
             match item.reporte_codigo.as_str() {
                 "sp_refresh_nuevo_gestor"
                 | "sp_refresh_nuevo_gestor_incremental"
                 | "asignaciones" => {
-                    by_period.entry(item.periodo).or_default().push(item);
+                    by_period_and_lane
+                        .entry((item.periodo, is_deferred))
+                        .or_default()
+                        .push(item);
                 }
                 other => {
                     tracing::warn!(codigo = other, "Reporte no implementado todavía, omitiendo");
@@ -827,7 +836,7 @@ impl ReportExecutor {
         }
 
         let mut completed_count = 0usize;
-        for (periodo, items) in by_period {
+        for ((periodo, is_deferred_lane), items) in by_period_and_lane {
             let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
             let run_ids: Vec<String> = items.iter().map(|i| i.run_id.clone()).collect();
 
@@ -887,16 +896,22 @@ impl ReportExecutor {
                 Err(e) => {
                     tracing::error!(
                         periodo = periodo,
+                        is_deferred_lane = is_deferred_lane,
                         tasks = ids.len(),
                         error = %e,
                         "Fallo en refresco incremental de reportes"
                     );
                     if apply {
+                        let fallback_estado = if is_deferred_lane {
+                            "deferred"
+                        } else {
+                            "failed"
+                        };
                         let _ = ReportQueue::mark_batch_status(
                             pool,
                             control_db,
                             &ids,
-                            "failed",
+                            fallback_estado,
                             Some(&e.to_string()),
                         )
                         .await;

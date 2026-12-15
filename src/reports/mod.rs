@@ -25,4 +25,9 @@ pub use incremental::{
 #[allow(unused_imports)]
 pub use period::PeriodManager;
 #[allow(unused_imports)]
-pub use queue::{PendingReportItem, ReportQueue};
+pub use queue::{
+    deferred_backoff_secs, deferred_retry_budget, PendingReportItem, ReportQueue,
+    DEFERRED_BACKOFF_SECS_ATTEMPT_1, DEFERRED_BACKOFF_SECS_ATTEMPT_2,
+    DEFERRED_BACKOFF_SECS_ATTEMPT_3, DEFERRED_BACKOFF_SECS_ATTEMPT_4, DEFERRED_BACKOFF_SECS_MAX,
+    DEFERRED_RETRY_MAX_BATCH,
+};
