@@ -2065,6 +2065,17 @@ async fn test_rust_prod_06_persistent_exceptions_cdc_progress_and_resolution() {
     .await
     .unwrap();
 
+    let deferred_before_resolve: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.crm_sync_reportes_pendientes WHERE run_id = ? AND estado = 'deferred'",
+        cfg.control_db
+    ))
+    .bind(&exc_run_id)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert!(deferred_before_resolve >= 1);
+
     let completed_resolved =
         ReportExecutor::process_pending_reports_incremental_with_active_period(
             &pools.target,
@@ -2078,7 +2089,22 @@ async fn test_rust_prod_06_persistent_exceptions_cdc_progress_and_resolution() {
         )
         .await
         .unwrap();
-    assert_eq!(completed_resolved, 2);
+    assert_eq!(
+        completed_resolved,
+        (deferred_before_resolve as usize) + 1,
+        "Todas las tareas deferred resueltas y la nueva tarea CDC deben completarse"
+    );
+
+    let remaining_exc_not_completed: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.crm_sync_reportes_pendientes WHERE run_id = ? AND estado <> 'completed'",
+        cfg.control_db
+    ))
+    .bind(&exc_run_id)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(remaining_exc_not_completed, 0);
 
     let snap_final = snapshot_asignaciones(&pools.target, &cfg.reports_db).await;
     assert_eq!(
