@@ -1476,8 +1476,9 @@ impl AsignacionesV2Generator {
                 })?;
         }
 
-        // 7a. Sincronizar catálogo ligero `asignaciones_cosechas_fechas` desde `clientes_cuentas.fecha_compra`
-        //     y metadatos dinámicos del periodo en `asignaciones_periodo_metadata` para Power Query.
+        // 7a. Sincronizar catálogo ligero `asignaciones_cosechas_fechas` desde `clientes_cuentas.fecha_compra`,
+        //     metadatos dinámicos del periodo en `asignaciones_periodo_metadata`, heredar campos comerciales/demográficos
+        //     del periodo anterior en filas recién abiertas y sincronizar `asignaciones_gestiones_mensuales`.
         Self::sync_powerquery_cosechas_and_metadata_tx(
             &mut tx,
             replica_schema,
@@ -1485,6 +1486,10 @@ impl AsignacionesV2Generator {
             periodo,
         )
         .await?;
+        if existing_count == 0 {
+            Self::enrich_opening_commercial_fields_tx(&mut tx, reports_db, periodo).await?;
+        }
+        Self::sync_monthly_gestiones_tx(&mut tx, reports_db, periodo).await?;
 
         // 7b. Preservar `asignaciones_cuentas_apertura` existente para periodos ya publicados;
         //    poblar solo si el periodo aún no tiene mapa de apertura (PK real: `periodo, cuenta_id`).
@@ -2321,19 +2326,19 @@ impl AsignacionesV2Generator {
         })?;
 
         // 2. Poblar encabezados comerciales dinámicos en `asignaciones_periodo_metadata`
+        //    Diferencia explícitamente años completos (`2019..ANIOS_COMPLETOS_HASTA`),
+        //    parcial opcional (`TIENE_PARCIAL=1` solo cuando la ventana no inicia en enero)
+        //    y últimos 6 meses cerrados.
         let mejor_mes = mejor_gestion_header(periodo)?;
         let rolling = previous_n_periods(periodo, 6)?;
+        let rolling_start_year = (rolling[0] / 100) as u16;
+        let anios_completos_hasta = rolling_start_year.saturating_sub(1);
         let pay_cols = build_payment_columns_layout(periodo)?;
-        let partial_label = pay_cols
-            .iter()
-            .find_map(|c| match c.kind {
-                PaymentColumnKind::PartialYear { .. } => Some(c.header.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| {
-                let prev_year = (rolling[0] / 100).saturating_sub(1);
-                format!("ACUM_{prev_year}")
-            });
+        let partial_label: Option<String> = pay_cols.iter().find_map(|c| match c.kind {
+            PaymentColumnKind::PartialYear { .. } => Some(c.header.clone()),
+            _ => None,
+        });
+        let tiene_parcial: i8 = if partial_label.is_some() { 1 } else { 0 };
         let m_labels: Vec<String> = rolling
             .iter()
             .map(|p| Ok(format!("PAG_{}", format_month_abbr(*p)?)))
@@ -2342,11 +2347,13 @@ impl AsignacionesV2Generator {
 
         sqlx::query(&format!(
             "INSERT INTO `{reports_db}`.`asignaciones_periodo_metadata` \
-             (PERIODO, ETIQUETA_MEJOR_GESTION_MES_ANT, ETIQUETA_ACUM_PARCIAL, \
+             (PERIODO, ANIOS_COMPLETOS_HASTA, TIENE_PARCIAL, ETIQUETA_MEJOR_GESTION_MES_ANT, ETIQUETA_ACUM_PARCIAL, \
               ETIQUETA_PAG_M6, ETIQUETA_PAG_M5, ETIQUETA_PAG_M4, ETIQUETA_PAG_M3, ETIQUETA_PAG_M2, ETIQUETA_PAG_M1, \
               PERIODO_M6, PERIODO_M5, PERIODO_M4, PERIODO_M3, PERIODO_M2, PERIODO_M1, ETIQUETA_ESTADO_M1) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON DUPLICATE KEY UPDATE \
+              ANIOS_COMPLETOS_HASTA = VALUES(ANIOS_COMPLETOS_HASTA), \
+              TIENE_PARCIAL = VALUES(TIENE_PARCIAL), \
               ETIQUETA_MEJOR_GESTION_MES_ANT = VALUES(ETIQUETA_MEJOR_GESTION_MES_ANT), \
               ETIQUETA_ACUM_PARCIAL = VALUES(ETIQUETA_ACUM_PARCIAL), \
               ETIQUETA_PAG_M6 = VALUES(ETIQUETA_PAG_M6), \
@@ -2364,6 +2371,8 @@ impl AsignacionesV2Generator {
               ETIQUETA_ESTADO_M1 = VALUES(ETIQUETA_ESTADO_M1)"
         ))
         .bind(periodo)
+        .bind(anios_completos_hasta)
+        .bind(tiene_parcial)
         .bind(&mejor_mes)
         .bind(&partial_label)
         .bind(&m_labels[0])
@@ -2389,26 +2398,133 @@ impl AsignacionesV2Generator {
         Ok(())
     }
 
+    /// Al abrir un nuevo periodo mensual, hereda los atributos comerciales/demográficos y teléfonos
+    /// (`ZONA`, `EDAD`, `SEXO`, `ESTADO_CIVIL`, `CEL1..CEL3`, `ORIGEN`, `MEJOR_REACCION`, `ULTIMA_GESTION`)
+    /// del periodo inmediato anterior si existen, completando así los campos no financieros.
+    async fn enrich_opening_commercial_fields_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+        reports_db: &str,
+        periodo: u32,
+    ) -> Result<()> {
+        let prev_period = previous_n_periods(periodo, 1)?[0];
+        sqlx::query(&format!(
+            "UPDATE `{reports_db}`.`asignaciones` cur \
+             INNER JOIN `{reports_db}`.`asignaciones` prev \
+                 ON prev.PERIODO = ? \
+                AND prev.DOCUMENTO = cur.DOCUMENTO \
+                AND COALESCE(prev.ENTIDAD, '') = COALESCE(cur.ENTIDAD, '') \
+                AND COALESCE(prev.COSECHA, '') = COALESCE(cur.COSECHA, '') \
+             SET cur.ZONA = COALESCE(cur.ZONA, prev.ZONA), \
+                 cur.TIPO_MONTO = COALESCE(cur.TIPO_MONTO, prev.TIPO_MONTO), \
+                 cur.R_KAPITAL = COALESCE(cur.R_KAPITAL, prev.R_KAPITAL), \
+                 cur.EDAD = COALESCE(cur.EDAD, prev.EDAD), \
+                 cur.SEXO = COALESCE(cur.SEXO, prev.SEXO), \
+                 cur.ESTADO_CIVIL = COALESCE(cur.ESTADO_CIVIL, prev.ESTADO_CIVIL), \
+                 cur.CEL1 = COALESCE(cur.CEL1, prev.CEL1), \
+                 cur.CEL2 = COALESCE(cur.CEL2, prev.CEL2), \
+                 cur.CEL3 = COALESCE(cur.CEL3, prev.CEL3), \
+                 cur.ORIGEN = COALESCE(cur.ORIGEN, prev.ORIGEN), \
+                 cur.MEJOR_REACCION = COALESCE(cur.MEJOR_REACCION, prev.MEJOR_REACCION), \
+                 cur.ULTIMA_GESTION = COALESCE(cur.ULTIMA_GESTION, prev.ULTIMA_GESTION) \
+             WHERE cur.PERIODO = ?"
+        ))
+        .bind(prev_period)
+        .bind(periodo)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones enrich commercial fields"),
+            source: e,
+        })?;
+        Ok(())
+    }
+
+    /// Sincroniza la fuente mensual normalizada `asignaciones_gestiones_mensuales` para `periodo`
+    /// con `PERIODO_GESTION = mes_anterior`. Nunca reutiliza `MEJOR_GESTION_NOVIEMBRE` para
+    /// periodos distintos de `202612`.
+    async fn sync_monthly_gestiones_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+        reports_db: &str,
+        periodo: u32,
+    ) -> Result<()> {
+        let has_gm: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'asignaciones_gestiones_mensuales'",
+        )
+        .bind(reports_db)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones_gestiones_mensuales check"),
+            source: e,
+        })?;
+        if has_gm == 0 {
+            return Ok(());
+        }
+
+        let prev_period = previous_n_periods(periodo, 1)?[0];
+        let mes_ant_expr = match prev_period {
+            202611 => "NULLIF(TRIM(a.MEJOR_GESTION_NOVIEMBRE), '')",
+            202610 => "NULLIF(TRIM(a.MEJOR_GESTION_OCTUBRE), '')",
+            _ => "NULL",
+        };
+        sqlx::query(&format!(
+            "INSERT INTO `{reports_db}`.`asignaciones_gestiones_mensuales` \
+             (PERIODO, REPORTE_ID, PERIODO_GESTION, MEJOR_REACCION, ULTIMA_GESTION, MEJOR_GESTION_MES_ANT) \
+             SELECT a.PERIODO, a.ID, ?, \
+                    NULLIF(TRIM(a.MEJOR_REACCION), ''), \
+                    NULLIF(TRIM(a.ULTIMA_GESTION), ''), \
+                    {mes_ant_expr} \
+             FROM `{reports_db}`.`asignaciones` a \
+             WHERE a.PERIODO = ? \
+             ON DUPLICATE KEY UPDATE \
+               PERIODO_GESTION = VALUES(PERIODO_GESTION), \
+               MEJOR_REACCION = COALESCE(VALUES(MEJOR_REACCION), `{reports_db}`.`asignaciones_gestiones_mensuales`.MEJOR_REACCION), \
+               ULTIMA_GESTION = COALESCE(VALUES(ULTIMA_GESTION), `{reports_db}`.`asignaciones_gestiones_mensuales`.ULTIMA_GESTION), \
+               MEJOR_GESTION_MES_ANT = COALESCE(`{reports_db}`.`asignaciones_gestiones_mensuales`.MEJOR_GESTION_MES_ANT, VALUES(MEJOR_GESTION_MES_ANT))"
+        ))
+        .bind(prev_period)
+        .bind(periodo)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones_gestiones_mensuales upsert"),
+            source: e,
+        })?;
+        Ok(())
+    }
+
     async fn sync_powerquery_payment_summary_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
         reports_db: &str,
         periodo: u32,
         agg_hist: &BTreeMap<(u64, u32), Decimal>,
     ) -> Result<()> {
-        let has_summary_tbl: i64 = sqlx::query_scalar(
+        let has_pq_tbls: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM information_schema.TABLES \
-             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'asignaciones_pagos_resumen_pq'",
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME IN ('asignaciones_pagos_resumen_pq', 'asignaciones_pagos_anuales_pq')",
         )
         .bind(reports_db)
         .fetch_one(&mut **tx)
         .await
         .map_err(|e| DatabaseError::QueryFailed {
-            target: format!("{reports_db}.asignaciones_pagos_resumen_pq check"),
+            target: format!("{reports_db}.asignaciones_pagos_*_pq check"),
             source: e,
         })?;
-        if has_summary_tbl == 0 {
+        if has_pq_tbls < 2 {
             return Ok(());
         }
+
+        sqlx::query(&format!(
+            "DELETE FROM `{reports_db}`.`asignaciones_pagos_anuales_pq` WHERE PERIODO = ?"
+        ))
+        .bind(periodo)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones_pagos_anuales_pq delete"),
+            source: e,
+        })?;
 
         sqlx::query(&format!(
             "DELETE FROM `{reports_db}`.`asignaciones_pagos_resumen_pq` WHERE PERIODO = ?"
@@ -2421,64 +2537,111 @@ impl AsignacionesV2Generator {
             source: e,
         })?;
 
+        Self::upsert_powerquery_payment_buckets_tx(tx, reports_db, periodo, agg_hist).await
+    }
+
+    /// Calcula e inserta/actualiza los buckets normalizados anuales (`asignaciones_pagos_anuales_pq`)
+    /// y el resumen de ventana móvil (`asignaciones_pagos_resumen_pq`) a partir de `build_payment_columns_layout(periodo)`.
+    /// Garantiza que `SUM(anuales + parcial + M6..M1) == ACUM_PAGO` para cualquier año (2026, 2027, 2028+),
+    /// sin mezclar nunca años distintos dentro de `ACUM_PARCIAL_VENTANA`.
+    async fn upsert_powerquery_payment_buckets_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+        reports_db: &str,
+        periodo: u32,
+        agg_hist: &BTreeMap<(u64, u32), Decimal>,
+    ) -> Result<()> {
+        let pay_cols = build_payment_columns_layout(periodo)?;
         let rolling = previous_n_periods(periodo, 6)?;
-        let rolling_start = rolling[0];
         let estado_m1 = format_month_abbr(rolling[5])?;
 
         #[derive(Default)]
-        struct PqRow {
-            a2019: Decimal,
-            a2020: Decimal,
-            a2021: Decimal,
-            a2022: Decimal,
-            a2023: Decimal,
-            a2024: Decimal,
-            a2025: Decimal,
-            parcial: Decimal,
+        struct PqSummaryRow {
+            acum_anios_completos: Decimal,
+            acum_parcial_ventana: Decimal,
             m: [Decimal; 6],
             total: Decimal,
         }
 
-        let mut by_rep: BTreeMap<u64, PqRow> = BTreeMap::new();
+        let mut summary_by_rep: BTreeMap<u64, PqSummaryRow> = BTreeMap::new();
+        let mut annual_rows: BTreeMap<(u64, u16), (String, i8, Decimal)> = BTreeMap::new();
+
         for ((rep_id, per_pago), monto) in agg_hist {
-            let entry = by_rep.entry(*rep_id).or_default();
-            entry.total += *monto;
-            if let Some(idx) = rolling.iter().position(|p| *p == *per_pago) {
-                entry.m[idx] += *monto;
-            } else if *per_pago < rolling_start {
-                let y = per_pago / 100;
-                match y {
-                    2019 => entry.a2019 += *monto,
-                    2020 => entry.a2020 += *monto,
-                    2021 => entry.a2021 += *monto,
-                    2022 => entry.a2022 += *monto,
-                    2023 => entry.a2023 += *monto,
-                    2024 => entry.a2024 += *monto,
-                    2025 => entry.a2025 += *monto,
-                    _ if y >= 2026 => entry.parcial += *monto,
-                    _ => {}
+            if *per_pago >= periodo {
+                continue;
+            }
+            let entry = summary_by_rep.entry(*rep_id).or_default();
+            for col in &pay_cols {
+                if col.matches_period(*per_pago) {
+                    match col.kind {
+                        PaymentColumnKind::FullYear(year) => {
+                            entry.acum_anios_completos += *monto;
+                            entry.total += *monto;
+                            annual_rows
+                                .entry((*rep_id, year as u16))
+                                .and_modify(|(_, _, m)| *m += *monto)
+                                .or_insert((col.header.clone(), 0, *monto));
+                        }
+                        PaymentColumnKind::PartialYear { year, .. } => {
+                            entry.acum_parcial_ventana += *monto;
+                            entry.total += *monto;
+                            annual_rows
+                                .entry((*rep_id, year as u16))
+                                .and_modify(|(_, _, m)| *m += *monto)
+                                .or_insert((col.header.clone(), 1, *monto));
+                        }
+                        PaymentColumnKind::SingleMonth(p) => {
+                            if let Some(idx) = rolling.iter().position(|rp| *rp == p) {
+                                entry.m[idx] += *monto;
+                                entry.total += *monto;
+                            }
+                        }
+                    }
+                    break;
                 }
             }
         }
 
-        let insert_sql = format!(
-            "INSERT INTO `{reports_db}`.`asignaciones_pagos_resumen_pq` \
-             (PERIODO, REPORTE_ID, ACUM_2019, ACUM_2020, ACUM_2021, ACUM_2022, ACUM_2023, ACUM_2024, ACUM_2025, \
-              ACUM_PARCIAL_VENTANA, PAG_M6, PAG_M5, PAG_M4, PAG_M3, PAG_M2, PAG_M1, ACUM_PAGO, ETIQUETA_ESTADO_M1) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        let upsert_annual_sql = format!(
+            "INSERT INTO `{reports_db}`.`asignaciones_pagos_anuales_pq` \
+             (PERIODO, REPORTE_ID, ANIO, ETIQUETA, ES_PARCIAL, MONTO) \
+             VALUES (?, ?, ?, ?, ?, ?) \
+             ON DUPLICATE KEY UPDATE \
+               ETIQUETA = VALUES(ETIQUETA), ES_PARCIAL = VALUES(ES_PARCIAL), MONTO = VALUES(MONTO)"
         );
-        for (rep_id, row) in by_rep {
-            sqlx::query(&insert_sql)
+        for ((rep_id, anio), (etiqueta, es_parcial, monto)) in annual_rows {
+            sqlx::query(&upsert_annual_sql)
                 .bind(periodo)
                 .bind(rep_id)
-                .bind(row.a2019)
-                .bind(row.a2020)
-                .bind(row.a2021)
-                .bind(row.a2022)
-                .bind(row.a2023)
-                .bind(row.a2024)
-                .bind(row.a2025)
-                .bind(row.parcial)
+                .bind(anio)
+                .bind(&etiqueta)
+                .bind(es_parcial)
+                .bind(monto)
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("{reports_db}.asignaciones_pagos_anuales_pq upsert"),
+                    source: e,
+                })?;
+        }
+
+        let upsert_summary_sql = format!(
+            "INSERT INTO `{reports_db}`.`asignaciones_pagos_resumen_pq` \
+             (PERIODO, REPORTE_ID, ACUM_ANIOS_COMPLETOS, ACUM_PARCIAL_VENTANA, \
+              PAG_M6, PAG_M5, PAG_M4, PAG_M3, PAG_M2, PAG_M1, ACUM_PAGO, ETIQUETA_ESTADO_M1) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON DUPLICATE KEY UPDATE \
+               ACUM_ANIOS_COMPLETOS = VALUES(ACUM_ANIOS_COMPLETOS), \
+               ACUM_PARCIAL_VENTANA = VALUES(ACUM_PARCIAL_VENTANA), \
+               PAG_M6 = VALUES(PAG_M6), PAG_M5 = VALUES(PAG_M5), PAG_M4 = VALUES(PAG_M4), \
+               PAG_M3 = VALUES(PAG_M3), PAG_M2 = VALUES(PAG_M2), PAG_M1 = VALUES(PAG_M1), \
+               ACUM_PAGO = VALUES(ACUM_PAGO), ETIQUETA_ESTADO_M1 = VALUES(ETIQUETA_ESTADO_M1)"
+        );
+        for (rep_id, row) in summary_by_rep {
+            sqlx::query(&upsert_summary_sql)
+                .bind(periodo)
+                .bind(rep_id)
+                .bind(row.acum_anios_completos)
+                .bind(row.acum_parcial_ventana)
                 .bind(row.m[0])
                 .bind(row.m[1])
                 .bind(row.m[2])
@@ -2490,12 +2653,447 @@ impl AsignacionesV2Generator {
                 .execute(&mut **tx)
                 .await
                 .map_err(|e| DatabaseError::QueryFailed {
-                    target: format!("{reports_db}.asignaciones_pagos_resumen_pq insert"),
+                    target: format!("{reports_db}.asignaciones_pagos_resumen_pq upsert"),
                     source: e,
                 })?;
         }
 
         Ok(())
+    }
+
+    /// Actualización incremental de pagos provenientes del CDC (`pagos` INSERT/UPDATE/DELETE)
+    /// únicamente para los `numdoc` afectados del periodo vigente, sin recalcular toda la cartera.
+    /// Actualiza atómicamente: `asignaciones_pagos_vinculados`, `asignaciones_pagos_historicos`,
+    /// `asignaciones_pagos_anuales_pq`, `asignaciones_pagos_resumen_pq`, `ACUM_PAGO`, `ESTADO_PAGO`,
+    /// `SITUACION` y `MC`. Respeta `pagos.id` único y pagos tardíos de meses anteriores una sola vez.
+    pub async fn refresh_incremental_payments(
+        target_pool: &MySqlPool,
+        replica_schema: &str,
+        reports_db: &str,
+        periodo: u32,
+        active_period_lima: u32,
+        affected_numdocs: &[String],
+    ) -> Result<u64> {
+        use sqlx::Connection;
+        if !PeriodManager::is_valid_yyyymm(periodo) {
+            return Err(ReportError::InvalidPeriod(periodo).into());
+        }
+        if PeriodManager::is_historical(periodo, active_period_lima) {
+            return Err(ReportError::HistoricalPeriodBlocked {
+                period: periodo,
+                current_period: active_period_lima,
+            }
+            .into());
+        }
+        let docs: Vec<String> = affected_numdocs
+            .iter()
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if docs.is_empty() {
+            return Ok(0);
+        }
+
+        let mut lock_conn =
+            target_pool
+                .acquire()
+                .await
+                .map_err(|e| DatabaseError::ConnectionFailed {
+                    target: format!("{reports_db} (lock incremental pagos)"),
+                    source: e,
+                })?;
+        let lock_acquired: Option<i32> = sqlx::query("SELECT GET_LOCK(?, 0)")
+            .bind(ASIGNACIONES_COOPERATIVE_LOCK)
+            .fetch_one(&mut *lock_conn)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: ASIGNACIONES_COOPERATIVE_LOCK.into(),
+                source: e,
+            })?
+            .try_get(0)
+            .unwrap_or(None);
+        if lock_acquired != Some(1) {
+            return Err(ReportError::ExecutionFailed(format!(
+                "Bloqueo cooperativo '{}' ocupado",
+                ASIGNACIONES_COOPERATIVE_LOCK
+            ))
+            .into());
+        }
+
+        let res = async {
+            let mut tx = lock_conn.begin().await.map_err(|e| DatabaseError::TransactionError {
+                target: format!("{reports_db} incremental pagos tx"),
+                source: e,
+            })?;
+
+            let mc_rows = sqlx::query(&format!(
+                "SELECT SITUACION, MC FROM `{reports_db}`.`asignaciones_catalogo_mc` WHERE ACTIVO = 1"
+            ))
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: format!("{reports_db}.asignaciones_catalogo_mc read"),
+                source: e,
+            })?;
+            let mut mc_catalog: HashMap<String, CategoriaMc> = HashMap::new();
+            for r in mc_rows {
+                let sit: String = r.get("SITUACION");
+                let mc_s: String = r.get("MC");
+                if let Some(c) = CategoriaMc::parse(&mc_s) {
+                    mc_catalog.insert(normalize_tipificacion(&sit), c);
+                }
+            }
+
+            let cutoff = NaiveDate::from_ymd_opt((periodo / 100) as i32, periodo % 100, 1)
+                .ok_or(ReportError::InvalidPeriod(periodo))?;
+            let breached_map =
+                Self::load_breached_promises_tx(&mut tx, replica_schema, reports_db, periodo)
+                    .await?;
+            let exclusions_table = PeriodManager::exclusions_table_name(periodo);
+
+            let mut updated_reportes: u64 = 0;
+
+            for doc in &docs {
+                let rep_rows = sqlx::query(&format!(
+                    "SELECT ID, COALESCE(ENTIDAD, '') AS ENTIDAD, COALESCE(COSECHA, '') AS COSECHA, \
+                            MEJOR_REACCION, SITUACION \
+                     FROM `{reports_db}`.`asignaciones` \
+                     WHERE PERIODO = ? AND DOCUMENTO = ?"
+                ))
+                .bind(periodo)
+                .bind(doc)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("{reports_db}.asignaciones doc read"),
+                    source: e,
+                })?;
+
+                if rep_rows.is_empty() {
+                    continue;
+                }
+
+                let rep_ids: Vec<u64> = rep_rows.iter().map(|r| r.get("ID")).collect();
+                let is_excluded_doc: i64 = sqlx::query_scalar(&format!(
+                    "SELECT COUNT(*) FROM `{reports_db}`.`{exclusions_table}` \
+                     WHERE PERIODO = ? AND DOCUMENTO = ?"
+                ))
+                .bind(periodo)
+                .bind(doc)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap_or(0);
+
+                let ap_rows = sqlx::query(&format!(
+                    "SELECT aca.reporte_id, aca.operacion, COALESCE(a.ENTIDAD, '') AS ent, COALESCE(a.COSECHA, '') AS cos \
+                     FROM `{reports_db}`.`asignaciones_cuentas_apertura` aca \
+                     INNER JOIN `{reports_db}`.`asignaciones` a ON a.ID = aca.reporte_id AND a.PERIODO = aca.periodo \
+                     WHERE aca.periodo = ? AND aca.numdoc = ?"
+                ))
+                .bind(periodo)
+                .bind(doc)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("{reports_db}.asignaciones_cuentas_apertura doc read"),
+                    source: e,
+                })?;
+
+                let mut by_op: HashMap<String, Vec<(u64, String, String)>> = HashMap::new();
+                let mut all_cands: Vec<(u64, String, String)> = Vec::new();
+                for r in ap_rows {
+                    let rid: u64 = r.get("reporte_id");
+                    let op: String = r.get("operacion");
+                    let e = normalize_label(&r.get::<String, _>("ent"));
+                    let c = normalize_label(&r.get::<String, _>("cos"));
+                    if !op.trim().is_empty() {
+                        by_op
+                            .entry(op.trim().to_string())
+                            .or_default()
+                            .push((rid, e.clone(), c.clone()));
+                    }
+                    all_cands.push((rid, e, c));
+                }
+
+                for rid in &rep_ids {
+                    for tbl in [
+                        "asignaciones_pagos_vinculados",
+                        "asignaciones_pagos_historicos",
+                        "asignaciones_pagos_anuales_pq",
+                        "asignaciones_pagos_resumen_pq",
+                    ] {
+                        sqlx::query(&format!(
+                            "DELETE FROM `{reports_db}`.`{tbl}` WHERE PERIODO = ? AND REPORTE_ID = ?"
+                        ))
+                        .bind(periodo)
+                        .bind(*rid)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| DatabaseError::QueryFailed {
+                            target: format!("{reports_db}.{tbl} doc delete"),
+                            source: e,
+                        })?;
+                    }
+                }
+
+                let p_rows = sqlx::query(&format!(
+                    "SELECT id, COALESCE(operacion, '') AS operacion, COALESCE(entidad, '') AS entidad, \
+                            COALESCE(cosecha, '') AS cosecha, COALESCE(monto_pagado, 0.00) AS monto, fecha \
+                     FROM `{replica_schema}`.`pagos` \
+                     WHERE numdoc = ? AND fecha IS NOT NULL AND fecha < ? AND COALESCE(monto_pagado, 0) > 0 \
+                     ORDER BY id ASC"
+                ))
+                .bind(doc)
+                .bind(cutoff)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("{replica_schema}.pagos doc read"),
+                    source: e,
+                })?;
+
+                let mut agg_hist: BTreeMap<(u64, u32), Decimal> = BTreeMap::new();
+                let mut rep_total: HashMap<u64, Decimal> = HashMap::new();
+                let mut rep_max_per: HashMap<u64, (u32, NaiveDate)> = HashMap::new();
+
+                for pr in p_rows {
+                    let pago_id: u64 = pr.get("id");
+                    let op: String = pr.get("operacion");
+                    let ent_norm = normalize_label(&pr.get::<String, _>("entidad"));
+                    let cos_norm = normalize_label(&pr.get::<String, _>("cosecha"));
+                    let monto: Decimal = pr.get("monto");
+                    let fecha: NaiveDate = pr.get("fecha");
+                    let per_pago: u32 = (fecha.year() as u32) * 100 + fecha.month();
+
+                    let raw_cands = if !op.trim().is_empty() {
+                        by_op.get(op.trim()).cloned().unwrap_or_default()
+                    } else {
+                        all_cands.clone()
+                    };
+                    let mut matched: Vec<u64> = raw_cands
+                        .into_iter()
+                        .filter(|(_, e, c)| {
+                            (ent_norm.is_empty() || e.is_empty() || *e == ent_norm)
+                                && (cos_norm.is_empty() || c.is_empty() || *c == cos_norm)
+                        })
+                        .map(|(id, _, _)| id)
+                        .collect();
+                    matched.sort_unstable();
+                    matched.dedup();
+
+                    let (rep_opt, estado, detalle) = if matched.len() == 1 {
+                        let rid = matched[0];
+                        *agg_hist.entry((rid, per_pago)).or_insert(Decimal::ZERO) += monto;
+                        *rep_total.entry(rid).or_insert(Decimal::ZERO) += monto;
+                        rep_max_per
+                            .entry(rid)
+                            .and_modify(|(mp, md)| {
+                                if fecha > *md {
+                                    *mp = per_pago;
+                                    *md = fecha;
+                                }
+                            })
+                            .or_insert((per_pago, fecha));
+                        (Some(rid), "VINCULADO", None)
+                    } else if matched.len() > 1 {
+                        (None, "AMBIGUO", Some(format!("Múltiples candidatos: {:?}", matched)))
+                    } else if is_excluded_doc > 0 {
+                        (None, "CARTERA_EXCLUIDA", Some("Documento excluido".into()))
+                    } else {
+                        (None, "SIN_CORRESPONDENCIA", Some("Sin cuenta en apertura".into()))
+                    };
+
+                    sqlx::query(&format!(
+                        "INSERT INTO `{reports_db}`.`asignaciones_pagos_vinculados` \
+                         (PERIODO, PAGO_ID, REPORTE_ID, PERIODO_PAGO, FECHA_PAGO, MONTO, ESTADO_VINCULO, DETALLE) \
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+                         ON DUPLICATE KEY UPDATE \
+                           REPORTE_ID = VALUES(REPORTE_ID), PERIODO_PAGO = VALUES(PERIODO_PAGO), \
+                           FECHA_PAGO = VALUES(FECHA_PAGO), MONTO = VALUES(MONTO), \
+                           ESTADO_VINCULO = VALUES(ESTADO_VINCULO), DETALLE = VALUES(DETALLE)"
+                    ))
+                    .bind(periodo)
+                    .bind(pago_id)
+                    .bind(rep_opt)
+                    .bind(per_pago)
+                    .bind(fecha)
+                    .bind(monto)
+                    .bind(estado)
+                    .bind(&detalle)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DatabaseError::QueryFailed {
+                        target: format!("{reports_db}.asignaciones_pagos_vinculados doc upsert"),
+                        source: e,
+                    })?;
+                }
+
+                for ((rid, per_pago), monto) in &agg_hist {
+                    sqlx::query(&format!(
+                        "INSERT INTO `{reports_db}`.`asignaciones_pagos_historicos` \
+                         (PERIODO, REPORTE_ID, PERIODO_PAGO, MONTO) VALUES (?, ?, ?, ?)"
+                    ))
+                    .bind(periodo)
+                    .bind(*rid)
+                    .bind(*per_pago)
+                    .bind(*monto)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DatabaseError::QueryFailed {
+                        target: format!("{reports_db}.asignaciones_pagos_historicos doc insert"),
+                        source: e,
+                    })?;
+                }
+
+                Self::upsert_powerquery_payment_buckets_tx(&mut tx, reports_db, periodo, &agg_hist)
+                    .await?;
+
+                for rr in rep_rows {
+                    let rid: u64 = rr.get("ID");
+                    let mr: Option<String> = rr.try_get("MEJOR_REACCION").ok().flatten();
+                    let cur_sit: Option<String> = rr.try_get("SITUACION").ok().flatten();
+                    let total_m = rep_total.get(&rid).copied().unwrap_or(Decimal::ZERO);
+                    let max_p = rep_max_per.get(&rid).map(|(p, _)| *p);
+                    let estado_pago = format_estado_pago(periodo, max_p)?;
+                    let fallback_sit = cur_sit.as_deref().filter(|s| {
+                        let up = normalize_label(s);
+                        up != "VIENEN PAGANDO" && !up.starts_with("DEJARON DE PAGAR")
+                    });
+                    let (sit_final, mc_opt, _) = classify_effective_situacion(
+                        periodo,
+                        max_p,
+                        breached_map.get(&rid).copied(),
+                        mr.as_deref(),
+                        fallback_sit,
+                        &mc_catalog,
+                    )?;
+                    let mc_str = mc_opt.map(|c| c.as_str().to_string());
+                    sqlx::query(&format!(
+                        "UPDATE `{reports_db}`.`asignaciones` \
+                         SET ACUM_PAGO = ?, ESTADO_PAGO = ?, SITUACION = ?, MC = ? \
+                         WHERE ID = ? AND PERIODO = ?"
+                    ))
+                    .bind(total_m)
+                    .bind(&estado_pago)
+                    .bind(&sit_final)
+                    .bind(&mc_str)
+                    .bind(rid)
+                    .bind(periodo)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DatabaseError::QueryFailed {
+                        target: format!("{reports_db}.asignaciones incremental pago update"),
+                        source: e,
+                    })?;
+                    updated_reportes += 1;
+                }
+            }
+
+            tx.commit().await.map_err(|e| DatabaseError::TransactionError {
+                target: format!("{reports_db} incremental pagos commit"),
+                source: e,
+            })?;
+            Ok(updated_reportes)
+        }
+        .await;
+
+        let _ = sqlx::query("SELECT RELEASE_LOCK(?)")
+            .bind(ASIGNACIONES_COOPERATIVE_LOCK)
+            .fetch_one(&mut *lock_conn)
+            .await;
+
+        res
+    }
+
+    /// Genera metadatos y estructuras auxiliares de Power Query para un periodo histórico
+    /// publicado (p. ej. noviembre 2026 = `202611`) **SIN modificar ningún registro de `asignaciones`**.
+    pub async fn backfill_historical_powerquery_metadata(
+        target_pool: &MySqlPool,
+        replica_schema: &str,
+        reports_db: &str,
+        historical_periodo: u32,
+    ) -> Result<u64> {
+        if !PeriodManager::is_valid_yyyymm(historical_periodo) {
+            return Err(ReportError::InvalidPeriod(historical_periodo).into());
+        }
+
+        let mut tx = target_pool
+            .begin()
+            .await
+            .map_err(|e| DatabaseError::TransactionError {
+                target: format!("{reports_db} historical pq backfill tx"),
+                source: e,
+            })?;
+
+        let count_hist: i64 = sqlx::query_scalar(&format!(
+            "SELECT COUNT(*) FROM `{reports_db}`.`asignaciones` WHERE PERIODO = ?"
+        ))
+        .bind(historical_periodo)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones historical count"),
+            source: e,
+        })?;
+
+        if count_hist == 0 {
+            tx.rollback().await.ok();
+            return Ok(0);
+        }
+
+        Self::sync_powerquery_cosechas_and_metadata_tx(
+            &mut tx,
+            replica_schema,
+            reports_db,
+            historical_periodo,
+        )
+        .await?;
+
+        Self::sync_monthly_gestiones_tx(&mut tx, reports_db, historical_periodo).await?;
+
+        let hist_rows = sqlx::query(&format!(
+            "SELECT REPORTE_ID, PERIODO_PAGO, MONTO \
+             FROM `{reports_db}`.`asignaciones_pagos_historicos` \
+             WHERE PERIODO = ?"
+        ))
+        .bind(historical_periodo)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones_pagos_historicos historical read"),
+            source: e,
+        })?;
+
+        let mut agg_hist: BTreeMap<(u64, u32), Decimal> = BTreeMap::new();
+        for r in hist_rows {
+            let rid: u64 = r.get("REPORTE_ID");
+            let pp: u32 = r
+                .try_get::<i32, _>("PERIODO_PAGO")
+                .map(|v| v as u32)
+                .or_else(|_| r.try_get::<u32, _>("PERIODO_PAGO"))
+                .unwrap_or(0);
+            let m: Decimal = r.get("MONTO");
+            *agg_hist.entry((rid, pp)).or_insert(Decimal::ZERO) += m;
+        }
+
+        Self::sync_powerquery_payment_summary_tx(
+            &mut tx,
+            reports_db,
+            historical_periodo,
+            &agg_hist,
+        )
+        .await?;
+
+        tx.commit()
+            .await
+            .map_err(|e| DatabaseError::TransactionError {
+                target: format!("{reports_db} historical pq backfill commit"),
+                source: e,
+            })?;
+
+        Ok(count_hist as u64)
     }
 
     /// Carga el periodo máximo (`YYYYMM < periodo`) de promesas aprobadas incumplidas por `reporte_id`,

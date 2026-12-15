@@ -1,24 +1,28 @@
 -- ============================================================================
--- KP INVEST - RUST-PROD-05 | ARQUITECTURA DE CONSUMO POWER QUERY (SOLO LECTURA)
+-- KP INVEST - RUST-PROD-05 (VALIDACIÓN FINAL) | ARQUITECTURA POWER QUERY
 -- Esquema objetivo: `kp_reportes` (MySQL 8.0)
 --
--- Objetivo:
---   1. Pre-consolidar métricas de pagos dinámicos y FECHA_COMPRA por cosecha
---      en tablas ligeras indexadas por PK (sin duplicar la cartera ni agregar
---      columnas físicas mensuales a `asignaciones`).
---   2. Exponer `vw_asignaciones_powerquery` (todos los canales y periodos) con
---      las 51 columnas comerciales exactas + (PERIODO, ID) para filtrado,
---      operando con `eq_ref` por PK (cero `Using temporary`, cero `Using filesort`).
---   3. Exponer `vw_asignaciones_powerquery_vigente` (periodo activo America/Lima)
---      y `vw_asignaciones_powerquery_metadata` para renombrado automático de
---      encabezados comerciales en Power Query (diciembre 2026, enero 2027, etc.).
---   4. Documentar los permisos mínimos de la cuenta de solo lectura para Power Query.
+-- Diseño sin columnas físicas dependientes del año ni del mes:
+--   1. `asignaciones_cosechas_fechas`: FECHA_COMPRA por (ENTIDAD, COSECHA) (~29 filas).
+--   2. `asignaciones_periodo_metadata`: encabezados dinámicos por PERIODO (incluye
+--      `ANIOS_COMPLETOS_HASTA`, `TIENE_PARCIAL` y `ETIQUETA_ACUM_PARCIAL` nullable).
+--   3. `asignaciones_pagos_anuales_pq`: acumulados anuales completos y parcial del año
+--      de inicio de ventana en formato normalizado `(PERIODO, REPORTE_ID, ANIO)` —
+--      nunca mezcla años distintos ni requiere alterar tablas cada año (2026..2028+).
+--   4. `asignaciones_pagos_resumen_pq`: resumen por PK `(PERIODO, REPORTE_ID)` con
+--      `ACUM_ANIOS_COMPLETOS`, `ACUM_PARCIAL_VENTANA`, `PAG_M6..PAG_M1`, `ACUM_PAGO`.
+--   5. `asignaciones_gestiones_mensuales`: fuente mensual normalizada por `(PERIODO, REPORTE_ID)`
+--      para `MEJOR_REACCION`, `ULTIMA_GESTION` y `MEJOR_GESTION_MES_ANT` real del mes anterior.
+--   6. `asignaciones_metas_recalc_pendientes`: cola duradera de grupos de metas pendientes
+--      para recuperación ante interrupciones tras reasignaciones entre canales.
+--   7. Vistas `SQL SECURITY INVOKER`: `vw_asignaciones_powerquery`,
+--      `vw_asignaciones_powerquery_vigente`, `vw_asignaciones_pagos_anuales_pq`,
+--      `vw_asignaciones_powerquery_metadata`.
 -- ============================================================================
 
 USE `kp_reportes`;
 
 -- Índice compuesto (PERIODO, ID) en `asignaciones` para barrido secuencial por periodo
--- sin filesort ni escaneo de periodos históricos (idempotente).
 SET @has_idx_periodo_id := (
     SELECT COUNT(*)
     FROM information_schema.STATISTICS
@@ -35,8 +39,7 @@ PREPARE stmt_idx_pq FROM @sql_idx_periodo_id;
 EXECUTE stmt_idx_pq;
 DEALLOCATE PREPARE stmt_idx_pq;
 
--- 1. Catálogo ligero de FECHA_COMPRA por (ENTIDAD, COSECHA) resuelto dinámicamente
---    desde `kp_crm_replica.clientes_cuentas.fecha_compra` (~29 filas).
+-- 1. Catálogo ligero de FECHA_COMPRA por (ENTIDAD, COSECHA) desde `clientes_cuentas.fecha_compra`
 CREATE TABLE IF NOT EXISTS `asignaciones_cosechas_fechas` (
     `ENTIDAD` VARCHAR(120) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
     `COSECHA` VARCHAR(120) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
@@ -45,12 +48,13 @@ CREATE TABLE IF NOT EXISTS `asignaciones_cosechas_fechas` (
     PRIMARY KEY (`ENTIDAD`, `COSECHA`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- 2. Metadatos dinámicos por periodo (1 fila por YYYYMM) para renombrado automático
---    de encabezados en Power Query sin romper consultas al cambiar de mes o año.
+-- 2. Metadatos dinámicos por periodo (1 fila por YYYYMM)
 CREATE TABLE IF NOT EXISTS `asignaciones_periodo_metadata` (
     `PERIODO` INT UNSIGNED NOT NULL,
+    `ANIOS_COMPLETOS_HASTA` SMALLINT UNSIGNED NOT NULL,
+    `TIENE_PARCIAL` TINYINT(1) NOT NULL DEFAULT 1,
     `ETIQUETA_MEJOR_GESTION_MES_ANT` VARCHAR(48) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
-    `ETIQUETA_ACUM_PARCIAL` VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+    `ETIQUETA_ACUM_PARCIAL` VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
     `ETIQUETA_PAG_M6` VARCHAR(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
     `ETIQUETA_PAG_M5` VARCHAR(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
     `ETIQUETA_PAG_M4` VARCHAR(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
@@ -68,19 +72,23 @@ CREATE TABLE IF NOT EXISTS `asignaciones_periodo_metadata` (
     PRIMARY KEY (`PERIODO`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- 3. Resumen pre-consolidado de pagos históricos por (PERIODO, REPORTE_ID) para Power Query.
---    Poblado atómicamente por `AsignacionesV2Generator::run` a partir de `asignaciones_pagos_historicos`.
---    Evita GROUP BY y tablas temporales sobre 238,712+ filas en cada actualización de Power Query.
+-- 3. Acumulados anuales completos y parcial normalizados (sin columnas físicas fijas 2019..2025)
+CREATE TABLE IF NOT EXISTS `asignaciones_pagos_anuales_pq` (
+    `PERIODO` INT UNSIGNED NOT NULL,
+    `REPORTE_ID` BIGINT UNSIGNED NOT NULL,
+    `ANIO` SMALLINT UNSIGNED NOT NULL,
+    `ETIQUETA` VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+    `ES_PARCIAL` TINYINT(1) NOT NULL DEFAULT 0,
+    `MONTO` DECIMAL(18,2) NOT NULL DEFAULT 0.00,
+    PRIMARY KEY (`PERIODO`, `REPORTE_ID`, `ANIO`),
+    KEY `idx_pq_anual_periodo_etiqueta` (`PERIODO`, `ANIO`, `ETIQUETA`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 4. Resumen pre-consolidado de pagos por PK `(PERIODO, REPORTE_ID)` para Power Query
 CREATE TABLE IF NOT EXISTS `asignaciones_pagos_resumen_pq` (
     `PERIODO` INT UNSIGNED NOT NULL,
     `REPORTE_ID` BIGINT UNSIGNED NOT NULL,
-    `ACUM_2019` DECIMAL(18,2) NOT NULL DEFAULT 0.00,
-    `ACUM_2020` DECIMAL(18,2) NOT NULL DEFAULT 0.00,
-    `ACUM_2021` DECIMAL(18,2) NOT NULL DEFAULT 0.00,
-    `ACUM_2022` DECIMAL(18,2) NOT NULL DEFAULT 0.00,
-    `ACUM_2023` DECIMAL(18,2) NOT NULL DEFAULT 0.00,
-    `ACUM_2024` DECIMAL(18,2) NOT NULL DEFAULT 0.00,
-    `ACUM_2025` DECIMAL(18,2) NOT NULL DEFAULT 0.00,
+    `ACUM_ANIOS_COMPLETOS` DECIMAL(18,2) NOT NULL DEFAULT 0.00,
     `ACUM_PARCIAL_VENTANA` DECIMAL(18,2) NOT NULL DEFAULT 0.00,
     `PAG_M6` DECIMAL(18,2) NOT NULL DEFAULT 0.00,
     `PAG_M5` DECIMAL(18,2) NOT NULL DEFAULT 0.00,
@@ -93,9 +101,38 @@ CREATE TABLE IF NOT EXISTS `asignaciones_pagos_resumen_pq` (
     PRIMARY KEY (`PERIODO`, `REPORTE_ID`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- 4. Vista principal de consumo para Power Query (TODOS los canales: KP INVEST, OUT, JUDICIAL).
---    Expone PERIODO e ID para filtrado/relaciones + las 51 columnas comerciales en el orden oficial.
---    `SQL SECURITY INVOKER` garantiza el principio de mínimo privilegio.
+-- 5. Fuente mensual normalizada de gestiones (MEJOR_REACCION, ULTIMA_GESTION, MEJOR_GESTION_MES_ANT)
+CREATE TABLE IF NOT EXISTS `asignaciones_gestiones_mensuales` (
+    `PERIODO` INT UNSIGNED NOT NULL,
+    `REPORTE_ID` BIGINT UNSIGNED NOT NULL,
+    `PERIODO_GESTION` INT UNSIGNED NOT NULL,
+    `MEJOR_REACCION` VARCHAR(150) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
+    `ULTIMA_GESTION` VARCHAR(150) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
+    `MEJOR_GESTION_MES_ANT` VARCHAR(150) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
+    `UPDATED_AT` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`PERIODO`, `REPORTE_ID`),
+    KEY `idx_gm_periodo_gestion` (`PERIODO`, `PERIODO_GESTION`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 6. Cola duradera de recálculo incremental de metas (recuperación ante interrupciones)
+CREATE TABLE IF NOT EXISTS `asignaciones_metas_recalc_pendientes` (
+    `PERIODO` INT UNSIGNED NOT NULL,
+    `T_CANAL` VARCHAR(40) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+    `NUEVO_GESTOR` VARCHAR(150) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+    `COSECHA_KEY` VARCHAR(120) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT '',
+    `ESTADO` ENUM('pending', 'done') CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'pending',
+    `RUN_ID` CHAR(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL DEFAULT NULL,
+    `UPDATED_AT` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`PERIODO`, `T_CANAL`, `NUEVO_GESTOR`, `COSECHA_KEY`),
+    KEY `idx_mrp_estado` (`PERIODO`, `ESTADO`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 7. Vista principal de consumo para Power Query (TODOS los canales y TODOS los periodos).
+--    - Resuelve `FECHA_COMPRA` vía PK `eq_ref` (`asignaciones_cosechas_fechas`).
+--    - Resuelve gestiones dinámicas del mes anterior vía PK `eq_ref` (`asignaciones_gestiones_mensuales`),
+--      sin reutilizar `MEJOR_GESTION_NOVIEMBRE` para otros periodos.
+--    - Resuelve ventana móvil de 6 meses + acumulados vía PK `eq_ref` (`asignaciones_pagos_resumen_pq`),
+--      sin recurrir indiscriminadamente a columnas físicas de meses fijos.
 CREATE OR REPLACE SQL SECURITY INVOKER VIEW `vw_asignaciones_powerquery` AS
 SELECT
     `a`.`PERIODO` AS `PERIODO`,
@@ -119,9 +156,9 @@ SELECT
     CAST(NULL AS CHAR(100) CHARSET utf8mb4) AS `SUBSEGMENTO`,
     COALESCE(NULLIF(TRIM(`a`.`MC`), ''), 'SG') AS `MC`,
     COALESCE(NULLIF(TRIM(`a`.`SITUACION`), ''), 'SIN GESTION') AS `SITUACION`,
-    COALESCE(NULLIF(TRIM(`a`.`MEJOR_REACCION`), ''), 'SIN GESTION') AS `MEJOR REACCION`,
-    COALESCE(NULLIF(TRIM(`a`.`ULTIMA_GESTION`), ''), 'SIN GESTION') AS `ULTIMA GESTION`,
-    COALESCE(NULLIF(TRIM(`a`.`MEJOR_GESTION_NOVIEMBRE`), ''), 'SIN GESTION') AS `MEJOR_GESTION_MES_ANT`,
+    COALESCE(NULLIF(TRIM(`gm`.`MEJOR_REACCION`), ''), NULLIF(TRIM(`a`.`MEJOR_REACCION`), ''), 'SIN GESTION') AS `MEJOR REACCION`,
+    COALESCE(NULLIF(TRIM(`gm`.`ULTIMA_GESTION`), ''), NULLIF(TRIM(`a`.`ULTIMA_GESTION`), ''), 'SIN GESTION') AS `ULTIMA GESTION`,
+    COALESCE(NULLIF(TRIM(`gm`.`MEJOR_GESTION_MES_ANT`), ''), 'SIN GESTION') AS `MEJOR_GESTION_MES_ANT`,
     `a`.`CEL1` AS `CEL1`,
     `a`.`CEL2` AS `CEL2`,
     `a`.`CEL3` AS `CEL3`,
@@ -136,46 +173,51 @@ SELECT
     COALESCE(`a`.`DEUDA_CAPITAL`, 0.00) AS `CAPITAL`,
     COALESCE(`a`.`INTERES`, 0.00) AS `INTERES`,
     COALESCE(`a`.`DEUDA_TOTAL`, 0.00) AS `DEUDA_TOTAL`,
-    -- 14 columnas de historial de pagos (nombres técnicos estables para Power Query)
-    COALESCE(`pq`.`ACUM_2019`, `a`.`ACUM_2019`, 0.00) AS `ACUM_2019`,
-    COALESCE(`pq`.`ACUM_2020`, `a`.`ACUM_2020`, 0.00) AS `ACUM_2020`,
-    COALESCE(`pq`.`ACUM_2021`, `a`.`ACUM_2021`, 0.00) AS `ACUM_2021`,
-    COALESCE(`pq`.`ACUM_2022`, `a`.`ACUM_2022`, 0.00) AS `ACUM_2022`,
-    COALESCE(`pq`.`ACUM_2023`, `a`.`ACUM_2023`, 0.00) AS `ACUM_2023`,
-    COALESCE(`pq`.`ACUM_2024`, `a`.`ACUM_2024`, 0.00) AS `ACUM_2024`,
-    COALESCE(`pq`.`ACUM_2025`, `a`.`ACUM_2025`, 0.00) AS `ACUM_2025`,
-    COALESCE(
-        `pq`.`ACUM_PARCIAL_VENTANA`,
-        COALESCE(`a`.`PAG_ENE26`, 0.00) + COALESCE(`a`.`PAG_FEB26`, 0.00) + COALESCE(`a`.`PAG_MAR26`, 0.00) + COALESCE(`a`.`PAG_ABR26`, 0.00) + COALESCE(`a`.`PAG_MAY26`, 0.00),
-        0.00
-    ) AS `ACUM_PARCIAL_VENTANA`,
-    COALESCE(`pq`.`PAG_M6`, `a`.`PAG_JUN26`, 0.00) AS `PAG_M6`,
-    COALESCE(`pq`.`PAG_M5`, `a`.`PAG_JUL26`, 0.00) AS `PAG_M5`,
-    COALESCE(`pq`.`PAG_M4`, `a`.`PAG_AGO26`, 0.00) AS `PAG_M4`,
-    COALESCE(`pq`.`PAG_M3`, `a`.`PAG_SET26`, 0.00) AS `PAG_M3`,
-    COALESCE(`pq`.`PAG_M2`, `a`.`PAG_OCT26`, 0.00) AS `PAG_M2`,
-    COALESCE(`pq`.`PAG_M1`, `a`.`PAG_NOV26`, 0.00) AS `PAG_M1`,
-    -- 2 columnas finales de cierre de pagos (total: 51 columnas comerciales)
+    -- Resumen dinámico de pagos (los acumulados anuales detallados se pivotan desde `vw_asignaciones_pagos_anuales_pq`)
+    COALESCE(`pq`.`ACUM_ANIOS_COMPLETOS`, 0.00) AS `ACUM_ANIOS_COMPLETOS`,
+    COALESCE(`pq`.`ACUM_PARCIAL_VENTANA`, 0.00) AS `ACUM_PARCIAL_VENTANA`,
+    COALESCE(`pq`.`PAG_M6`, 0.00) AS `PAG_M6`,
+    COALESCE(`pq`.`PAG_M5`, 0.00) AS `PAG_M5`,
+    COALESCE(`pq`.`PAG_M4`, 0.00) AS `PAG_M4`,
+    COALESCE(`pq`.`PAG_M3`, 0.00) AS `PAG_M3`,
+    COALESCE(`pq`.`PAG_M2`, 0.00) AS `PAG_M2`,
+    COALESCE(`pq`.`PAG_M1`, 0.00) AS `PAG_M1`,
     COALESCE(`pq`.`ACUM_PAGO`, `a`.`ACUM_PAGO`, 0.00) AS `ACUM_PAGO`,
     COALESCE(NULLIF(TRIM(`a`.`ESTADO_PAGO`), ''), 'SINPAGOS') AS `ESTADO_PAGO`
 FROM `asignaciones` `a`
 LEFT JOIN `asignaciones_cosechas_fechas` `cf`
     ON `cf`.`ENTIDAD` = COALESCE(`a`.`ENTIDAD`, '')
    AND `cf`.`COSECHA` = COALESCE(`a`.`COSECHA`, '')
+LEFT JOIN `asignaciones_gestiones_mensuales` `gm`
+    ON `gm`.`PERIODO` = `a`.`PERIODO`
+   AND `gm`.`REPORTE_ID` = `a`.`ID`
 LEFT JOIN `asignaciones_pagos_resumen_pq` `pq`
     ON `pq`.`PERIODO` = `a`.`PERIODO`
    AND `pq`.`REPORTE_ID` = `a`.`ID`;
 
--- 5. Vista de conveniencia para el periodo activo vigente (America/Lima)
+-- 8. Vista de conveniencia para el periodo activo vigente (America/Lima)
 CREATE OR REPLACE SQL SECURITY INVOKER VIEW `vw_asignaciones_powerquery_vigente` AS
 SELECT `v`.*
 FROM `vw_asignaciones_powerquery` `v`
 WHERE `v`.`PERIODO` = CAST(DATE_FORMAT(DATE_SUB(UTC_TIMESTAMP(), INTERVAL 5 HOUR), '%Y%m') AS UNSIGNED);
 
--- 6. Vista de metadatos dinámicos para renombrado automático de encabezados en Power Query
+-- 9. Vista normalizada de acumulados anuales completos + parcial para pivot dinámico en Power Query
+CREATE OR REPLACE SQL SECURITY INVOKER VIEW `vw_asignaciones_pagos_anuales_pq` AS
+SELECT
+    `PERIODO`,
+    `REPORTE_ID`,
+    `ANIO`,
+    `ETIQUETA`,
+    `ES_PARCIAL`,
+    `MONTO`
+FROM `asignaciones_pagos_anuales_pq`;
+
+-- 10. Vista de metadatos dinámicos por periodo para Power Query
 CREATE OR REPLACE SQL SECURITY INVOKER VIEW `vw_asignaciones_powerquery_metadata` AS
 SELECT
     `PERIODO`,
+    `ANIOS_COMPLETOS_HASTA`,
+    `TIENE_PARCIAL`,
     `ETIQUETA_MEJOR_GESTION_MES_ANT`,
     `ETIQUETA_ACUM_PARCIAL`,
     `ETIQUETA_PAG_M6`,
@@ -203,10 +245,13 @@ FROM `asignaciones_periodo_metadata`;
 -- REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'kp_powerquery_ro'@'127.0.0.1';
 -- GRANT SELECT ON `kp_reportes`.`vw_asignaciones_powerquery` TO 'kp_powerquery_ro'@'127.0.0.1';
 -- GRANT SELECT ON `kp_reportes`.`vw_asignaciones_powerquery_vigente` TO 'kp_powerquery_ro'@'127.0.0.1';
+-- GRANT SELECT ON `kp_reportes`.`vw_asignaciones_pagos_anuales_pq` TO 'kp_powerquery_ro'@'127.0.0.1';
 -- GRANT SELECT ON `kp_reportes`.`vw_asignaciones_powerquery_metadata` TO 'kp_powerquery_ro'@'127.0.0.1';
 -- -- Tablas base requeridas por SQL SECURITY INVOKER (estrictamente SELECT):
 -- GRANT SELECT ON `kp_reportes`.`asignaciones` TO 'kp_powerquery_ro'@'127.0.0.1';
 -- GRANT SELECT ON `kp_reportes`.`asignaciones_cosechas_fechas` TO 'kp_powerquery_ro'@'127.0.0.1';
+-- GRANT SELECT ON `kp_reportes`.`asignaciones_gestiones_mensuales` TO 'kp_powerquery_ro'@'127.0.0.1';
+-- GRANT SELECT ON `kp_reportes`.`asignaciones_pagos_anuales_pq` TO 'kp_powerquery_ro'@'127.0.0.1';
 -- GRANT SELECT ON `kp_reportes`.`asignaciones_pagos_resumen_pq` TO 'kp_powerquery_ro'@'127.0.0.1';
 -- GRANT SELECT ON `kp_reportes`.`asignaciones_periodo_metadata` TO 'kp_powerquery_ro'@'127.0.0.1';
 -- FLUSH PRIVILEGES;
