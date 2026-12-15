@@ -194,6 +194,12 @@ WHERE id = 1;
 
 ### Fase D — Migraciones de Asignaciones V2, Power Query y Vistas
 ```bash
+# 0. Respaldar las 3 vistas productivas originales ANTES de aplicar cambios (requisito de reversión)
+sudo mkdir -p /etc/kp-crm-sync/backups
+mysqldump --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf --no-data --skip-triggers --skip-routines \
+  kp_reportes vw_asignaciones_control_actualizacion vw_asignaciones_actualizadas vw_data_operativa_kp \
+  > /etc/kp-crm-sync/backups/views_pre_prod05.sql
+
 # 1. Tablas aditivas y semillas INSERT IGNORE (no sobrescribe metas modificadas)
 mysql --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf kp_reportes < sql/migrations/02_asignaciones_v2_schema_and_views.sql
 
@@ -203,7 +209,11 @@ mysql --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf kp_reportes < sql/m
 # 3. Actualización de las 3 vistas productivas existentes (PAG_M1 dinámico, SITUACION real)
 mysql --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf kp_reportes < sql/migrations/03_rust_prod_03_views_prod.sql
 
-# 4. Crear cuenta de solo lectura `kp_powerquery_ro@127.0.0.1` siguiendo la plantilla de 04_powerquery_views_and_readonly_user.sql
+# 4. Backfill histórico de noviembre 2026 (solo lectura sobre `asignaciones`; recupera fotografía física si no hay pagos_historicos)
+/opt/kp-crm-sync-rust/kp-crm-sync backfill-historical-pq --periodo 202611 --dry-run
+/opt/kp-crm-sync-rust/kp-crm-sync backfill-historical-pq --periodo 202611 --apply
+
+# 5. Crear cuenta de solo lectura `kp_powerquery_ro@127.0.0.1` siguiendo la plantilla de 04_powerquery_views_and_readonly_user.sql
 ```
 
 ### Fase E — Dry-Run, Validación, Apply Autorizado y Reactivación del Timer
@@ -246,13 +256,14 @@ SET manifest_sha256 = '148abc84107eb0d99c14ce0ea04f1fc0d7b8c2c990e1a1734b235c40f
 WHERE id = 1;
 "
 
-# 4. Retirar vistas nuevas de Power Query (sin eliminar tablas históricas existentes)
+# 4. Retirar vistas nuevas de Power Query y RESTAURAR las 3 vistas productivas originales respaldadas en Fase D
 mysql --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf kp_reportes -e "
 DROP VIEW IF EXISTS vw_asignaciones_powerquery_vigente;
 DROP VIEW IF EXISTS vw_asignaciones_pagos_anuales_pq;
 DROP VIEW IF EXISTS vw_asignaciones_powerquery_metadata;
 DROP VIEW IF EXISTS vw_asignaciones_powerquery;
 "
+mysql --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf kp_reportes < /etc/kp-crm-sync/backups/views_pre_prod05.sql
 
 # 5. Validar doctor y reactivar timer
 /opt/kp-crm-sync-rust/kp-crm-sync doctor

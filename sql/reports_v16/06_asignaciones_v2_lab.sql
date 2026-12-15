@@ -58,6 +58,11 @@ CALL `sp_lab_add_col_if_missing`('asignaciones', 'META', 'DECIMAL(18,2) NULL DEF
 CALL `sp_lab_add_col_if_missing`('asignaciones', 'INTERES', 'DECIMAL(18,2) NULL DEFAULT 0.00');
 CALL `sp_lab_add_col_if_missing`('asignaciones', 'DEUDA_TOTAL', 'DECIMAL(18,2) NULL DEFAULT 0.00');
 CALL `sp_lab_add_col_if_missing`('asignaciones', 'ESTADO_PAGO', 'VARCHAR(80) NULL DEFAULT ''SINPAGOS''');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'ACUM_2024', 'DECIMAL(18,2) NULL DEFAULT NULL');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'ACUM_2025', 'DECIMAL(18,2) NULL DEFAULT NULL');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'PAG_FEB26', 'DECIMAL(18,2) NULL DEFAULT NULL');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'PAG_OCT26', 'DECIMAL(18,2) NULL DEFAULT NULL');
+CALL `sp_lab_add_col_if_missing`('asignaciones', 'PAG_NOV26', 'DECIMAL(18,2) NULL DEFAULT NULL');
 
 DROP PROCEDURE IF EXISTS `sp_lab_add_col_if_missing`;
 

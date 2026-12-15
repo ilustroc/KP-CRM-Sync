@@ -210,11 +210,28 @@ impl ReportExecutor {
             "sp_refresh_nuevo_gestor_incremental completado"
         );
 
+        // Punto determinista de inyección de fallos exclusivo para pruebas (deshabilitado en release):
+        // simula caída inmediata tras actualizar NUEVO_GESTOR y antes de registrar la cola de metas.
+        #[cfg(feature = "test-fault-injection")]
+        if apply
+            && std::env::var("KP_TEST_FAIL_AFTER_GESTOR_BEFORE_META_QUEUE")
+                .ok()
+                .as_deref()
+                == Some("1")
+        {
+            return Err(ReportError::ExecutionFailed(
+                "INJECTED_FAULT: interrupción tras actualizar NUEVO_GESTOR y antes de registrar cola de metas"
+                    .into(),
+            )
+            .into());
+        }
+
         // Integración efectiva de recálculo incremental de metas (RUST-PROD-03/05):
         // - Actualiza consistentemente CANAL y T_CANAL en reasignaciones entre canales
         //   (OUT <-> KP INVEST <-> JUDICIAL), preservando GESTOR_ASIGNADO.
-        // - Registra grupos pendientes en `asignaciones_metas_recalc_pendientes` para
-        //   recuperar ante interrupciones incluso si una reejecución devuelve `actualizados = 0`.
+        // - Detecta automáticamente cualquier desincronización entre `asignaciones` y
+        //   `asignaciones_metas_distribucion` (recuperación incluso ante caída previa al
+        //   registro en `asignaciones_metas_recalc_pendientes`).
         if apply {
             Self::recalculate_metas_after_incremental_refresh(
                 pool,
@@ -350,6 +367,98 @@ impl ReportExecutor {
                     t_canal: prev_t_canal,
                     nuevo_gestor: prev.to_string(),
                     cosecha: cos_prev,
+                });
+            }
+        }
+
+        // 2b. Detección automática de desincronización ("drift reconciliation") entre
+        //     `asignaciones` y `asignaciones_metas_distribucion`: garantiza recuperación
+        //     incluso si el proceso fue interrumpido justo después de actualizar NUEVO_GESTOR
+        //     y ANTES de actualizar CANAL/T_CANAL o registrar `asignaciones_metas_recalc_pendientes`.
+        let has_dist_tbl: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'asignaciones_metas_distribucion'",
+        )
+        .bind(reports_db)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+
+        if has_dist_tbl > 0 {
+            let drift_rows = sqlx::query(&format!(
+                "SELECT a.ID AS reporte_id, \
+                        COALESCE(NULLIF(TRIM(a.NUEVO_GESTOR), ''), a.GESTOR_ASIGNADO) AS gestor_vigente, \
+                        COALESCE(a.COSECHA, '') AS cosecha, \
+                        COALESCE(a.T_CANAL, '') AS cur_t_canal, \
+                        d.T_CANAL AS dist_t_canal, \
+                        d.NUEVO_GESTOR AS dist_gestor, \
+                        COALESCE(d.COSECHA, '') AS dist_cosecha \
+                 FROM `{reports_db}`.`asignaciones` a \
+                 INNER JOIN `{reports_db}`.`asignaciones_metas_distribucion` d \
+                     ON d.PERIODO = a.PERIODO AND d.REPORTE_ID = a.ID \
+                 WHERE a.PERIODO = ? \
+                   AND ( \
+                       UPPER(TRIM(COALESCE(NULLIF(TRIM(a.NUEVO_GESTOR), ''), a.GESTOR_ASIGNADO))) <> UPPER(TRIM(d.NUEVO_GESTOR)) \
+                       OR UPPER(TRIM(COALESCE(a.T_CANAL, ''))) <> UPPER(TRIM(d.T_CANAL)) \
+                   )"
+            ))
+            .bind(periodo)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: format!("{reports_db}.asignaciones meta drift check"),
+                source: e,
+            })?;
+
+            for dr in drift_rows {
+                let rid: u64 = dr.get("reporte_id");
+                let g_vig: String = dr.get("gestor_vigente");
+                let cosecha: String = dr.get("cosecha");
+                let cur_tc: String = dr.get("cur_t_canal");
+                let dist_tc_s: String = dr.get("dist_t_canal");
+                let dist_g: String = dr.get("dist_gestor");
+                let dist_cos: String = dr.get("dist_cosecha");
+
+                let (expected_canal, expected_t_canal) = classify_canal_and_t_canal(&g_vig);
+                if cur_tc.trim().to_ascii_uppercase() != expected_t_canal.as_str() {
+                    sqlx::query(&format!(
+                        "UPDATE `{reports_db}`.`asignaciones` \
+                         SET CANAL = ?, T_CANAL = ? \
+                         WHERE ID = ? AND PERIODO = ?"
+                    ))
+                    .bind(expected_canal)
+                    .bind(expected_t_canal.as_str())
+                    .bind(rid)
+                    .bind(periodo)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| DatabaseError::QueryFailed {
+                        target: format!("{reports_db}.asignaciones drift update canal/t_canal"),
+                        source: e,
+                    })?;
+                }
+
+                // Grupo nuevo (vigente)
+                meta_groups.push(IncrementalMetaGroup {
+                    t_canal: expected_t_canal,
+                    nuevo_gestor: g_vig,
+                    cosecha: if expected_t_canal == TCanal::Out {
+                        Some(cosecha)
+                    } else {
+                        None
+                    },
+                });
+                // Grupo anterior (el que todavía figura en `asignaciones_metas_distribucion`)
+                let prev_tc = TCanal::parse(&dist_tc_s)
+                    .unwrap_or_else(|| classify_canal_and_t_canal(&dist_g).1);
+                meta_groups.push(IncrementalMetaGroup {
+                    t_canal: prev_tc,
+                    nuevo_gestor: dist_g,
+                    cosecha: if prev_tc == TCanal::Out {
+                        Some(dist_cos)
+                    } else {
+                        None
+                    },
                 });
             }
         }

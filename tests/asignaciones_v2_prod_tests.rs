@@ -1340,15 +1340,16 @@ async fn prod_v2_05_cross_channel_reassignments_incremental_payments_and_histori
     .execute(&pools.target)
     .await
     .unwrap();
-    let hist_count = AsignacionesV2Generator::backfill_historical_powerquery_metadata(
+    let hist_summary = AsignacionesV2Generator::backfill_historical_powerquery_metadata(
         &pools.target,
         &cfg.target_schema,
         &cfg.reports_db,
         202611,
+        false,
     )
     .await
     .unwrap();
-    assert_eq!(hist_count, 1);
+    assert_eq!(hist_summary.registros, 1);
     let meta_nov = sqlx::query(&format!(
         "SELECT ETIQUETA_MEJOR_GESTION_MES_ANT, ETIQUETA_ACUM_PARCIAL, ETIQUETA_PAG_M6, ETIQUETA_PAG_M1 \
          FROM `{}`.vw_asignaciones_powerquery_metadata WHERE PERIODO = 202611",
@@ -1427,4 +1428,373 @@ async fn prod_v2_05_cross_channel_reassignments_incremental_payments_and_histori
     .execute(&pools.target)
     .await
     .unwrap();
+}
+
+/// Bloqueante 1: Gestiones mensuales reales desde `kpinvest_konnexia` (jerarquía productiva).
+/// Verifica apertura de enero 2027 (`202701`) con gestiones simuladas de noviembre 2026,
+/// diciembre 2026 y enero 2027: `MEJOR_GESTION_MES_ANT` debe contener la mejor gestión REAL
+/// de diciembre 2026 (`PROPUESTA_DE_PAGO`), no noviembre ni enero 2027, y heredar `CEL1`.
+#[tokio::test]
+async fn prod_v2_06_konnexia_december_gestiones_for_january_2027() {
+    let (cfg, pools) = reset_prod_v2_lab().await;
+
+    std::env::set_var("KP_SYNC_KONNEXIA_DB", &cfg.reports_db);
+    sqlx::query(&format!(
+        "CREATE TABLE IF NOT EXISTS `{}`.gestiones ( \
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, \
+            documento VARCHAR(30) NOT NULL, \
+            tipificacion VARCHAR(150) NOT NULL, \
+            fecha_gestion DATETIME NOT NULL \
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "CREATE TABLE IF NOT EXISTS `{}`.rpt_gestiones_telefonos ( \
+            Documento VARCHAR(30) NOT NULL PRIMARY KEY, \
+            Telefono1 VARCHAR(30) NULL, \
+            Telefono2 VARCHAR(30) NULL, \
+            Telefono3 VARCHAR(30) NULL, \
+            Resultado_Mensual VARCHAR(150) NULL, \
+            Mejor_Resultado_12_Meses VARCHAR(150) NULL \
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    sqlx::query(&format!("DELETE FROM `{}`.gestiones", cfg.reports_db))
+        .execute(&pools.target)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "DELETE FROM `{}`.rpt_gestiones_telefonos",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    sqlx::query(&format!(
+        "CREATE TABLE IF NOT EXISTS `{}`.asignaciones_excluidas_202701 LIKE `{}`.asignaciones_excluidas_202612",
+        cfg.reports_db, cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    seed_31_rules_and_eligibles(&pools.target, &cfg.reports_db, 202701).await;
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.users (id, name, email, role, active) VALUES (1, 'ASESOR UNO', 'u1@kp.pe', 'asesor', 1)",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.clientes_cuentas (id, numdoc, operacion, entidad, cosecha, nombre, dpto, fecha_compra, deuda_capital, interes, deuda_total) VALUES \
+         (701, '00700001', 'OP701', 'ENT_A', 'CONFIANZA_2', 'CLI KONNEXIA', 'LIMA', '2024-03-10', 1500.00, 0.00, 1500.00)",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignar_clientes (id, numdoc, operacion, cliente_cuenta_id, name, asesor_destino_user_id, fecha_solicitud, estado, origen) VALUES \
+         (71, '00700001', 'OP701', 701, 'ASESOR UNO', 1, '2026-12-10 10:00:00', 'aprobada', 'carga_masiva')",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.gestiones (documento, tipificacion, fecha_gestion) VALUES \
+         ('00700001', 'CORTAN_LLAMADA', '2026-11-18 10:00:00'), \
+         ('00700001', 'NO_CONTESTA', '2026-12-05 09:00:00'), \
+         ('00700001', 'PROPUESTA_DE_PAGO', '2026-12-12 11:00:00'), \
+         ('00700001', 'NEGOCIACION', '2026-12-20 16:00:00'), \
+         ('00700001', 'YA_PAGO', '2027-01-02 09:00:00')",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.rpt_gestiones_telefonos (Documento, Telefono1, Resultado_Mensual, Mejor_Resultado_12_Meses) VALUES \
+         ('00700001', '999111222', 'NEGOCIACION', 'PROPUESTA_DE_PAGO')",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    AsignacionesV2Generator::run(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.reports_db,
+        202701,
+        202701,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let pq = sqlx::query(&format!(
+        "SELECT `MEJOR REACCION`, `ULTIMA GESTION`, `MEJOR_GESTION_MES_ANT`, `CEL1`, `SITUACION`, `MC` \
+         FROM `{}`.vw_asignaciones_powerquery WHERE PERIODO = 202701 AND NRO_DOC_TIT = '00700001'",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(
+        pq.get::<String, _>("MEJOR_GESTION_MES_ANT"),
+        "PROPUESTA_DE_PAGO"
+    );
+    assert_eq!(pq.get::<String, _>("MEJOR REACCION"), "PROPUESTA_DE_PAGO");
+    assert_eq!(pq.get::<String, _>("ULTIMA GESTION"), "NEGOCIACION");
+    assert_eq!(pq.get::<String, _>("CEL1"), "999111222");
+    assert_eq!(pq.get::<String, _>("SITUACION"), "PROPUESTA_DE_PAGO");
+    assert_eq!(pq.get::<String, _>("MC"), "CD+");
+
+    std::env::remove_var("KP_SYNC_KONNEXIA_DB");
+    sqlx::query(&format!(
+        "DROP TABLE IF EXISTS `{}`.gestiones",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "DROP TABLE IF EXISTS `{}`.rpt_gestiones_telefonos",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "DROP TABLE IF EXISTS `{}`.asignaciones_excluidas_202701",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+}
+
+/// Bloqueante 3: Backfill histórico de noviembre 2026 (`202611`) cuando `asignaciones_pagos_historicos`
+/// está vacía, recuperando los acumulados desde la fotografía física (`ACUM_2024`, `ACUM_2025`,
+/// `PAG_FEB26`, `PAG_OCT26`), excluyendo `PAG_NOV26`, sin modificar `asignaciones` y verificando
+/// `SUM(columnas visibles) == ACUM_PAGO`.
+#[tokio::test]
+async fn prod_v2_07_november_2026_backfill_from_physical_columns_without_pagos_historicos() {
+    let (cfg, pools) = reset_prod_v2_lab().await;
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.clientes_cuentas (id, numdoc, operacion, entidad, cosecha, fecha_compra, deuda_capital) VALUES \
+         (801, '00800001', 'OP801', 'ENT_NOV', 'COS_NOV', '2023-07-01', 2500.00)",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignaciones \
+         (PERIODO, DOCUMENTO, ENTIDAD, COSECHA, GESTOR_ASIGNADO, NUEVO_GESTOR, DEUDA_CAPITAL, \
+          ACUM_2024, ACUM_2025, PAG_FEB26, PAG_OCT26, PAG_NOV26, ACUM_PAGO, ESTADO_PAGO, SITUACION, MC, MEJOR_GESTION_OCTUBRE) \
+         VALUES (202611, '00800001', 'ENT_NOV', 'COS_NOV', 'Akemy Flores', 'Akemy Flores', 2500.00, \
+                 150.00, 250.00, 100.00, 300.00, 999.00, 800.00, 'OCT26', 'VIENEN PAGANDO', 'CD+', 'NEGOCIACION')",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    let summary = AsignacionesV2Generator::backfill_historical_powerquery_metadata(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.reports_db,
+        202611,
+        false,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(summary.registros, 1);
+    assert_eq!(summary.pagos_desde_historicos, 0);
+    assert_eq!(summary.pagos_desde_fotografia_fisica, 4);
+    assert!(summary.conciliado);
+    assert_eq!(summary.suma_visibles, Decimal::from_str("800.00").unwrap());
+    assert_eq!(
+        summary.suma_acum_pago_historico,
+        Decimal::from_str("800.00").unwrap()
+    );
+
+    let pq = sqlx::query(&format!(
+        "SELECT ACUM_ANIOS_COMPLETOS, ACUM_PARCIAL_VENTANA, PAG_M1, ACUM_PAGO, MEJOR_GESTION_MES_ANT \
+         FROM `{}`.vw_asignaciones_powerquery WHERE PERIODO = 202611",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(
+        pq.get::<Decimal, _>("ACUM_ANIOS_COMPLETOS"),
+        Decimal::from_str("400.00").unwrap()
+    );
+    assert_eq!(
+        pq.get::<Decimal, _>("ACUM_PARCIAL_VENTANA"),
+        Decimal::from_str("100.00").unwrap()
+    );
+    assert_eq!(
+        pq.get::<Decimal, _>("PAG_M1"),
+        Decimal::from_str("300.00").unwrap()
+    );
+    assert_eq!(
+        pq.get::<Decimal, _>("ACUM_PAGO"),
+        Decimal::from_str("800.00").unwrap()
+    );
+    assert_eq!(pq.get::<String, _>("MEJOR_GESTION_MES_ANT"), "NEGOCIACION");
+}
+
+/// Bloqueante 2: Inyección de fallos determinista justo después de actualizar `NUEVO_GESTOR`
+/// y ANTES de actualizar `CANAL`/`T_CANAL` o registrar `asignaciones_metas_recalc_pendientes`.
+/// Verifica que la reejecución (con `actualizados = 0`) detecta el drift contra
+/// `asignaciones_metas_distribucion`, corrige `CANAL`/`T_CANAL` y recalcula ambos grupos.
+#[cfg(feature = "test-fault-injection")]
+#[tokio::test]
+async fn prod_v2_08_fault_injection_crash_after_gestor_before_meta_queue_recovers() {
+    let (cfg, pools) = reset_prod_v2_lab().await;
+    seed_31_rules_and_eligibles(&pools.target, &cfg.reports_db, 202612).await;
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.users (id, name, email, role, active) VALUES \
+         (1, 'ASESOR UNO', 'u1@kp.pe', 'asesor', 1), \
+         (2, 'ESCALL', 'escall@kp.pe', 'asesor', 1)",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.clientes_cuentas (id, numdoc, operacion, entidad, cosecha, nombre, dpto, fecha_compra, deuda_capital, interes, deuda_total) VALUES \
+         (901, '00900001', 'OP901', 'ENT_A', 'CAJAAQP1', 'CLI FAULT 1', 'LIMA', '2024-03-10', 1000.00, 0.00, 1000.00), \
+         (902, '00900002', 'OP902', 'ENT_A', 'CAJAAQP1', 'CLI FAULT 2', 'LIMA', '2024-03-10', 1000.00, 0.00, 1000.00), \
+         (903, '00900003', 'OP903', 'ENT_A', 'CAJAAQP1', 'CLI FAULT 3', 'LIMA', '2024-03-10', 1000.00, 0.00, 1000.00)",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignar_clientes (id, numdoc, operacion, cliente_cuenta_id, name, asesor_destino_user_id, fecha_solicitud, estado, origen) VALUES \
+         (91, '00900001', 'OP901', 901, 'ESCALL', 2, '2026-11-10 10:00:00', 'aprobada', 'carga_masiva'), \
+         (92, '00900002', 'OP902', 902, 'ESCALL', 2, '2026-11-10 10:00:00', 'aprobada', 'carga_masiva'), \
+         (93, '00900003', 'OP903', 903, 'ASESOR UNO', 1, '2026-11-10 10:00:00', 'aprobada', 'carga_masiva')",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    AsignacionesV2Generator::run(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.reports_db,
+        202612,
+        202612,
+        false,
+    )
+    .await
+    .unwrap();
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignar_clientes (id, numdoc, operacion, cliente_cuenta_id, name, asesor_destino_user_id, fecha_solicitud, estado, origen) VALUES \
+         (94, '00900001', 'OP901', 901, 'ASESOR UNO', 1, '2026-12-08 14:00:00', 'aprobada', 'carga_masiva')",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    use kp_crm_sync::reports::{AffectedClientGroup, ReportExecutor};
+    std::env::set_var("KP_TEST_FAIL_AFTER_GESTOR_BEFORE_META_QUEUE", "1");
+    let err = ReportExecutor::refresh_nuevo_gestor_incremental_with_active_period(
+        &pools.target,
+        &cfg.reports_db,
+        202612,
+        &[202612],
+        true,
+        &uuid::Uuid::new_v4().to_string(),
+        &[AffectedClientGroup {
+            numdoc: "00900001".into(),
+            entidad: Some("ENT_A".into()),
+            cosecha: Some("CAJAAQP1".into()),
+        }],
+        202612,
+    )
+    .await
+    .unwrap_err();
+    std::env::remove_var("KP_TEST_FAIL_AFTER_GESTOR_BEFORE_META_QUEUE");
+    assert!(err.to_string().contains("INJECTED_FAULT"));
+
+    let pending_cnt: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM `{}`.asignaciones_metas_recalc_pendientes WHERE PERIODO = 202612",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(
+        pending_cnt, 0,
+        "La caída ocurrió ANTES de registrar la cola"
+    );
+
+    let rec = ReportExecutor::refresh_nuevo_gestor_incremental_with_active_period(
+        &pools.target,
+        &cfg.reports_db,
+        202612,
+        &[202612],
+        true,
+        &uuid::Uuid::new_v4().to_string(),
+        &[AffectedClientGroup {
+            numdoc: "00900001".into(),
+            entidad: Some("ENT_A".into()),
+            cosecha: Some("CAJAAQP1".into()),
+        }],
+        202612,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rec.actualizados, 0);
+
+    let after = sqlx::query(&format!(
+        "SELECT DOCUMENTO, GESTOR_ASIGNADO, NUEVO_GESTOR, CANAL, T_CANAL, META \
+         FROM `{}`.asignaciones WHERE PERIODO = 202612 ORDER BY DOCUMENTO ASC",
+        cfg.reports_db
+    ))
+    .fetch_all(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(after[0].get::<String, _>("GESTOR_ASIGNADO"), "ESCALL");
+    assert_eq!(after[0].get::<String, _>("NUEVO_GESTOR"), "ASESOR UNO");
+    assert_eq!(after[0].get::<String, _>("CANAL"), "INTERNO");
+    assert_eq!(after[0].get::<String, _>("T_CANAL"), "KP INVEST");
+    assert_eq!(
+        after[0].get::<Decimal, _>("META"),
+        Decimal::from_str("18000.00").unwrap()
+    );
+    assert_eq!(
+        after[1].get::<Decimal, _>("META"),
+        Decimal::from_str("2000.00").unwrap()
+    );
+    assert_eq!(
+        after[2].get::<Decimal, _>("META"),
+        Decimal::from_str("18000.00").unwrap()
+    );
 }

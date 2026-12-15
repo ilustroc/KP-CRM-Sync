@@ -1358,4 +1358,17 @@ fn asignaciones_v2_rust_prod_05_metas_payments_mc_and_powerquery_headers() {
             .unwrap(),
         ("SIN GESTION".to_string(), Some(CategoriaMc::Sg), false)
     );
+
+    // 9. Jerarquía de gestiones y parser de columnas físicas históricas
+    use kp_crm_sync::reports::{parse_physical_payment_column, tipificacion_priority_rank};
+    assert!(
+        tipificacion_priority_rank("PROPUESTA_DE_PAGO") < tipificacion_priority_rank("NEGOCIACION")
+    );
+    assert!(tipificacion_priority_rank("NEGOCIACION") < tipificacion_priority_rank("NO_CONTESTA"));
+    assert!(tipificacion_priority_rank("NO_CONTESTA") < tipificacion_priority_rank("SIN GESTION"));
+    assert_eq!(parse_physical_payment_column("ACUM_2024"), Some(202412));
+    assert_eq!(parse_physical_payment_column("PAG_FEB26"), Some(202602));
+    assert_eq!(parse_physical_payment_column("PAG_SET26"), Some(202609));
+    assert_eq!(parse_physical_payment_column("PAG_OCT26"), Some(202610));
+    assert_eq!(parse_physical_payment_column("ACUM_PAGO"), None);
 }
