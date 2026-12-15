@@ -151,7 +151,7 @@ ldd ./kp-crm-sync
 mysql --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf -e "
 SHOW TABLES IN kp_reportes LIKE 'asignaciones%';
 SHOW COLUMNS FROM kp_crm_replica.users LIKE 'email';
-SELECT manifest_sha256, epoch FROM kp_control.crm_sync_state_local WHERE id = 1;
+SELECT manifest_sha256, epoch FROM kp_control_crm_sync.crm_sync_state_local WHERE id = 1;
 "
 ```
 
@@ -178,7 +178,7 @@ sudo install -m 0755 ./kp-crm-sync /opt/kp-crm-sync-rust/kp-crm-sync
 3. Migrar `kp_crm_replica.users.email` y actualizar el `manifest_sha256` local:
 ```bash
 mysql --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf kp_crm_replica < sql/migrations/01_rust_prod_02_users_email.sql
-mysql --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf kp_control -e "
+mysql --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf kp_control_crm_sync -e "
 UPDATE crm_sync_state_local
 SET manifest_sha256 = '65002982193c44f0fc71c4547354400ff9054e399ab416d80d76c32b6448223c'
 WHERE id = 1;
@@ -249,8 +249,8 @@ while systemctl is-active --quiet kp-crm-sync-rust.service; do sleep 2; done
 sudo cp /opt/kp-crm-sync-rust/kp-crm-sync.bak.prev /opt/kp-crm-sync-rust/kp-crm-sync
 
 # 3. Revertir contrato CDC en Hostinger (equipo Laravel) al manifest previo (148abc84107eb0d99c14ce0ea04f1fc0d7b8c2c990e1a1734b235c40f46ded9f)
-#    y restaurar el hash en kp_control del VPS:
-mysql --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf kp_control -e "
+#    y restaurar el hash en kp_control_crm_sync del VPS:
+mysql --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf kp_control_crm_sync -e "
 UPDATE crm_sync_state_local
 SET manifest_sha256 = '148abc84107eb0d99c14ce0ea04f1fc0d7b8c2c990e1a1734b235c40f46ded9f'
 WHERE id = 1;

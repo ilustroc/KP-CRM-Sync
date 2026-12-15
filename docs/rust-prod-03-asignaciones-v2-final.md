@@ -53,7 +53,7 @@ sudo install -m 0755 kp-crm-sync /opt/kp-crm-sync-rust/kp-crm-sync
 
 # 1. RUST-PROD-02 (coordinado con Hostinger/Laravel)
 mysql --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf kp_crm_replica < sql/migrations/01_rust_prod_02_users_email.sql
-mysql --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf kp_control -e "UPDATE crm_sync_state_local SET manifest_sha256 = '65002982193c44f0fc71c4547354400ff9054e399ab416d80d76c32b6448223c' WHERE id = 1;"
+mysql --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf kp_control_crm_sync -e "UPDATE crm_sync_state_local SET manifest_sha256 = '65002982193c44f0fc71c4547354400ff9054e399ab416d80d76c32b6448223c' WHERE id = 1;"
 /opt/kp-crm-sync-rust/kp-crm-sync doctor
 /opt/kp-crm-sync-rust/kp-crm-sync backfill-users-email --dry-run
 /opt/kp-crm-sync-rust/kp-crm-sync backfill-users-email --apply --batch-size 500
@@ -84,7 +84,7 @@ sudo systemctl start kp-crm-sync-rust.timer
 ```bash
 sudo systemctl stop kp-crm-sync-rust.timer
 sudo cp /opt/kp-crm-sync-rust/kp-crm-sync.bak.prev /opt/kp-crm-sync-rust/kp-crm-sync
-mysql --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf kp_control -e "UPDATE crm_sync_state_local SET manifest_sha256 = '148abc84107eb0d99c14ce0ea04f1fc0d7b8c2c990e1a1734b235c40f46ded9f' WHERE id = 1;"
+mysql --defaults-extra-file=/etc/kp-crm-sync/mysql-admin.cnf kp_control_crm_sync -e "UPDATE crm_sync_state_local SET manifest_sha256 = '148abc84107eb0d99c14ce0ea04f1fc0d7b8c2c990e1a1734b235c40f46ded9f' WHERE id = 1;"
 sudo systemctl start kp-crm-sync-rust.timer
 ```
 
