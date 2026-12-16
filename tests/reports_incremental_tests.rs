@@ -2137,3 +2137,257 @@ async fn test_rust_prod_06_persistent_exceptions_cdc_progress_and_resolution() {
     .get(0);
     assert_eq!(resolve_estado, "completed");
 }
+
+/// Valida la sincronización consistente de `CANAL` y `T_CANAL` al actualizar `NUEVO_GESTOR`:
+/// - Reasignaciones entre canales (`BOLSA`, `Financobro`, `JyC` -> `Gisella Gaona` / `BOLSA` / catálogo dinámico).
+/// - Reparación de filas con `NUEVO_GESTOR = 'Gisella Gaona'` que tenían `CANAL = 'INTERNO'` y `T_CANAL = 'KP INVEST'` desactualizados.
+/// - Simulación previa obligatoria (`p_aplicar = 0`) sin modificar `asignaciones` ni `asignaciones_log_gestores`.
+/// - Aplicación (`p_aplicar = 1`) tanto en `sp_refresh_nuevo_gestor_incremental` como en `sp_refresh_nuevo_gestor`,
+///   preservando `GESTOR_ASIGNADO`, auditoría en `asignaciones_log_gestores` y totales de clientes/cuentas/capital/pagos.
+#[tokio::test]
+async fn test_canal_tcanal_sync_in_sps_simulation_and_catalog() {
+    let (mut cfg, pools) = reset_reports_lab().await;
+    cfg.execute_reports = false;
+    let active_period = cfg.periodo_activo;
+    ensure_excluidas_table(&pools.target, &cfg.reports_db, active_period).await;
+
+    // Registrar una agencia externa nueva exclusivamente en el catálogo mantenible (sin hardcode)
+    sqlx::query(&format!(
+        "INSERT IGNORE INTO `{}`.asignaciones_catalogo_canales (GESTOR, CANAL, T_CANAL, ACTIVO) \
+         VALUES ('Agencia Externa Catalogo', 'EXTERNO', 'OUT', 1)",
+        cfg.reports_db
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO users (id, name, email, role, password) VALUES \
+         (1, 'Gisella Gaona', 'gg@kp.test', 'asesor', 'pw'), \
+         (2, 'BOLSA', 'bolsa@kp.test', 'asesor', 'pw'), \
+         (3, 'Agencia Externa Catalogo', 'ag@kp.test', 'asesor', 'pw'), \
+         (4, 'Akemy Flores', 'af@kp.test', 'asesor', 'pw')",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO clientes_cuentas (id, numdoc, operacion, entidad, cosecha) VALUES \
+         (1, 'DOC-CH-01', 'OP-CH-01', 'BCP', '2026-12'), \
+         (2, 'DOC-CH-02', 'OP-CH-02', 'BCP', '2026-12'), \
+         (3, 'DOC-CH-03', 'OP-CH-03', 'BCP', '2026-12'), \
+         (4, 'DOC-CH-04', 'OP-CH-04', 'BCP', '2026-12')",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+
+    // DOC-CH-01: BOLSA (INTERNO/KP INVEST) -> Gisella Gaona (EXTERNO/OUT)
+    // DOC-CH-02: ya tenía NUEVO_GESTOR='Gisella Gaona' pero con CANAL='INTERNO', T_CANAL='KP INVEST' inconsistentes
+    // DOC-CH-03: JyC (EXTERNO/OUT) -> BOLSA (INTERNO/KP INVEST)
+    // DOC-CH-04: Akemy Flores (INTERNO/KP INVEST) -> Agencia Externa Catalogo (EXTERNO/OUT desde catálogo)
+    sqlx::query(
+        "INSERT INTO asignar_clientes (id, cliente_cuenta_id, numdoc, operacion, asesor_destino_user_id, name, fecha_solicitud, estado) VALUES \
+         (1, 1, 'DOC-CH-01', 'OP-CH-01', 1, 'Gisella Gaona', '2026-12-02 10:00:00', 'aprobada'), \
+         (2, 2, 'DOC-CH-02', 'OP-CH-02', 1, 'Gisella Gaona', '2026-12-02 10:00:00', 'aprobada'), \
+         (3, 3, 'DOC-CH-03', 'OP-CH-03', 2, 'BOLSA', '2026-12-02 10:00:00', 'aprobada'), \
+         (4, 4, 'DOC-CH-04', 'OP-CH-04', 3, 'Agencia Externa Catalogo', '2026-12-02 10:00:00', 'aprobada')",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+
+    let engine = SyncEngine::new(pools.source.clone(), pools.target.clone(), cfg.clone());
+    engine
+        .run_incremental_sync(&[], 500, 60, false, false)
+        .await
+        .unwrap();
+
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignaciones \
+         (ID, PERIODO, DOCUMENTO, ENTIDAD, COSECHA, GESTOR_ASIGNADO, NUEVO_GESTOR, CANAL, T_CANAL, FLG_CUENTAS, DEUDA_CAPITAL, ACUM_PAGO) VALUES \
+         (701, ?, 'DOC-CH-01', 'BCP', '2026-12', 'BOLSA', 'BOLSA', 'INTERNO', 'KP INVEST', 1, 1000.00, 100.00), \
+         (702, ?, 'DOC-CH-02', 'BCP', '2026-12', 'Financobro', 'Gisella Gaona', 'INTERNO', 'KP INVEST', 1, 2000.00, 200.00), \
+         (703, ?, 'DOC-CH-03', 'BCP', '2026-12', 'JyC', 'JyC', 'EXTERNO', 'OUT', 1, 3000.00, 300.00), \
+         (704, ?, 'DOC-CH-04', 'BCP', '2026-12', 'Akemy Flores', 'Akemy Flores', 'INTERNO', 'KP INVEST', 1, 4000.00, 400.00)",
+        cfg.reports_db
+    ))
+    .bind(active_period)
+    .bind(active_period)
+    .bind(active_period)
+    .bind(active_period)
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    // 1. Simulación previa (p_aplicar = 0) en sp_refresh_nuevo_gestor (full):
+    //    debe detectar los 4 cambios sin modificar asignaciones ni escribir log
+    let sim_full = sqlx::query(&format!(
+        "CALL `{}`.sp_refresh_nuevo_gestor(?, 0)",
+        cfg.reports_db
+    ))
+    .bind(active_period)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(sim_full.get::<String, _>("MODO"), "SIMULACION");
+    assert_eq!(sim_full.get::<i64, _>("CAMBIOS_DETECTADOS"), 4);
+    assert_eq!(sim_full.get::<i64, _>("EXCEPCIONES"), 0);
+    assert_eq!(sim_full.get::<i64, _>("ACTUALIZADOS"), 0);
+    assert_eq!(sim_full.get::<i64, _>("REGISTRADOS"), 0);
+
+    let log_count_sim: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.asignaciones_log_gestores WHERE periodo = ?",
+        cfg.reports_db
+    ))
+    .bind(active_period)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(log_count_sim, 0, "Simulación no debe insertar en auditoría");
+
+    // 2. Aplicar vía sp_refresh_nuevo_gestor_incremental (incluyendo DOC-CH-01..04):
+    //    primero simulación (apply=false) y luego aplicación real (apply=true)
+    let sim_inc = ReportExecutor::process_pending_reports_incremental_with_active_period(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.control_db,
+        &cfg.reports_db,
+        &cfg.enabled_periods,
+        true,
+        false,
+        active_period,
+    )
+    .await
+    .unwrap();
+    assert!(sim_inc >= 1);
+
+    let canal_701_before: String = sqlx::query(&format!(
+        "SELECT CANAL FROM `{}`.asignaciones WHERE ID = 701",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(
+        canal_701_before, "INTERNO",
+        "Dry-run incremental no debe alterar asignaciones"
+    );
+
+    let applied_inc = ReportExecutor::process_pending_reports_incremental_with_active_period(
+        &pools.target,
+        &cfg.target_schema,
+        &cfg.control_db,
+        &cfg.reports_db,
+        &cfg.enabled_periods,
+        true,
+        true,
+        active_period,
+    )
+    .await
+    .unwrap();
+    assert!(applied_inc >= 1);
+
+    // 3. Verificar NUEVO_GESTOR, CANAL, T_CANAL y preservación de GESTOR_ASIGNADO
+    let rows = sqlx::query(&format!(
+        "SELECT ID, GESTOR_ASIGNADO, NUEVO_GESTOR, CANAL, T_CANAL \
+         FROM `{}`.asignaciones WHERE ID IN (701, 702, 703, 704) ORDER BY ID ASC",
+        cfg.reports_db
+    ))
+    .fetch_all(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 4);
+
+    // 701: BOLSA -> Gisella Gaona (EXTERNO / OUT)
+    assert_eq!(rows[0].get::<String, _>("GESTOR_ASIGNADO"), "BOLSA");
+    assert_eq!(rows[0].get::<String, _>("NUEVO_GESTOR"), "Gisella Gaona");
+    assert_eq!(rows[0].get::<String, _>("CANAL"), "EXTERNO");
+    assert_eq!(rows[0].get::<String, _>("T_CANAL"), "OUT");
+
+    // 702: Financobro / Gisella Gaona con canal desactualizado -> reparado a EXTERNO / OUT
+    assert_eq!(rows[1].get::<String, _>("GESTOR_ASIGNADO"), "Financobro");
+    assert_eq!(rows[1].get::<String, _>("NUEVO_GESTOR"), "Gisella Gaona");
+    assert_eq!(rows[1].get::<String, _>("CANAL"), "EXTERNO");
+    assert_eq!(rows[1].get::<String, _>("T_CANAL"), "OUT");
+
+    // 703: JyC -> BOLSA (INTERNO / KP INVEST)
+    assert_eq!(rows[2].get::<String, _>("GESTOR_ASIGNADO"), "JyC");
+    assert_eq!(rows[2].get::<String, _>("NUEVO_GESTOR"), "BOLSA");
+    assert_eq!(rows[2].get::<String, _>("CANAL"), "INTERNO");
+    assert_eq!(rows[2].get::<String, _>("T_CANAL"), "KP INVEST");
+
+    // 704: Akemy Flores -> Agencia Externa Catalogo (EXTERNO / OUT desde catálogo)
+    assert_eq!(rows[3].get::<String, _>("GESTOR_ASIGNADO"), "Akemy Flores");
+    assert_eq!(
+        rows[3].get::<String, _>("NUEVO_GESTOR"),
+        "Agencia Externa Catalogo"
+    );
+    assert_eq!(rows[3].get::<String, _>("CANAL"), "EXTERNO");
+    assert_eq!(rows[3].get::<String, _>("T_CANAL"), "OUT");
+
+    // 4. Verificar auditoría en asignaciones_log_gestores y cero cambios pendientes en re-simulación full
+    let log_count_after: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.asignaciones_log_gestores WHERE periodo = ? AND reporte_id IN (701, 702, 703, 704)",
+        cfg.reports_db
+    ))
+    .bind(active_period)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(log_count_after, 4);
+
+    let sim_after = sqlx::query(&format!(
+        "CALL `{}`.sp_refresh_nuevo_gestor(?, 0)",
+        cfg.reports_db
+    ))
+    .bind(active_period)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(sim_after.get::<i64, _>("CAMBIOS_DETECTADOS"), 0);
+    assert_eq!(sim_after.get::<i64, _>("EXCEPCIONES"), 0);
+
+    // 5. Verificar también aplicación directa de sp_refresh_nuevo_gestor(periodo, 1) tras nuevo cambio de canal
+    sqlx::query(
+        "UPDATE asignar_clientes SET asesor_destino_user_id = 4, name = 'Akemy Flores', fecha_solicitud = '2026-12-03 10:00:00' WHERE id = 1",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+    engine
+        .run_incremental_sync(&[], 500, 60, false, false)
+        .await
+        .unwrap();
+
+    let full_apply = sqlx::query(&format!(
+        "CALL `{}`.sp_refresh_nuevo_gestor(?, 1)",
+        cfg.reports_db
+    ))
+    .bind(active_period)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(full_apply.get::<i64, _>("CAMBIOS_DETECTADOS"), 1);
+    assert_eq!(full_apply.get::<i64, _>("REGISTRADOS"), 1);
+    assert_eq!(full_apply.get::<i64, _>("ACTUALIZADOS"), 1);
+
+    let row_701_final = sqlx::query(&format!(
+        "SELECT GESTOR_ASIGNADO, NUEVO_GESTOR, CANAL, T_CANAL FROM `{}`.asignaciones WHERE ID = 701",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(row_701_final.get::<String, _>("GESTOR_ASIGNADO"), "BOLSA");
+    assert_eq!(
+        row_701_final.get::<String, _>("NUEVO_GESTOR"),
+        "Akemy Flores"
+    );
+    assert_eq!(row_701_final.get::<String, _>("CANAL"), "INTERNO");
+    assert_eq!(row_701_final.get::<String, _>("T_CANAL"), "KP INVEST");
+}

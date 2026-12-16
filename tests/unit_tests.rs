@@ -1402,3 +1402,54 @@ fn test_rust_prod_06_deferred_backoff_and_fair_retry_budget() {
     assert_eq!(deferred_retry_budget(5000, 0), DEFERRED_RETRY_MAX_BATCH);
     assert_eq!(deferred_retry_budget(100, 0), 100);
 }
+
+#[test]
+fn test_canal_and_t_canal_catalog_resolution_and_external_gestores() {
+    use kp_crm_sync::reports::{classify_canal_and_t_canal, resolve_canal_and_t_canal, TCanal};
+    use std::collections::HashMap;
+
+    // Fallback determinístico: KP INVEST / BOLSA -> INTERNO / KP INVEST; externos -> EXTERNO / OUT
+    assert_eq!(
+        classify_canal_and_t_canal("BOLSA"),
+        ("INTERNO", TCanal::KpInvest)
+    );
+    assert_eq!(
+        classify_canal_and_t_canal("Akemy Flores"),
+        ("INTERNO", TCanal::KpInvest)
+    );
+    for ext in ["ESCALL", "BKC", "JyC", "Financobro", "Gisella Gaona"] {
+        assert_eq!(
+            classify_canal_and_t_canal(ext),
+            ("EXTERNO", TCanal::Out),
+            "Gestor externo {ext} debe clasificarse como EXTERNO / OUT"
+        );
+    }
+    assert_eq!(
+        classify_canal_and_t_canal("Alfredo Takach"),
+        ("INTERNO", TCanal::Judicial)
+    );
+    assert_eq!(
+        classify_canal_and_t_canal("Susana Alvarado"),
+        ("INTERNO", TCanal::Judicial)
+    );
+
+    // Catálogo mantenible tiene precedencia sobre fallback sin hardcodear nombres nuevos
+    let mut catalog: HashMap<String, (&'static str, TCanal)> = HashMap::new();
+    catalog.insert(
+        "AGENCIA EXTERNA NUEVA".to_string(),
+        ("EXTERNO", TCanal::Out),
+    );
+    catalog.insert("NUEVO ASESOR KP".to_string(), ("INTERNO", TCanal::KpInvest));
+    assert_eq!(
+        resolve_canal_and_t_canal("  Agencia Externa Nueva ", &catalog),
+        ("EXTERNO", TCanal::Out)
+    );
+    assert_eq!(
+        resolve_canal_and_t_canal("Nuevo Asesor KP", &catalog),
+        ("INTERNO", TCanal::KpInvest)
+    );
+    assert_eq!(
+        resolve_canal_and_t_canal("Gisella Gaona", &catalog),
+        ("EXTERNO", TCanal::Out)
+    );
+}
