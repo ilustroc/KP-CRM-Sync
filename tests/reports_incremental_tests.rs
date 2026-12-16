@@ -2221,6 +2221,20 @@ async fn test_canal_tcanal_sync_in_sps_simulation_and_catalog() {
     .await
     .unwrap();
 
+    let decode_sp_str = |row: &sqlx::mysql::MySqlRow, idx: usize| -> String {
+        row.try_get::<String, _>(idx).unwrap_or_else(|_| {
+            row.try_get::<Vec<u8>, _>(idx)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default()
+        })
+    };
+    let decode_sp_i64 = |row: &sqlx::mysql::MySqlRow, idx: usize| -> i64 {
+        row.try_get::<i64, _>(idx)
+            .or_else(|_| row.try_get::<i32, _>(idx).map(i64::from))
+            .or_else(|_| row.try_get::<u64, _>(idx).map(|v| v as i64))
+            .unwrap_or(-1)
+    };
+
     // 1. Simulación previa (p_aplicar = 0) en sp_refresh_nuevo_gestor (full):
     //    debe detectar los 4 cambios sin modificar asignaciones ni escribir log
     let sim_full = sqlx::query(&format!(
@@ -2231,11 +2245,11 @@ async fn test_canal_tcanal_sync_in_sps_simulation_and_catalog() {
     .fetch_one(&pools.target)
     .await
     .unwrap();
-    assert_eq!(sim_full.get::<String, _>("MODO"), "SIMULACION");
-    assert_eq!(sim_full.get::<i64, _>("CAMBIOS_DETECTADOS"), 4);
-    assert_eq!(sim_full.get::<i64, _>("EXCEPCIONES"), 0);
-    assert_eq!(sim_full.get::<i64, _>("ACTUALIZADOS"), 0);
-    assert_eq!(sim_full.get::<i64, _>("REGISTRADOS"), 0);
+    assert_eq!(decode_sp_str(&sim_full, 1), "SIMULACION");
+    assert_eq!(decode_sp_i64(&sim_full, 3), 4);
+    assert_eq!(decode_sp_i64(&sim_full, 4), 0);
+    assert_eq!(decode_sp_i64(&sim_full, 5), 0);
+    assert_eq!(decode_sp_i64(&sim_full, 6), 0);
 
     let log_count_sim: i64 = sqlx::query(&format!(
         "SELECT COUNT(*) FROM `{}`.asignaciones_log_gestores WHERE periodo = ?",
@@ -2349,8 +2363,8 @@ async fn test_canal_tcanal_sync_in_sps_simulation_and_catalog() {
     .fetch_one(&pools.target)
     .await
     .unwrap();
-    assert_eq!(sim_after.get::<i64, _>("CAMBIOS_DETECTADOS"), 0);
-    assert_eq!(sim_after.get::<i64, _>("EXCEPCIONES"), 0);
+    assert_eq!(decode_sp_i64(&sim_after, 3), 0);
+    assert_eq!(decode_sp_i64(&sim_after, 4), 0);
 
     // 5. Verificar también aplicación directa de sp_refresh_nuevo_gestor(periodo, 1) tras nuevo cambio de canal
     sqlx::query(
@@ -2372,9 +2386,9 @@ async fn test_canal_tcanal_sync_in_sps_simulation_and_catalog() {
     .fetch_one(&pools.target)
     .await
     .unwrap();
-    assert_eq!(full_apply.get::<i64, _>("CAMBIOS_DETECTADOS"), 1);
-    assert_eq!(full_apply.get::<i64, _>("REGISTRADOS"), 1);
-    assert_eq!(full_apply.get::<i64, _>("ACTUALIZADOS"), 1);
+    assert_eq!(decode_sp_i64(&full_apply, 3), 1);
+    assert_eq!(decode_sp_i64(&full_apply, 5), 1);
+    assert_eq!(decode_sp_i64(&full_apply, 6), 1);
 
     let row_701_final = sqlx::query(&format!(
         "SELECT GESTOR_ASIGNADO, NUEVO_GESTOR, CANAL, T_CANAL FROM `{}`.asignaciones WHERE ID = 701",
