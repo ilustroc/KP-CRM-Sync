@@ -34,8 +34,10 @@ SELECT COUNT(*) AS cosechas_fondos FROM cosechas_fondos;
 SELECT * FROM crm_sync_state_v3;
 "
 
-# 2.2 Instalar los 6 triggers, encolar filas iniciales en crm_sync_dirty_v3
-#     y actualizar manifest_sha256 SIN rotar epoch
+# 2.2 Instalar los 6 triggers, actualizar crm_sync_ack_batch_v3 (allowlist 18 tablas),
+#     encolar filas iniciales en crm_sync_dirty_v3 y actualizar manifest_sha256 SIN rotar epoch
+mysql -h 127.0.0.1 -P 13306 -u <SOURCE_USER> -p u480021566_kpinvest_bd \
+  < sql/contracts/crm_sync_ack_batch_v3.sql
 mysql -h 127.0.0.1 -P 13306 -u <SOURCE_USER> -p u480021566_kpinvest_bd \
   < sql/migrations/07_cdc_v3_fondos_catalog_source_triggers.sql
 
