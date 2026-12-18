@@ -19,10 +19,12 @@ pub enum CrmTable {
     CcdClienteCuenta,
     PromesaCuotas,
     PromesaOperaciones,
+    Fondos,
+    CosechasFondos,
 }
 
 impl CrmTable {
-    /// Mapea exclusivamente los 16 nombres de tabla exactos del contrato manifest-v3.json.
+    /// Mapea exclusivamente los 18 nombres de tabla exactos del contrato manifest-v3.json.
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim() {
             "migrations" => Some(Self::Migrations),
@@ -41,6 +43,8 @@ impl CrmTable {
             "ccd_cliente_cuenta" => Some(Self::CcdClienteCuenta),
             "promesa_cuotas" => Some(Self::PromesaCuotas),
             "promesa_operaciones" => Some(Self::PromesaOperaciones),
+            "fondos" => Some(Self::Fondos),
+            "cosechas_fondos" => Some(Self::CosechasFondos),
             _ => None,
         }
     }
@@ -63,6 +67,8 @@ impl CrmTable {
             Self::CcdClienteCuenta => "ccd_cliente_cuenta",
             Self::PromesaCuotas => "promesa_cuotas",
             Self::PromesaOperaciones => "promesa_operaciones",
+            Self::Fondos => "fondos",
+            Self::CosechasFondos => "cosechas_fondos",
         }
     }
 
@@ -148,10 +154,12 @@ impl CrmTable {
             Self::CcdClienteCuenta => 13,
             Self::PromesaCuotas => 14,
             Self::PromesaOperaciones => 15,
+            Self::Fondos => 16,
+            Self::CosechasFondos => 17,
         }
     }
 
-    /// Lista blanca exacta de las 195 columnas autorizadas por `manifest-v3.json`.
+    /// Lista blanca exacta de las 211 columnas autorizadas por `manifest-v3.json`.
     /// Excluye estrictamente `users.{email_verified_at,password,remember_token}` y `notifications.data`.
     pub fn replicated_columns(&self) -> &'static [&'static str] {
         match self {
@@ -367,10 +375,30 @@ impl CrmTable {
             Self::PromesaOperaciones => {
                 &["id", "promesa_id", "operacion", "created_at", "updated_at"]
             }
+            Self::Fondos => &[
+                "id",
+                "codigo",
+                "etiqueta",
+                "nombre_legal",
+                "cna_sufijo",
+                "es_default",
+                "activo",
+                "created_at",
+                "updated_at",
+            ],
+            Self::CosechasFondos => &[
+                "id",
+                "cosecha",
+                "fondo_id",
+                "activo",
+                "observacion",
+                "created_at",
+                "updated_at",
+            ],
         }
     }
 
-    /// Todas las 16 tablas en orden topológico de inserción.
+    /// Todas las 18 tablas en orden topológico de inserción (padres antes que hijas).
     pub fn all_in_dependency_order() -> Vec<Self> {
         vec![
             Self::Migrations,
@@ -389,6 +417,8 @@ impl CrmTable {
             Self::CcdClienteCuenta,
             Self::PromesaCuotas,
             Self::PromesaOperaciones,
+            Self::Fondos,
+            Self::CosechasFondos,
         ]
     }
 }

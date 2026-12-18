@@ -746,7 +746,7 @@ async fn cdc16_06_bootstrap_concurrent_snapshot_and_reconciliation() {
 
     let applied = boot.run_bootstrap(10, false).await.unwrap();
     assert_eq!(applied.total_rows, 16);
-    assert_eq!(applied.table_hashes.len(), 16);
+    assert_eq!(applied.table_hashes.len(), 18);
 
     // Cambios concurrentes después de bootstrap (insert, update, pk move, delete)
     sqlx::query("INSERT INTO migrations (id, migration, batch) VALUES (102, 'conc_ins', 1)")
@@ -794,7 +794,7 @@ async fn cdc16_06_bootstrap_concurrent_snapshot_and_reconciliation() {
         cfg.periodo_activo,
     );
     let dry_rec = rec.reconcile_manifest_v3(100, false, true).await.unwrap();
-    assert_eq!(dry_rec.len(), 16);
+    assert_eq!(dry_rec.len(), 18);
     for st in &dry_rec {
         assert!(
             st.hashes_match,
@@ -1890,7 +1890,7 @@ async fn cdc16_13_real_multilevel_delete_and_graph_metrics() {
         cfg.periodo_activo,
     );
     let report = rec.reconcile_manifest_v3(100, false, true).await.unwrap();
-    assert_eq!(report.len(), 16);
+    assert_eq!(report.len(), 18);
     for st in &report {
         assert!(
             st.hashes_match,
@@ -2278,7 +2278,7 @@ async fn cdc16_15_rust_prod_02_users_email_backfill_cdc_reconcile_and_exclusions
         cfg.periodo_activo,
     );
     let report = rec.reconcile_manifest_v3(100, false, true).await.unwrap();
-    assert_eq!(report.len(), 16);
+    assert_eq!(report.len(), 18);
     for st in &report {
         assert!(st.hashes_match, "Deriva inesperada en {}", st.table_name);
     }
@@ -2303,6 +2303,151 @@ async fn cdc16_15_rust_prod_02_users_email_backfill_cdc_reconcile_and_exclusions
     .unwrap()
     .get(0);
     assert_eq!(secret_leaks, 0);
+
+    assert!(
+        DatabaseService::validate_replica_integrity_16(&pools.target, &cfg.target_schema)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Valida la integración CDC v3 de las tablas catálogo `fondos` (padre) y `cosechas_fondos` (hija):
+/// 1. Carga inicial (bootstrap) respetando orden topológico `fondos` -> `cosechas_fondos`.
+/// 2. Inserción incremental de nueva cosecha en `cosechas_fondos`.
+/// 3. Actualización incremental de `fondos`.
+/// 4. Eliminación controlada hija -> padre y validación de `ON DELETE RESTRICT` + integridad FK.
+#[tokio::test]
+async fn cdc16_16_fondos_and_cosechas_fondos_bootstrap_incremental_update_and_fk_order() {
+    let (cfg, pools) = reset_cdc16_env().await;
+
+    // Verificar esquema réplica v3 (18 tablas / 211 cols, sin UNIQUE secundarios)
+    DatabaseService::verify_replica_v3_schema(&pools.target, &cfg.target_schema)
+        .await
+        .unwrap();
+
+    // 1. Sembrar catálogo inicial en origen (padre -> hija) y ejecutar bootstrap
+    sqlx::query(
+        "INSERT INTO fondos (id, codigo, etiqueta, nombre_legal, cna_sufijo, es_default, activo, created_at, updated_at) VALUES \
+         (1, 'KPI', 'KP INVEST', 'KP INVEST S.A.C.', 'KPI', 1, 1, '2026-12-16 10:00:00', '2026-12-16 10:00:00'), \
+         (2, 'FIP', 'FONDO FIP', 'FONDO DE INVERSION PRIVADO S.A.', 'FIP', 0, 1, '2026-12-16 10:00:00', '2026-12-16 10:00:00')",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO cosechas_fondos (id, cosecha, fondo_id, activo, observacion, created_at, updated_at) VALUES \
+         (10, 'BBVA1', 1, 1, 'Cosecha inicial KPI', '2026-12-16 10:05:00', '2026-12-16 10:05:00')",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+
+    let boot = BootstrapEngine::new(pools.source.clone(), pools.target.clone(), cfg.clone());
+    let summary = boot.run_bootstrap_v3(100, false).await.unwrap();
+    assert_eq!(summary.table_hashes.len(), 18);
+    assert_eq!(summary.total_rows, 3);
+
+    let rep_fondos: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.fondos",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    let rep_cf: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.cosechas_fondos",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(rep_fondos, 2);
+    assert_eq!(rep_cf, 1);
+
+    // 2. Inserción incremental de nueva cosecha + actualización de fondo en origen
+    let engine = SyncEngine::new(pools.source.clone(), pools.target.clone(), cfg.clone());
+    sqlx::query(
+        "INSERT INTO cosechas_fondos (id, cosecha, fondo_id, activo, observacion, created_at, updated_at) VALUES \
+         (11, 'CONFIANZA_12', 2, 1, 'Nueva cosecha FIP', '2026-12-16 11:00:00', '2026-12-16 11:00:00')",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE fondos SET etiqueta = 'FONDO FIP V2', nombre_legal = 'FONDO FIP ACTUALIZADO S.A.', updated_at = '2026-12-16 11:05:00' WHERE id = 2",
+    )
+    .execute(&pools.source)
+    .await
+    .unwrap();
+
+    let inc_1 = engine
+        .run_incremental_sync(&[], 100, 60, false, false)
+        .await
+        .unwrap();
+    assert!(inc_1.inserts >= 1);
+    assert!(inc_1.updates >= 1);
+
+    let fondo_2_etq: String = sqlx::query(&format!(
+        "SELECT etiqueta FROM `{}`.fondos WHERE id = 2",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(fondo_2_etq, "FONDO FIP V2");
+
+    let cf_11_fondo: u64 = sqlx::query(&format!(
+        "SELECT fondo_id FROM `{}`.cosechas_fondos WHERE id = 11 AND cosecha = 'CONFIANZA_12'",
+        cfg.target_schema
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(cf_11_fondo, 2);
+
+    // 3. Validar ON DELETE RESTRICT en origen (no se puede eliminar fondo referenciado)
+    let restrict_err = sqlx::query("DELETE FROM fondos WHERE id = 2")
+        .execute(&pools.source)
+        .await;
+    assert!(
+        restrict_err.is_err(),
+        "ON DELETE RESTRICT debe impedir borrar un fondo referenciado por cosechas_fondos"
+    );
+
+    // 4. Eliminar hija primero y luego padre en origen -> replicación incremental limpia en orden inverso
+    sqlx::query("DELETE FROM cosechas_fondos WHERE id = 11")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM fondos WHERE id = 2")
+        .execute(&pools.source)
+        .await
+        .unwrap();
+
+    let inc_2 = engine
+        .run_incremental_sync(&[], 100, 60, false, false)
+        .await
+        .unwrap();
+    assert_eq!(inc_2.deletes, 2);
+
+    let rec = ReconciliationEngine::new(
+        pools.source.clone(),
+        pools.target.clone(),
+        cfg.target_schema.clone(),
+        cfg.control_db.clone(),
+        cfg.source_db_name.clone(),
+        cfg.periodo_activo,
+    );
+    let report = rec.reconcile_manifest_v3(100, false, true).await.unwrap();
+    assert_eq!(report.len(), 18);
+    for st in &report {
+        assert!(st.hashes_match, "Deriva inesperada en {}", st.table_name);
+    }
 
     assert!(
         DatabaseService::validate_replica_integrity_16(&pools.target, &cfg.target_schema)

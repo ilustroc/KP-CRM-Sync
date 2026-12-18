@@ -53,7 +53,7 @@ BEGIN
                (BINARY tabla = 'notifications' AND BINARY tipo_clave = 'text'
                    AND CHAR_LENGTH(fila_id) <= 36 AND OCTET_LENGTH(fila_id) <= 144
                    AND BINARY fila_id = BINARY RTRIM(fila_id))
-               OR (BINARY tabla IN ('migrations','users','clientes_cuentas','ccd_archivos','pagos_lotes','ccd_association_runs','asignar_clientes','cliente_bloqueos','cna_solicitudes','ccd_clientes','pagos','promesas_pago','ccd_cliente_cuenta','promesa_cuotas','promesa_operaciones') AND BINARY tipo_clave = 'uint'
+               OR (BINARY tabla IN ('migrations','users','clientes_cuentas','ccd_archivos','pagos_lotes','ccd_association_runs','asignar_clientes','cliente_bloqueos','cna_solicitudes','ccd_clientes','pagos','promesas_pago','ccd_cliente_cuenta','promesa_cuotas','promesa_operaciones','fondos','cosechas_fondos') AND BINARY tipo_clave = 'uint'
                    AND BINARY fila_id REGEXP '^(0|[1-9][0-9]{0,19})$'
                    AND BINARY fila_id NOT REGEXP '[^0-9]'
                    AND (CHAR_LENGTH(fila_id) < 20 OR BINARY fila_id <= '18446744073709551615')
