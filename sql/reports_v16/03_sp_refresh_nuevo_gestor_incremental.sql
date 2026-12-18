@@ -113,6 +113,7 @@ BEGIN
     SET v_run = COALESCE(NULLIF(TRIM(p_run_id), ''), UUID());
 
     DROP TEMPORARY TABLE IF EXISTS
+        ng_inc_canal_map,
         ng_inc_grupos,
         ng_inc_cuentas,
         ng_inc_candidatos,
@@ -121,6 +122,39 @@ BEGIN
         ng_inc_consolidado,
         ng_inc_reporte,
         ng_inc_cambios;
+
+    CREATE TEMPORARY TABLE ng_inc_canal_map (
+        gestor_norm VARCHAR(150) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+        CANAL VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+        T_CANAL VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+        PRIMARY KEY (gestor_norm)
+    ) ENGINE=InnoDB;
+
+    IF EXISTS (
+        SELECT 1 FROM information_schema.TABLES
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'asignaciones_catalogo_canales'
+    ) THEN
+        INSERT IGNORE INTO ng_inc_canal_map (gestor_norm, CANAL, T_CANAL)
+        SELECT
+            UPPER(TRIM(REPLACE(GESTOR, CONVERT(0xC2A0 USING utf8mb4), ' '))),
+            CAST(CANAL AS CHAR(100)),
+            CAST(T_CANAL AS CHAR(100))
+        FROM asignaciones_catalogo_canales
+        WHERE ACTIVO = 1;
+    END IF;
+
+    IF EXISTS (
+        SELECT 1 FROM information_schema.TABLES
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'asignaciones_asesores_elegibles'
+    ) THEN
+        INSERT IGNORE INTO ng_inc_canal_map (gestor_norm, CANAL, T_CANAL)
+        SELECT
+            UPPER(TRIM(REPLACE(GESTOR, CONVERT(0xC2A0 USING utf8mb4), ' '))),
+            CASE WHEN UPPER(TRIM(T_CANAL)) = 'OUT' THEN 'EXTERNO' ELSE 'INTERNO' END,
+            CAST(T_CANAL AS CHAR(100))
+        FROM asignaciones_asesores_elegibles
+        WHERE PERIODO = p_periodo AND ACTIVO = 1;
+    END IF;
 
     CREATE TEMPORARY TABLE ng_inc_grupos ENGINE=InnoDB AS
     SELECT DISTINCT
@@ -244,7 +278,7 @@ BEGIN
 
         -- 5. Filas de reporte únicamente del subconjunto afectado (index range scan) y tabla dinámica de exclusiones
         CREATE TEMPORARY TABLE ng_inc_reporte ENGINE=InnoDB AS
-        SELECT a.ID, a.DOCUMENTO, a.ENTIDAD, a.COSECHA, a.NUEVO_GESTOR, a.FLG_CUENTAS, a.DEUDA_CAPITAL, 'OPERATIVA' AS ubicacion
+        SELECT a.ID, a.DOCUMENTO, a.ENTIDAD, a.COSECHA, a.NUEVO_GESTOR, a.CANAL, a.T_CANAL, a.FLG_CUENTAS, a.DEUDA_CAPITAL, 'OPERATIVA' AS ubicacion
         FROM ng_inc_grupos g
         STRAIGHT_JOIN asignaciones a FORCE INDEX (idx_asig_periodo_doc_ent_cos)
             ON a.PERIODO = p_periodo
@@ -254,7 +288,7 @@ BEGIN
 
         SET @v_exc_sql = CONCAT(
             'INSERT INTO ng_inc_reporte ',
-            'SELECT e.ID, e.DOCUMENTO, e.ENTIDAD, e.COSECHA, e.NUEVO_GESTOR, e.FLG_CUENTAS, e.DEUDA_CAPITAL, ''EXCLUIDA'' AS ubicacion ',
+            'SELECT e.ID, e.DOCUMENTO, e.ENTIDAD, e.COSECHA, e.NUEVO_GESTOR, NULL AS CANAL, NULL AS T_CANAL, e.FLG_CUENTAS, e.DEUDA_CAPITAL, ''EXCLUIDA'' AS ubicacion ',
             'FROM ng_inc_grupos g ',
             'STRAIGHT_JOIN `', REPLACE(DATABASE(), '`', '``'), '`.`', v_excluidas_table, '` e ',
             'ON e.PERIODO = ? ',
@@ -275,6 +309,28 @@ BEGIN
             a.COSECHA,
             a.NUEVO_GESTOR AS gestor_anterior,
             c.gestor_crm AS gestor_nuevo,
+            a.CANAL AS canal_anterior,
+            a.T_CANAL AS t_canal_anterior,
+            COALESCE(
+                cm.CANAL,
+                CASE
+                    WHEN UPPER(TRIM(REPLACE(COALESCE(c.gestor_crm, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')))
+                         IN ('ESCALL', 'BKC', 'JYC', 'FINANCOBRO', 'GISELLA GAONA') THEN 'EXTERNO'
+                    ELSE 'INTERNO'
+                END
+            ) AS canal_nuevo,
+            COALESCE(
+                cm.T_CANAL,
+                CASE
+                    WHEN UPPER(TRIM(REPLACE(COALESCE(c.gestor_crm, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')))
+                         IN ('ALFREDO TAKACH', 'SUSANA ALVARADO')
+                      OR UPPER(TRIM(REPLACE(COALESCE(c.gestor_crm, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')))
+                         LIKE '%JUDICIAL%' THEN 'JUDICIAL'
+                    WHEN UPPER(TRIM(REPLACE(COALESCE(c.gestor_crm, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')))
+                         IN ('ESCALL', 'BKC', 'JYC', 'FINANCOBRO', 'GISELLA GAONA') THEN 'OUT'
+                    ELSE 'KP INVEST'
+                END
+            ) AS t_canal_nuevo,
             a.FLG_CUENTAS,
             a.DEUDA_CAPITAL,
             a.ubicacion,
@@ -297,8 +353,37 @@ BEGIN
             ON c.numdoc = a.DOCUMENTO
            AND c.entidad <=> a.ENTIDAD
            AND c.cosecha <=> a.COSECHA
+        LEFT JOIN ng_inc_canal_map cm
+            ON cm.gestor_norm = UPPER(TRIM(REPLACE(COALESCE(c.gestor_crm, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')))
         WHERE NOT (a.NUEVO_GESTOR <=> c.gestor_crm)
            OR NOT (a.FLG_CUENTAS <=> c.cuentas_crm)
+           OR (
+               a.ubicacion = 'OPERATIVA'
+               AND c.numdoc IS NOT NULL
+               AND c.gestor_crm NOT IN ('MULTIPLES GESTORES', 'SIN ASIGNAR', 'Cancelados', 'Consorcio De Abogados Del Perú', 'Recupera Asociados')
+               AND (
+                   NOT (a.CANAL <=> COALESCE(
+                       cm.CANAL,
+                       CASE
+                           WHEN UPPER(TRIM(REPLACE(COALESCE(c.gestor_crm, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')))
+                                IN ('ESCALL', 'BKC', 'JYC', 'FINANCOBRO', 'GISELLA GAONA') THEN 'EXTERNO'
+                           ELSE 'INTERNO'
+                       END
+                   ))
+                   OR NOT (a.T_CANAL <=> COALESCE(
+                       cm.T_CANAL,
+                       CASE
+                           WHEN UPPER(TRIM(REPLACE(COALESCE(c.gestor_crm, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')))
+                                IN ('ALFREDO TAKACH', 'SUSANA ALVARADO')
+                             OR UPPER(TRIM(REPLACE(COALESCE(c.gestor_crm, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')))
+                                LIKE '%JUDICIAL%' THEN 'JUDICIAL'
+                           WHEN UPPER(TRIM(REPLACE(COALESCE(c.gestor_crm, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')))
+                                IN ('ESCALL', 'BKC', 'JYC', 'FINANCOBRO', 'GISELLA GAONA') THEN 'OUT'
+                           ELSE 'KP INVEST'
+                       END
+                   ))
+               )
+           )
            OR (
                a.ubicacion = 'OPERATIVA'
                AND c.gestor_crm IN ('Cancelados', 'Consorcio De Abogados Del Perú', 'Recupera Asociados')
@@ -365,7 +450,9 @@ BEGIN
             WHERE a.PERIODO = p_periodo
               AND c.accion = 'ACTUALIZAR GESTOR'
               AND c.ubicacion = 'OPERATIVA'
-              AND a.NUEVO_GESTOR <=> c.gestor_anterior;
+              AND a.NUEVO_GESTOR <=> c.gestor_anterior
+              AND a.CANAL <=> c.canal_anterior
+              AND a.T_CANAL <=> c.t_canal_anterior;
 
             SET v_registrados = ROW_COUNT();
             IF v_registrados <> v_cambios THEN
@@ -374,11 +461,15 @@ BEGIN
 
             UPDATE ng_inc_cambios c
             STRAIGHT_JOIN asignaciones a ON a.ID = c.ID
-            SET a.NUEVO_GESTOR = c.gestor_nuevo
+            SET a.NUEVO_GESTOR = c.gestor_nuevo,
+                a.CANAL = c.canal_nuevo,
+                a.T_CANAL = c.t_canal_nuevo
             WHERE a.PERIODO = p_periodo
               AND c.accion = 'ACTUALIZAR GESTOR'
               AND c.ubicacion = 'OPERATIVA'
-              AND a.NUEVO_GESTOR <=> c.gestor_anterior;
+              AND a.NUEVO_GESTOR <=> c.gestor_anterior
+              AND a.CANAL <=> c.canal_anterior
+              AND a.T_CANAL <=> c.t_canal_anterior;
 
             SET v_actualizados = ROW_COUNT();
             IF v_actualizados <> v_cambios THEN
@@ -426,6 +517,7 @@ BEGIN
         v_excepciones_json AS EXCEPCIONES_JSON;
 
     DROP TEMPORARY TABLE IF EXISTS
+        ng_inc_canal_map,
         ng_inc_grupos,
         ng_inc_cuentas,
         ng_inc_candidatos,

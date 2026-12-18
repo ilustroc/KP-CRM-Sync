@@ -351,19 +351,126 @@ pub fn is_excluded_operational_gestor(gestor: &str) -> bool {
     )
 }
 
-/// Clasifica un gestor en `(CANAL, T_CANAL)` respetando la taxonomía productiva oficial:
+/// Clasifica un gestor en `(CANAL, T_CANAL)` respetando la taxonomía productiva oficial
+/// cuando no existe entrada explícita en `asignaciones_catalogo_canales` ni en
+/// `asignaciones_asesores_elegibles`:
 /// - `JUDICIAL` (`Alfredo Takach`, `Susana Alvarado`, o etiqueta JUDICIAL): `("INTERNO", TCanal::Judicial)`
-/// - `OUT` (`ESCALL`, `BKC`, `JyC`): `("EXTERNO", TCanal::Out)`
-/// - Resto de asesores internos: `("INTERNO", TCanal::KpInvest)`
+/// - `OUT` (`ESCALL`, `BKC`, `JyC`, `Financobro`, `Gisella Gaona`): `("EXTERNO", TCanal::Out)`
+/// - Resto de asesores internos y `BOLSA`: `("INTERNO", TCanal::KpInvest)`
 pub fn classify_canal_and_t_canal(gestor: &str) -> (&'static str, TCanal) {
     let norm = normalize_label(gestor);
     if matches!(norm.as_str(), "ALFREDO TAKACH" | "SUSANA ALVARADO") || norm.contains("JUDICIAL") {
         return ("INTERNO", TCanal::Judicial);
     }
-    if matches!(norm.as_str(), "ESCALL" | "BKC" | "JYC") {
+    if matches!(
+        norm.as_str(),
+        "ESCALL" | "BKC" | "JYC" | "FINANCOBRO" | "GISELLA GAONA"
+    ) {
         return ("EXTERNO", TCanal::Out);
     }
     ("INTERNO", TCanal::KpInvest)
+}
+
+/// Resuelve `(CANAL, T_CANAL)` consultando primero el catálogo mantenible cargado desde BD
+/// (`asignaciones_catalogo_canales` + `asignaciones_asesores_elegibles`) y aplicando
+/// `classify_canal_and_t_canal` como respaldo determinístico.
+pub fn resolve_canal_and_t_canal(
+    gestor: &str,
+    catalog: &HashMap<String, (&'static str, TCanal)>,
+) -> (&'static str, TCanal) {
+    let norm = normalize_label(gestor);
+    if let Some(&mapped) = catalog.get(&norm) {
+        return mapped;
+    }
+    classify_canal_and_t_canal(gestor)
+}
+
+/// Carga el catálogo mantenible de canales por gestor desde `asignaciones_catalogo_canales`
+/// (prioridad 1) y `asignaciones_asesores_elegibles` del periodo (prioridad 2).
+/// Es seguro incluso si alguna de las tablas aún no existe en el esquema objetivo.
+pub async fn load_canal_catalog(
+    pool: &MySqlPool,
+    reports_db: &str,
+    periodo: u32,
+) -> Result<HashMap<String, (&'static str, TCanal)>> {
+    let mut map: HashMap<String, (&'static str, TCanal)> = HashMap::new();
+
+    let has_catalog: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.TABLES \
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'asignaciones_catalogo_canales'",
+    )
+    .bind(reports_db)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+
+    if has_catalog > 0 {
+        let rows = sqlx::query(&format!(
+            "SELECT GESTOR, CAST(CANAL AS CHAR) AS CANAL, CAST(T_CANAL AS CHAR) AS T_CANAL \
+             FROM `{reports_db}`.`asignaciones_catalogo_canales` \
+             WHERE ACTIVO = 1"
+        ))
+        .fetch_all(pool)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones_catalogo_canales"),
+            source: e,
+        })?;
+
+        for r in rows {
+            let gestor: String = r.get("GESTOR");
+            let canal_raw: String = r.get("CANAL");
+            let t_canal_raw: String = r.get("T_CANAL");
+            if let Some(t_canal) = TCanal::parse(&t_canal_raw) {
+                let canal: &'static str = if canal_raw.trim().eq_ignore_ascii_case("EXTERNO") {
+                    "EXTERNO"
+                } else {
+                    "INTERNO"
+                };
+                map.insert(normalize_label(&gestor), (canal, t_canal));
+            }
+        }
+    }
+
+    let has_eligibles: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.TABLES \
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'asignaciones_asesores_elegibles'",
+    )
+    .bind(reports_db)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+
+    if has_eligibles > 0 {
+        let rows = sqlx::query(&format!(
+            "SELECT GESTOR, CAST(T_CANAL AS CHAR) AS T_CANAL \
+             FROM `{reports_db}`.`asignaciones_asesores_elegibles` \
+             WHERE PERIODO = ? AND ACTIVO = 1"
+        ))
+        .bind(periodo)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones_asesores_elegibles canal lookup"),
+            source: e,
+        })?;
+
+        for r in rows {
+            let gestor: String = r.get("GESTOR");
+            let t_canal_raw: String = r.get("T_CANAL");
+            if let Some(t_canal) = TCanal::parse(&t_canal_raw) {
+                let canal: &'static str = if t_canal == TCanal::Out {
+                    "EXTERNO"
+                } else {
+                    "INTERNO"
+                };
+                map.entry(normalize_label(&gestor))
+                    .or_insert((canal, t_canal));
+            }
+        }
+    }
+
+    Ok(map)
 }
 
 /// Evalúa la clasificación comercial efectiva de `SITUACION` y `MC` siguiendo el orden de prioridad
@@ -1533,10 +1640,10 @@ impl AsignacionesV2Generator {
                      NULL AS SUBSEGMENTO, \
                      'SIN GESTION' AS SITUACION, \
                      'SG' AS MC, \
-                     CASE WHEN UPPER(TRIM(gg.gestor_resuelto)) IN ('ESCALL','BKC','JYC') THEN 'EXTERNO' ELSE 'INTERNO' END AS CANAL, \
+                     CASE WHEN UPPER(TRIM(gg.gestor_resuelto)) IN ('ESCALL','BKC','JYC','FINANCOBRO','GISELLA GAONA') THEN 'EXTERNO' ELSE 'INTERNO' END AS CANAL, \
                      CASE \
                          WHEN UPPER(TRIM(gg.gestor_resuelto)) IN ('ALFREDO TAKACH','SUSANA ALVARADO') OR UPPER(TRIM(gg.gestor_resuelto)) LIKE '%JUDICIAL%' THEN 'JUDICIAL' \
-                         WHEN UPPER(TRIM(gg.gestor_resuelto)) IN ('ESCALL','BKC','JYC') THEN 'OUT' \
+                         WHEN UPPER(TRIM(gg.gestor_resuelto)) IN ('ESCALL','BKC','JYC','FINANCOBRO','GISELLA GAONA') THEN 'OUT' \
                          ELSE 'KP INVEST' \
                      END AS T_CANAL, \
                      'SINPAGOS' AS ESTADO_PAGO \
@@ -1556,6 +1663,31 @@ impl AsignacionesV2Generator {
                     target: format!("{reports_db}.asignaciones insert opening"),
                     source: e,
                 })?;
+
+            // Aplicar overrides del catálogo mantenible (`asignaciones_catalogo_canales` + `asignaciones_asesores_elegibles`)
+            // sobre las filas recién abiertas del periodo.
+            let canal_catalog = load_canal_catalog(target_pool, reports_db, periodo).await?;
+            for (gestor_norm, (canal, t_canal)) in &canal_catalog {
+                sqlx::query(&format!(
+                    "UPDATE `{reports_db}`.`asignaciones` \
+                     SET CANAL = ?, T_CANAL = ? \
+                     WHERE PERIODO = ? \
+                       AND UPPER(TRIM(REPLACE(COALESCE(NULLIF(TRIM(NUEVO_GESTOR), ''), GESTOR_ASIGNADO), CONVERT(0xC2A0 USING utf8mb4), ' '))) = ? \
+                       AND (NOT (CANAL <=> ?) OR NOT (T_CANAL <=> ?))"
+                ))
+                .bind(*canal)
+                .bind(t_canal.as_str())
+                .bind(periodo)
+                .bind(gestor_norm)
+                .bind(*canal)
+                .bind(t_canal.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("{reports_db}.asignaciones catalog canal sync"),
+                    source: e,
+                })?;
+            }
         }
 
         // 7a. Sincronizar catálogo ligero `asignaciones_cosechas_fechas` desde `clientes_cuentas.fecha_compra`,

@@ -100,8 +100,41 @@ BEGIN
     SET v_run = UUID();
 
     DROP TEMPORARY TABLE IF EXISTS
-        ng_cuentas, ng_aprobadas, ng_candidatos, ng_ultimo,
+        ng_canal_map, ng_cuentas, ng_aprobadas, ng_candidatos, ng_ultimo,
         ng_gestores, ng_consolidado, ng_reporte, ng_cambios;
+
+    CREATE TEMPORARY TABLE ng_canal_map (
+        gestor_norm VARCHAR(150) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+        CANAL VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+        T_CANAL VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
+        PRIMARY KEY (gestor_norm)
+    ) ENGINE=InnoDB;
+
+    IF EXISTS (
+        SELECT 1 FROM information_schema.TABLES
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'asignaciones_catalogo_canales'
+    ) THEN
+        INSERT IGNORE INTO ng_canal_map (gestor_norm, CANAL, T_CANAL)
+        SELECT
+            UPPER(TRIM(REPLACE(GESTOR, CONVERT(0xC2A0 USING utf8mb4), ' '))),
+            CAST(CANAL AS CHAR(100)),
+            CAST(T_CANAL AS CHAR(100))
+        FROM asignaciones_catalogo_canales
+        WHERE ACTIVO = 1;
+    END IF;
+
+    IF EXISTS (
+        SELECT 1 FROM information_schema.TABLES
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'asignaciones_asesores_elegibles'
+    ) THEN
+        INSERT IGNORE INTO ng_canal_map (gestor_norm, CANAL, T_CANAL)
+        SELECT
+            UPPER(TRIM(REPLACE(GESTOR, CONVERT(0xC2A0 USING utf8mb4), ' '))),
+            CASE WHEN UPPER(TRIM(T_CANAL)) = 'OUT' THEN 'EXTERNO' ELSE 'INTERNO' END,
+            CAST(T_CANAL AS CHAR(100))
+        FROM asignaciones_asesores_elegibles
+        WHERE PERIODO = p_periodo AND ACTIVO = 1;
+    END IF;
 
     CREATE TEMPORARY TABLE ng_cuentas ENGINE=InnoDB AS
     SELECT
@@ -209,13 +242,13 @@ BEGIN
     ALTER TABLE ng_consolidado ADD INDEX idx_cliente (numdoc, entidad, cosecha);
 
     CREATE TEMPORARY TABLE ng_reporte ENGINE=InnoDB AS
-    SELECT ID, DOCUMENTO, ENTIDAD, COSECHA, NUEVO_GESTOR, FLG_CUENTAS, DEUDA_CAPITAL, 'OPERATIVA' AS ubicacion
+    SELECT ID, DOCUMENTO, ENTIDAD, COSECHA, NUEVO_GESTOR, CANAL, T_CANAL, FLG_CUENTAS, DEUDA_CAPITAL, 'OPERATIVA' AS ubicacion
     FROM asignaciones
     WHERE PERIODO = p_periodo;
 
     SET @v_full_exc_sql = CONCAT(
         'INSERT INTO ng_reporte ',
-        'SELECT ID, DOCUMENTO, ENTIDAD, COSECHA, NUEVO_GESTOR, FLG_CUENTAS, DEUDA_CAPITAL, ''EXCLUIDA'' ',
+        'SELECT ID, DOCUMENTO, ENTIDAD, COSECHA, NUEVO_GESTOR, NULL AS CANAL, NULL AS T_CANAL, FLG_CUENTAS, DEUDA_CAPITAL, ''EXCLUIDA'' ',
         'FROM `', REPLACE(DATABASE(), '`', '``'), '`.`', v_excluidas_table, '` ',
         'WHERE PERIODO = ?'
     );
@@ -231,6 +264,28 @@ BEGIN
         a.COSECHA,
         a.NUEVO_GESTOR AS gestor_anterior,
         c.gestor_crm AS gestor_nuevo,
+        a.CANAL AS canal_anterior,
+        a.T_CANAL AS t_canal_anterior,
+        COALESCE(
+            cm.CANAL,
+            CASE
+                WHEN UPPER(TRIM(REPLACE(COALESCE(c.gestor_crm, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')))
+                     IN ('ESCALL', 'BKC', 'JYC', 'FINANCOBRO', 'GISELLA GAONA') THEN 'EXTERNO'
+                ELSE 'INTERNO'
+            END
+        ) AS canal_nuevo,
+        COALESCE(
+            cm.T_CANAL,
+            CASE
+                WHEN UPPER(TRIM(REPLACE(COALESCE(c.gestor_crm, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')))
+                     IN ('ALFREDO TAKACH', 'SUSANA ALVARADO')
+                  OR UPPER(TRIM(REPLACE(COALESCE(c.gestor_crm, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')))
+                     LIKE '%JUDICIAL%' THEN 'JUDICIAL'
+                WHEN UPPER(TRIM(REPLACE(COALESCE(c.gestor_crm, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')))
+                     IN ('ESCALL', 'BKC', 'JYC', 'FINANCOBRO', 'GISELLA GAONA') THEN 'OUT'
+                ELSE 'KP INVEST'
+            END
+        ) AS t_canal_nuevo,
         a.FLG_CUENTAS,
         a.DEUDA_CAPITAL,
         a.ubicacion,
@@ -253,8 +308,37 @@ BEGIN
         ON c.numdoc = a.DOCUMENTO
        AND c.entidad <=> a.ENTIDAD
        AND c.cosecha <=> a.COSECHA
+    LEFT JOIN ng_canal_map cm
+        ON cm.gestor_norm = UPPER(TRIM(REPLACE(COALESCE(c.gestor_crm, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')))
     WHERE NOT (a.NUEVO_GESTOR <=> c.gestor_crm)
        OR NOT (a.FLG_CUENTAS <=> c.cuentas_crm)
+       OR (
+           a.ubicacion = 'OPERATIVA'
+           AND c.numdoc IS NOT NULL
+           AND c.gestor_crm NOT IN ('MULTIPLES GESTORES', 'SIN ASIGNAR', 'Cancelados', 'Consorcio De Abogados Del Perú', 'Recupera Asociados')
+           AND (
+               NOT (a.CANAL <=> COALESCE(
+                   cm.CANAL,
+                   CASE
+                       WHEN UPPER(TRIM(REPLACE(COALESCE(c.gestor_crm, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')))
+                            IN ('ESCALL', 'BKC', 'JYC', 'FINANCOBRO', 'GISELLA GAONA') THEN 'EXTERNO'
+                       ELSE 'INTERNO'
+                   END
+               ))
+               OR NOT (a.T_CANAL <=> COALESCE(
+                   cm.T_CANAL,
+                   CASE
+                       WHEN UPPER(TRIM(REPLACE(COALESCE(c.gestor_crm, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')))
+                            IN ('ALFREDO TAKACH', 'SUSANA ALVARADO')
+                         OR UPPER(TRIM(REPLACE(COALESCE(c.gestor_crm, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')))
+                            LIKE '%JUDICIAL%' THEN 'JUDICIAL'
+                       WHEN UPPER(TRIM(REPLACE(COALESCE(c.gestor_crm, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')))
+                            IN ('ESCALL', 'BKC', 'JYC', 'FINANCOBRO', 'GISELLA GAONA') THEN 'OUT'
+                       ELSE 'KP INVEST'
+                   END
+               ))
+           )
+       )
        OR (
            a.ubicacion = 'OPERATIVA'
            AND c.gestor_crm IN ('Cancelados', 'Consorcio De Abogados Del Perú', 'Recupera Asociados')
@@ -296,7 +380,9 @@ BEGIN
         WHERE a.PERIODO = p_periodo
           AND c.accion = 'ACTUALIZAR GESTOR'
           AND c.ubicacion = 'OPERATIVA'
-          AND a.NUEVO_GESTOR <=> c.gestor_anterior;
+          AND a.NUEVO_GESTOR <=> c.gestor_anterior
+          AND a.CANAL <=> c.canal_anterior
+          AND a.T_CANAL <=> c.t_canal_anterior;
 
         SET v_registrados = ROW_COUNT();
         IF v_registrados <> v_cambios THEN
@@ -305,11 +391,15 @@ BEGIN
 
         UPDATE asignaciones a
         INNER JOIN ng_cambios c ON c.ID = a.ID
-        SET a.NUEVO_GESTOR = c.gestor_nuevo
+        SET a.NUEVO_GESTOR = c.gestor_nuevo,
+            a.CANAL = c.canal_nuevo,
+            a.T_CANAL = c.t_canal_nuevo
         WHERE a.PERIODO = p_periodo
           AND c.accion = 'ACTUALIZAR GESTOR'
           AND c.ubicacion = 'OPERATIVA'
-          AND a.NUEVO_GESTOR <=> c.gestor_anterior;
+          AND a.NUEVO_GESTOR <=> c.gestor_anterior
+          AND a.CANAL <=> c.canal_anterior
+          AND a.T_CANAL <=> c.t_canal_anterior;
 
         SET v_actualizados = ROW_COUNT();
         IF v_actualizados <> v_cambios THEN
@@ -351,7 +441,7 @@ BEGIN
         END AS RESULTADO;
 
     DROP TEMPORARY TABLE IF EXISTS
-        ng_cuentas, ng_aprobadas, ng_candidatos, ng_ultimo,
+        ng_canal_map, ng_cuentas, ng_aprobadas, ng_candidatos, ng_ultimo,
         ng_gestores, ng_consolidado, ng_reporte, ng_cambios;
 
     DO RELEASE_LOCK('kp_reportes_asignaciones_carga');

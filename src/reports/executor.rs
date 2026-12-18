@@ -1,7 +1,7 @@
 use crate::error::{DatabaseError, ReportError, Result};
 use crate::reports::asignaciones_v2::{
-    classify_canal_and_t_canal, normalize_label, AsignacionesV2Generator, IncrementalMetaGroup,
-    TCanal,
+    load_canal_catalog, normalize_label, resolve_canal_and_t_canal, AsignacionesV2Generator,
+    IncrementalMetaGroup, TCanal,
 };
 use crate::reports::incremental::{
     AffectedClientGroup, IncrementalReportResolver, IncrementalReportSummary,
@@ -315,6 +315,7 @@ impl ReportExecutor {
             source: e,
         })?;
 
+        let canal_catalog = load_canal_catalog(pool, reports_db, periodo).await?;
         let mut meta_groups: Vec<IncrementalMetaGroup> = Vec::with_capacity(changed_rows.len() * 2);
 
         for r in changed_rows {
@@ -324,9 +325,10 @@ impl ReportExecutor {
             let cosecha: String = r.get("cosecha");
 
             // 1. Actualizar consistentemente CANAL y T_CANAL vigentes según `gestor_nuevo`
-            //    (preservando GESTOR_ASIGNADO intacto como fotografía de apertura).
+            //    usando el catálogo mantenible (`asignaciones_catalogo_canales` + `asignaciones_asesores_elegibles`)
+            //    y preservando GESTOR_ASIGNADO intacto como fotografía de apertura.
             if let Some(next) = g_new.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let (new_canal, new_t_canal) = classify_canal_and_t_canal(next);
+                let (new_canal, new_t_canal) = resolve_canal_and_t_canal(next, &canal_catalog);
                 sqlx::query(&format!(
                     "UPDATE `{reports_db}`.`asignaciones` \
                      SET CANAL = ?, T_CANAL = ? \
@@ -357,7 +359,7 @@ impl ReportExecutor {
 
             // 2. Construir el grupo anterior usando su PROPIO T_CANAL (crítico en reasignaciones entre canales)
             if let Some(prev) = g_prev.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let (_, prev_t_canal) = classify_canal_and_t_canal(prev);
+                let (_, prev_t_canal) = resolve_canal_and_t_canal(prev, &canal_catalog);
                 let cos_prev = if prev_t_canal == TCanal::Out {
                     Some(cosecha)
                 } else {
@@ -389,6 +391,7 @@ impl ReportExecutor {
                 "SELECT a.ID AS reporte_id, \
                         COALESCE(NULLIF(TRIM(a.NUEVO_GESTOR), ''), a.GESTOR_ASIGNADO) AS gestor_vigente, \
                         COALESCE(a.COSECHA, '') AS cosecha, \
+                        COALESCE(a.CANAL, '') AS cur_canal, \
                         COALESCE(a.T_CANAL, '') AS cur_t_canal, \
                         d.T_CANAL AS dist_t_canal, \
                         d.NUEVO_GESTOR AS dist_gestor, \
@@ -414,13 +417,17 @@ impl ReportExecutor {
                 let rid: u64 = dr.get("reporte_id");
                 let g_vig: String = dr.get("gestor_vigente");
                 let cosecha: String = dr.get("cosecha");
+                let cur_canal: String = dr.get("cur_canal");
                 let cur_tc: String = dr.get("cur_t_canal");
                 let dist_tc_s: String = dr.get("dist_t_canal");
                 let dist_g: String = dr.get("dist_gestor");
                 let dist_cos: String = dr.get("dist_cosecha");
 
-                let (expected_canal, expected_t_canal) = classify_canal_and_t_canal(&g_vig);
-                if cur_tc.trim().to_ascii_uppercase() != expected_t_canal.as_str() {
+                let (expected_canal, expected_t_canal) =
+                    resolve_canal_and_t_canal(&g_vig, &canal_catalog);
+                if cur_canal.trim().to_ascii_uppercase() != expected_canal
+                    || cur_tc.trim().to_ascii_uppercase() != expected_t_canal.as_str()
+                {
                     sqlx::query(&format!(
                         "UPDATE `{reports_db}`.`asignaciones` \
                          SET CANAL = ?, T_CANAL = ? \
@@ -450,7 +457,7 @@ impl ReportExecutor {
                 });
                 // Grupo anterior (el que todavía figura en `asignaciones_metas_distribucion`)
                 let prev_tc = TCanal::parse(&dist_tc_s)
-                    .unwrap_or_else(|| classify_canal_and_t_canal(&dist_g).1);
+                    .unwrap_or_else(|| resolve_canal_and_t_canal(&dist_g, &canal_catalog).1);
                 meta_groups.push(IncrementalMetaGroup {
                     t_canal: prev_tc,
                     nuevo_gestor: dist_g,
