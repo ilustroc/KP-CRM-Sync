@@ -416,3 +416,32 @@ ALTER TABLE `promesa_cuotas`
 
 ALTER TABLE `promesa_operaciones`
   ADD CONSTRAINT `promesa_operaciones_promesa_id_foreign` FOREIGN KEY (`promesa_id`) REFERENCES `promesas_pago` (`id`) ON DELETE CASCADE;
+
+CREATE TABLE `fondos` (
+  `id` bigint(20) UNSIGNED NOT NULL AUTO_INCREMENT,
+  `codigo` varchar(30) NOT NULL,
+  `etiqueta` varchar(50) NOT NULL,
+  `nombre_legal` varchar(150) NOT NULL,
+  `cna_sufijo` varchar(10) DEFAULT NULL,
+  `es_default` tinyint(1) NOT NULL DEFAULT 0,
+  `activo` tinyint(1) NOT NULL DEFAULT 1,
+  `created_at` timestamp NULL DEFAULT NULL,
+  `updated_at` timestamp NULL DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `fondos_codigo_unique` (`codigo`),
+  UNIQUE KEY `fondos_cna_sufijo_unique` (`cna_sufijo`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `cosechas_fondos` (
+  `id` bigint(20) UNSIGNED NOT NULL AUTO_INCREMENT,
+  `cosecha` varchar(100) NOT NULL,
+  `fondo_id` bigint(20) UNSIGNED NOT NULL,
+  `activo` tinyint(1) NOT NULL DEFAULT 1,
+  `observacion` varchar(255) DEFAULT NULL,
+  `created_at` timestamp NULL DEFAULT NULL,
+  `updated_at` timestamp NULL DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `cosechas_fondos_cosecha_unique` (`cosecha`),
+  KEY `cosechas_fondos_fondo_activo_index` (`fondo_id`,`activo`),
+  CONSTRAINT `cosechas_fondos_fondo_id_foreign` FOREIGN KEY (`fondo_id`) REFERENCES `fondos` (`id`) ON DELETE RESTRICT ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

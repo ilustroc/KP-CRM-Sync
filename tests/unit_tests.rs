@@ -201,8 +201,8 @@ fn rust16_manifest_exact_16_tables_194_columns_and_exclusions() {
     assert_eq!(manifest.raw.version, 3);
     assert_eq!(manifest.raw.source_sha256, EXPECTED_SOURCE_DUMP_SHA256);
     assert_eq!(manifest.raw.replica_sha256, EXPECTED_REPLICA_DUMP_SHA256);
-    assert_eq!(manifest.ordered_tables.len(), 16);
-    assert_eq!(manifest.raw.relationships.len(), 16);
+    assert_eq!(manifest.ordered_tables.len(), 18);
+    assert_eq!(manifest.raw.relationships.len(), 17);
 
     let total_cols: usize = manifest
         .ordered_tables
@@ -228,9 +228,24 @@ fn rust16_manifest_exact_16_tables_194_columns_and_exclusions() {
         })
         .sum();
     assert_eq!(
-        total_cols, 195,
-        "Deben autorizarse exactamente 195 columnas (incluyendo users.email)"
+        total_cols, 211,
+        "Deben autorizarse exactamente 211 columnas (18 tablas, incluyendo users.email, fondos y cosechas_fondos)"
     );
+
+    // Validar orden topológico estricto padre -> hija para fondos -> cosechas_fondos
+    assert!(
+        CrmTable::Fondos.dependency_order() < CrmTable::CosechasFondos.dependency_order(),
+        "fondos (padre) debe preceder estrictamente a cosechas_fondos (hija)"
+    );
+    let fk_fondos = manifest
+        .outgoing(CrmTable::CosechasFondos)
+        .iter()
+        .find(|r| r.name == "cosechas_fondos_fondo_id_foreign")
+        .expect("Falta relación FK cosechas_fondos_fondo_id_foreign en manifest-v3.json");
+    assert_eq!(fk_fondos.parent, "fondos");
+    assert_eq!(fk_fondos.column, "fondo_id");
+    assert_eq!(fk_fondos.on_delete, "RESTRICT");
+    assert_eq!(fk_fondos.on_update, "CASCADE");
 
     for (tbl, excluded) in &manifest.raw.excluded_columns {
         let t = CrmTable::from_name(tbl).unwrap();

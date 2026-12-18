@@ -342,6 +342,40 @@
         "created_at": {"source": "timestamp NULL DEFAULT current_timestamp()", "replica": "timestamp NULL DEFAULT NULL"},
         "updated_at": {"source": "timestamp NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()", "replica": "timestamp NULL DEFAULT NULL"}
       }
+    },
+    "fondos": {
+      "key": {
+        "column": "id",
+        "kind": "uint",
+        "bits": 64
+      },
+      "columns": {
+        "id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "codigo": {"source": "varchar(30) NOT NULL", "replica": "varchar(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "etiqueta": {"source": "varchar(50) NOT NULL", "replica": "varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "nombre_legal": {"source": "varchar(150) NOT NULL", "replica": "varchar(150) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "cna_sufijo": {"source": "varchar(10) DEFAULT NULL", "replica": "varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "es_default": {"source": "tinyint(1) NOT NULL DEFAULT 0", "replica": "tinyint(1) NOT NULL"},
+        "activo": {"source": "tinyint(1) NOT NULL DEFAULT 1", "replica": "tinyint(1) NOT NULL"},
+        "created_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"},
+        "updated_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"}
+      }
+    },
+    "cosechas_fondos": {
+      "key": {
+        "column": "id",
+        "kind": "uint",
+        "bits": 64
+      },
+      "columns": {
+        "id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "cosecha": {"source": "varchar(100) NOT NULL", "replica": "varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL"},
+        "fondo_id": {"source": "bigint(20) UNSIGNED NOT NULL", "replica": "bigint unsigned NOT NULL"},
+        "activo": {"source": "tinyint(1) NOT NULL DEFAULT 1", "replica": "tinyint(1) NOT NULL"},
+        "observacion": {"source": "varchar(255) DEFAULT NULL", "replica": "varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL"},
+        "created_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"},
+        "updated_at": {"source": "timestamp NULL DEFAULT NULL", "replica": "timestamp NULL DEFAULT NULL"}
+      }
     }
   },
   "relationships": [
@@ -488,6 +522,15 @@
       "parent_column": "id",
       "on_delete": "CASCADE",
       "on_update": "RESTRICT"
+    },
+    {
+      "name": "cosechas_fondos_fondo_id_foreign",
+      "child": "cosechas_fondos",
+      "column": "fondo_id",
+      "parent": "fondos",
+      "parent_column": "id",
+      "on_delete": "RESTRICT",
+      "on_update": "CASCADE"
     }
   ],
   "excluded_columns": {
