@@ -2405,3 +2405,224 @@ async fn test_canal_tcanal_sync_in_sps_simulation_and_catalog() {
     assert_eq!(row_701_final.get::<String, _>("CANAL"), "INTERNO");
     assert_eq!(row_701_final.get::<String, _>("T_CANAL"), "KP INVEST");
 }
+
+/// Valida el catálogo oficial DEPARTAMENTO -> ZONA (25 departamentos), alias/typos,
+/// prioridad `kp_gold.search_direcciones` (incluyendo regla CALLAO por provincia) ->
+/// `clientes_cuentas.dpto` -> `asignaciones.DEPARTAMENTO`, limpieza de basura,
+/// caso testigo `00880847` (`SAN MARTIN` / `ESTE`), simulación `p_aplicar = 0`,
+/// aplicación `p_aplicar = 1`, preservación de vistas PowerQuery y bloqueo histórico.
+#[tokio::test]
+async fn test_departamento_zona_catalog_simulation_apply_and_historical_guard() {
+    let (cfg, pools) = reset_reports_lab().await;
+    let active_period = cfg.periodo_activo;
+    let hist_period = previous_period(active_period);
+
+    sqlx::query("DELETE FROM `kp_gold`.`search_direcciones`")
+        .execute(&pools.target)
+        .await
+        .unwrap();
+
+    // 1. Verificar 25 departamentos oficiales en catálogo y reglas AYACUCHO/CALLAO -> CENTRO
+    let catalog_count: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) FROM `{}`.asignaciones_departamentos_zonas WHERE ACTIVO = 1",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(catalog_count, 25);
+
+    // 2. Sembrar `kp_gold.search_direcciones` (Prioridad 1):
+    //    - 00880847 (testigo): registro más reciente 2026 con SAN MARTIN (y uno antiguo 2024 con LIMA)
+    //    - 00000002 (Callao): departamento NULL pero provincia = 'CALLAO'
+    //    - 00000006 (extranjero): MIAMI
+    sqlx::query(
+        "INSERT INTO `kp_gold`.`search_direcciones` \
+         (address_id, documento, departamento, provincia, distrito, procedencia_anio, updated_at) VALUES \
+         (1, '00880847', 'LIMA', 'LIMA', 'MIRAFLORES', 2024, '2024-01-01 00:00:00'), \
+         (2, '00880847', 'SAN MARTIN', 'SAN MARTIN', 'TARAPOTO', 2026, '2026-10-01 00:00:00'), \
+         (3, '00000002', NULL, 'CALLAO', 'BELLAVISTA', 2026, '2026-11-01 00:00:00'), \
+         (4, '00000006', 'MIAMI', 'MIAMI', 'MIAMI', 2026, '2026-11-01 00:00:00')",
+    )
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    // 3. Sembrar `clientes_cuentas.dpto` en réplica (Prioridad 2):
+    //    - 00880847: San Martin
+    //    - 00000003: 'CUZCO' (alias -> CUSCO / SUR)
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.clientes_cuentas (id, numdoc, operacion, entidad, cosecha, dpto) VALUES \
+         (1, '00880847', 'OP-DZ-1', 'BCP', '2026-12', 'San Martin'), \
+         (2, '00000003', 'OP-DZ-3', 'BCP', '2026-12', 'CUZCO')",
+        cfg.target_schema
+    ))
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    // 4. Sembrar filas en `asignaciones` para periodo activo + 1 fila histórica (que NO debe tocarse)
+    sqlx::query(&format!(
+        "INSERT INTO `{}`.asignaciones \
+         (ID, PERIODO, DOCUMENTO, ENTIDAD, COSECHA, GESTOR_ASIGNADO, NUEVO_GESTOR, DEPARTAMENTO, ZONA, FLG_CUENTAS, DEUDA_CAPITAL, ACUM_PAGO) VALUES \
+         (801, ?, '00880847', 'BCP', '2026-12', 'Asesor 1', 'Asesor 1', NULL, NULL, 1, 1000.00, 100.00), \
+         (802, ?, '00000002', 'BCP', '2026-12', 'Asesor 1', 'Asesor 1', 'NULL', NULL, 1, 2000.00, 200.00), \
+         (803, ?, '00000003', 'BCP', '2026-12', 'Asesor 1', 'Asesor 1', '', NULL, 1, 3000.00, 300.00), \
+         (804, ?, '00000004', 'BCP', '2026-12', 'Asesor 1', 'Asesor 1', 'AANCASH', NULL, 1, 4000.00, 400.00), \
+         (805, ?, '00000005', 'BCP', '2026-12', 'Asesor 1', 'Asesor 1', 'AYACUCHO', 'SUR', 1, 5000.00, 500.00), \
+         (806, ?, '00000006', 'BCP', '2026-12', 'Asesor 1', 'Asesor 1', 'LAMENTABLEMENTE', 'NORTE', 1, 6000.00, 600.00), \
+         (807, ?, '00000007', 'BCP', '2026-12', 'Asesor 1', 'Asesor 1', 'LIMA-CALLAO', 'SUR', 1, 7000.00, 700.00), \
+         (899, ?, '00880847', 'BCP', '2026-11', 'Asesor 1', 'Asesor 1', NULL, NULL, 1, 900.00, 90.00)",
+        cfg.reports_db
+    ))
+    .bind(active_period)
+    .bind(active_period)
+    .bind(active_period)
+    .bind(active_period)
+    .bind(active_period)
+    .bind(active_period)
+    .bind(active_period)
+    .bind(hist_period)
+    .execute(&pools.target)
+    .await
+    .unwrap();
+
+    let decode_str = |row: &sqlx::mysql::MySqlRow, idx: usize| -> String {
+        row.try_get::<String, _>(idx).unwrap_or_else(|_| {
+            row.try_get::<Vec<u8>, _>(idx)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default()
+        })
+    };
+    let decode_i64 = |row: &sqlx::mysql::MySqlRow, idx: usize| -> i64 {
+        row.try_get::<i64, _>(idx)
+            .or_else(|_| row.try_get::<i32, _>(idx).map(i64::from))
+            .or_else(|_| row.try_get::<u64, _>(idx).map(|v| v as i64))
+            .unwrap_or(-1)
+    };
+
+    // 5. Simulación obligatoria (p_aplicar = 0): debe reportar contadores exactos sin modificar nada
+    let sim = sqlx::query(&format!(
+        "CALL `{}`.sp_refresh_departamento_zona(?, 0)",
+        cfg.reports_db
+    ))
+    .bind(active_period)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(decode_str(&sim, 1), "SIMULACION");
+    assert_eq!(decode_i64(&sim, 2), 7); // TOTAL_FILAS_PERIODO
+    assert_eq!(decode_i64(&sim, 3), 7); // CAMBIOS_DETECTADOS
+    assert_eq!(decode_i64(&sim, 4), 3); // NULL_COMPLETADOS (801, 802, 803)
+    assert_eq!(decode_i64(&sim, 5), 3); // SUCIOS_CORREGIDOS (804 AANCASH, 806 LAMENTABLEMENTE, 807 LIMA-CALLAO)
+    assert_eq!(decode_i64(&sim, 6), 1); // PASAN_A_CALLAO (802)
+    assert_eq!(decode_i64(&sim, 7), 4); // ZONAS_VACIAS_CORREGIDAS (801, 802, 803, 804)
+    assert_eq!(decode_i64(&sim, 8), 3); // ZONAS_INCONSISTENTES_CORREGIDAS (805 AYACUCHO SUR->CENTRO, 806 NORTE->NULL, 807 SUR->CENTRO)
+    assert_eq!(decode_i64(&sim, 9), 0); // ACTUALIZADOS = 0 en simulación
+
+    // Confirmar que la simulación NO alteró el caso testigo 00880847
+    let testigo_sim: Option<String> = sqlx::query(&format!(
+        "SELECT DEPARTAMENTO FROM `{}`.asignaciones WHERE ID = 801",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap()
+    .get(0);
+    assert_eq!(testigo_sim, None);
+
+    // 6. Aplicar (p_aplicar = 1)
+    let applied = sqlx::query(&format!(
+        "CALL `{}`.sp_refresh_departamento_zona(?, 1)",
+        cfg.reports_db
+    ))
+    .bind(active_period)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(decode_str(&applied, 1), "APLICACION");
+    assert_eq!(decode_i64(&applied, 9), 7); // ACTUALIZADOS = 7
+
+    // 7. Verificar resultados exactos por fila (incluyendo caso testigo 00880847)
+    let rows = sqlx::query(&format!(
+        "SELECT ID, DOCUMENTO, DEPARTAMENTO, ZONA FROM `{}`.asignaciones WHERE ID BETWEEN 801 AND 807 ORDER BY ID ASC",
+        cfg.reports_db
+    ))
+    .fetch_all(&pools.target)
+    .await
+    .unwrap();
+    let expected_rows: [(u64, Option<&str>, Option<&str>); 7] = [
+        (801, Some("SAN MARTIN"), Some("ESTE")), // 00880847 caso testigo
+        (802, Some("CALLAO"), Some("CENTRO")),   // provincia=CALLAO en search_direcciones
+        (803, Some("CUSCO"), Some("SUR")),       // CUZCO desde clientes_cuentas.dpto
+        (804, Some("ANCASH"), Some("NORTE")),    // AANCASH normalizado por alias
+        (805, Some("AYACUCHO"), Some("CENTRO")), // AYACUCHO corregido SUR -> CENTRO
+        (806, None, None),                       // LAMENTABLEMENTE / MIAMI -> NULL / NULL
+        (807, Some("LIMA"), Some("CENTRO")),     // LIMA-CALLAO -> LIMA / CENTRO
+    ];
+    for (idx, (eid, edpto, ezona)) in expected_rows.iter().enumerate() {
+        assert_eq!(rows[idx].get::<u64, _>("ID"), *eid);
+        assert_eq!(
+            rows[idx]
+                .get::<Option<String>, _>("DEPARTAMENTO")
+                .as_deref(),
+            *edpto
+        );
+        assert_eq!(
+            rows[idx].get::<Option<String>, _>("ZONA").as_deref(),
+            *ezona
+        );
+    }
+
+    // 8. Verificar vista PowerQuery (`vw_asignaciones_powerquery`) para el testigo 00880847
+    let pq_row = sqlx::query(&format!(
+        "SELECT `DPTO.`, `ZONA` FROM `{}`.vw_asignaciones_powerquery WHERE PERIODO = ? AND NRO_DOC_TIT = '00880847'",
+        cfg.reports_db
+    ))
+    .bind(active_period)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(
+        pq_row.get::<Option<String>, _>(0).as_deref(),
+        Some("SAN MARTIN")
+    );
+    assert_eq!(pq_row.get::<Option<String>, _>(1).as_deref(), Some("ESTE"));
+
+    // 9. Verificar idempotencia (re-simulación retorna 0 cambios)
+    let sim_2 = sqlx::query(&format!(
+        "CALL `{}`.sp_refresh_departamento_zona(?, 0)",
+        cfg.reports_db
+    ))
+    .bind(active_period)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(decode_i64(&sim_2, 3), 0);
+
+    // 10. Verificar bloqueo estricto de periodo histórico y que la fila 899 quedó intacta
+    let hist_err = sqlx::query(&format!(
+        "CALL `{}`.sp_refresh_departamento_zona(?, 1)",
+        cfg.reports_db
+    ))
+    .bind(hist_period)
+    .fetch_one(&pools.target)
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        hist_err.contains("Periodo historico bloqueado"),
+        "{hist_err}"
+    );
+
+    let hist_row = sqlx::query(&format!(
+        "SELECT DEPARTAMENTO, ZONA FROM `{}`.asignaciones WHERE ID = 899",
+        cfg.reports_db
+    ))
+    .fetch_one(&pools.target)
+    .await
+    .unwrap();
+    assert_eq!(hist_row.get::<Option<String>, _>("DEPARTAMENTO"), None);
+    assert_eq!(hist_row.get::<Option<String>, _>("ZONA"), None);
+}

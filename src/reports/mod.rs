@@ -6,15 +6,17 @@ pub mod queue;
 
 #[allow(unused_imports)]
 pub use asignaciones_v2::{
-    build_payment_columns_layout, build_powerquery_commercial_headers, classify_canal_and_t_canal,
-    classify_effective_situacion, distribute_group_meta, format_estado_pago, format_month_abbr,
-    is_excluded_operational_gestor, is_zero_meta_gestor, load_canal_catalog, mejor_gestion_header,
-    normalize_label, normalize_tipificacion, parse_physical_payment_column, previous_n_periods,
-    resolve_canal_and_t_canal, resolve_situacion_and_mc, tipificacion_priority_rank,
-    validate_meta_rules, AlcanceMeta, AsignacionesV2Generator, AsignacionesV2Summary, CategoriaMc,
-    HistoricalPqBackfillSummary, IncrementalMetaGroup, MetaRuleSpec, MetaValidationDiagnostic,
-    PaymentColumnKind, PaymentColumnSpec, PaymentLinkageStats, TCanal,
-    ASIGNACIONES_COOPERATIVE_LOCK, PAYMENT_HISTORY_START_YEAR,
+    build_payment_columns_layout, build_powerquery_commercial_headers,
+    canonical_peru_departamento_and_zona, classify_canal_and_t_canal, classify_effective_situacion,
+    distribute_group_meta, format_estado_pago, format_month_abbr, is_excluded_operational_gestor,
+    is_zero_meta_gestor, load_canal_catalog, mejor_gestion_header, normalize_label,
+    normalize_tipificacion, parse_physical_payment_column, previous_n_periods,
+    resolve_canal_and_t_canal, resolve_departamento_and_zona_with_priority,
+    resolve_situacion_and_mc, tipificacion_priority_rank, validate_meta_rules, AlcanceMeta,
+    AsignacionesV2Generator, AsignacionesV2Summary, CategoriaMc, HistoricalPqBackfillSummary,
+    IncrementalMetaGroup, MetaRuleSpec, MetaValidationDiagnostic, PaymentColumnKind,
+    PaymentColumnSpec, PaymentLinkageStats, TCanal, ASIGNACIONES_COOPERATIVE_LOCK,
+    PAYMENT_HISTORY_START_YEAR,
 };
 #[allow(unused_imports)]
 pub use executor::ReportExecutor;

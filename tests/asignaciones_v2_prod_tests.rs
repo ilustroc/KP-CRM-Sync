@@ -1414,7 +1414,8 @@ async fn prod_v2_05_cross_channel_reassignments_incremental_payments_and_histori
     .fetch_one(&pools.target)
     .await
     .unwrap();
-    assert_eq!(pq_jan.get::<String, _>("ZONA"), "LIMA NORTE");
+    // ZONA se deriva siempre del catálogo oficial (LIMA -> CENTRO) y no hereda valores no oficiales del mes previo
+    assert_eq!(pq_jan.get::<String, _>("ZONA"), "CENTRO");
     assert_eq!(pq_jan.get::<String, _>("CEL1"), "987654321");
     assert_eq!(
         pq_jan.get::<String, _>("MEJOR_GESTION_MES_ANT"),

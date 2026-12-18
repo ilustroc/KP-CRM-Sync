@@ -1453,3 +1453,127 @@ fn test_canal_and_t_canal_catalog_resolution_and_external_gestores() {
         ("EXTERNO", TCanal::Out)
     );
 }
+
+#[test]
+fn test_peru_25_departamentos_zonas_aliases_and_priority() {
+    use kp_crm_sync::reports::{
+        canonical_peru_departamento_and_zona, resolve_departamento_and_zona_with_priority,
+    };
+
+    // 1. Verificar los 25 departamentos oficiales y sus zonas exactas
+    let expected: [(&str, &str); 25] = [
+        ("ANCASH", "NORTE"),
+        ("CAJAMARCA", "NORTE"),
+        ("LA LIBERTAD", "NORTE"),
+        ("LAMBAYEQUE", "NORTE"),
+        ("PIURA", "NORTE"),
+        ("TUMBES", "NORTE"),
+        ("AYACUCHO", "CENTRO"),
+        ("CALLAO", "CENTRO"),
+        ("HUANCAVELICA", "CENTRO"),
+        ("HUANUCO", "CENTRO"),
+        ("JUNIN", "CENTRO"),
+        ("LIMA", "CENTRO"),
+        ("PASCO", "CENTRO"),
+        ("APURIMAC", "SUR"),
+        ("AREQUIPA", "SUR"),
+        ("CUSCO", "SUR"),
+        ("ICA", "SUR"),
+        ("MOQUEGUA", "SUR"),
+        ("PUNO", "SUR"),
+        ("TACNA", "SUR"),
+        ("AMAZONAS", "ESTE"),
+        ("LORETO", "ESTE"),
+        ("MADRE DE DIOS", "ESTE"),
+        ("SAN MARTIN", "ESTE"),
+        ("UCAYALI", "ESTE"),
+    ];
+    for (dpto, zona) in expected {
+        assert_eq!(
+            canonical_peru_departamento_and_zona(dpto),
+            Some((dpto, zona)),
+            "Departamento oficial {dpto} debe mapear a zona {zona}"
+        );
+    }
+
+    // 2. Alias, tildes y typos verificados en 202612
+    assert_eq!(
+        canonical_peru_departamento_and_zona("Áncash"),
+        Some(("ANCASH", "NORTE"))
+    );
+    assert_eq!(
+        canonical_peru_departamento_and_zona("AANCASH"),
+        Some(("ANCASH", "NORTE"))
+    );
+    assert_eq!(
+        canonical_peru_departamento_and_zona("San Martín"),
+        Some(("SAN MARTIN", "ESTE"))
+    );
+    assert_eq!(
+        canonical_peru_departamento_and_zona("CUZCO"),
+        Some(("CUSCO", "SUR"))
+    );
+    assert_eq!(
+        canonical_peru_departamento_and_zona("Provincia Constitucional del Callao"),
+        Some(("CALLAO", "CENTRO"))
+    );
+    assert_eq!(
+        canonical_peru_departamento_and_zona("LIMA-CALLAO"),
+        Some(("LIMA", "CENTRO"))
+    );
+
+    // 3. Basura y extranjeros -> None
+    for garbage in [
+        "",
+        "NULL",
+        "null",
+        "LAMENTABLEMENTE",
+        "NO TENGO",
+        "AV. AREQUIPA 1234",
+        "123456",
+        "MIAMI",
+    ] {
+        assert_eq!(
+            canonical_peru_departamento_and_zona(garbage),
+            None,
+            "Valor '{garbage}' no debe mapear a ningún departamento oficial"
+        );
+    }
+
+    // 4. Prioridad 1 (search_direcciones con regla Callao) > Prioridad 2 (CRM dpto) > Prioridad 3 (actual)
+    assert_eq!(
+        resolve_departamento_and_zona_with_priority(
+            Some("SAN MARTIN"),
+            None,
+            Some("San Martin"),
+            None
+        ),
+        Some(("SAN MARTIN", "ESTE"))
+    );
+    assert_eq!(
+        resolve_departamento_and_zona_with_priority(None, Some("CALLAO"), Some("LIMA"), None),
+        Some(("CALLAO", "CENTRO"))
+    );
+    assert_eq!(
+        resolve_departamento_and_zona_with_priority(
+            Some("NO TENGO"),
+            None,
+            Some("Arequipa"),
+            Some("LIMA")
+        ),
+        Some(("AREQUIPA", "SUR"))
+    );
+    assert_eq!(
+        resolve_departamento_and_zona_with_priority(None, None, Some("NULL"), Some("AANCASH")),
+        Some(("ANCASH", "NORTE"))
+    );
+    assert_eq!(
+        resolve_departamento_and_zona_with_priority(
+            Some("MIAMI"),
+            None,
+            Some("NO TENGO"),
+            Some("LAMENTABLEMENTE")
+        ),
+        None
+    );
+}
