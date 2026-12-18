@@ -473,6 +473,109 @@ pub async fn load_canal_catalog(
     Ok(map)
 }
 
+/// Normaliza un departamento peruano (mayúsculas sin tildes, alias y typos frecuentes)
+/// y retorna `(DEPARTAMENTO_OFICIAL, ZONA_OFICIAL)` según el catálogo oficial de los 25
+/// departamentos del Perú (`AYACUCHO -> CENTRO`, `CALLAO -> CENTRO`).
+/// Retorna `None` para basura no recuperable (`'NULL'`, `'NO TENGO'`, direcciones, números)
+/// o valores extranjeros fuera del catálogo de Perú.
+pub fn canonical_peru_departamento_and_zona(raw: &str) -> Option<(&'static str, &'static str)> {
+    let norm = normalize_label(raw);
+    if norm.is_empty() || matches!(norm.as_str(), "NULL" | "N/A" | "NA" | "NONE" | "SIN DATO") {
+        return None;
+    }
+    let canonical = match norm.as_str() {
+        // NORTE (6)
+        "ANCASH" | "AANCASH" | "ANCAHS" | "ANCAS" => "ANCASH",
+        "CAJAMARCA" | "CAJAMARC" => "CAJAMARCA",
+        "LA LIBERTAD" | "LA LIBERTDA" | "LALIBERTAD" => "LA LIBERTAD",
+        "LAMBAYEQUE" | "LAMBAYEQU" | "LAMBAQUE" => "LAMBAYEQUE",
+        "PIURA" => "PIURA",
+        "TUMBES" => "TUMBES",
+        // CENTRO (7)
+        "AYACUCHO" | "AYACUCH" | "AYACUHO" => "AYACUCHO",
+        "CALLAO"
+        | "PROVINCIA CONSTITUCIONAL DEL CALLAO"
+        | "PROV. CONST. DEL CALLAO"
+        | "PROV CONST DEL CALLAO"
+        | "PROV. CONSTITUCIONAL DEL CALLAO"
+        | "EL CALLAO" => "CALLAO",
+        "HUANCAVELICA" | "HUANCAVELIC" | "HUANVELICA" => "HUANCAVELICA",
+        "HUANUCO" => "HUANUCO",
+        "JUNIN" => "JUNIN",
+        "LIMA" | "LIMA-CALLAO" | "LIMA - CALLAO" | "LIMA / CALLAO" | "LIMA METROPOLITANA"
+        | "LIMA PROVINCIA" | "LIMA PROVINCIAS" | "REGION LIMA" => "LIMA",
+        "PASCO" => "PASCO",
+        // SUR (7)
+        "APURIMAC" | "APURIMA" => "APURIMAC",
+        "AREQUIPA" | "AREQUIP" | "AREQUIAP" => "AREQUIPA",
+        "CUSCO" | "CUZCO" => "CUSCO",
+        "ICA" => "ICA",
+        "MOQUEGUA" | "MOQUEGU" => "MOQUEGUA",
+        "PUNO" => "PUNO",
+        "TACNA" => "TACNA",
+        // ESTE (5)
+        "AMAZONAS" | "AMAZONA" => "AMAZONAS",
+        "LORETO" => "LORETO",
+        "MADRE DE DIOS" | "MADRE DE DIO" | "MADREDEDIOS" => "MADRE DE DIOS",
+        "SAN MARTIN" | "SAN MARTI" | "SANMARTIN" | "SAN MARTN" => "SAN MARTIN",
+        "UCAYALI" | "UCAYAL" => "UCAYALI",
+        _ => return None,
+    };
+
+    let zona = match canonical {
+        "ANCASH" | "CAJAMARCA" | "LA LIBERTAD" | "LAMBAYEQUE" | "PIURA" | "TUMBES" => "NORTE",
+        "AYACUCHO" | "CALLAO" | "HUANCAVELICA" | "HUANUCO" | "JUNIN" | "LIMA" | "PASCO" => "CENTRO",
+        "APURIMAC" | "AREQUIPA" | "CUSCO" | "ICA" | "MOQUEGUA" | "PUNO" | "TACNA" => "SUR",
+        "AMAZONAS" | "LORETO" | "MADRE DE DIOS" | "SAN MARTIN" | "UCAYALI" => "ESTE",
+        _ => return None,
+    };
+
+    Some((canonical, zona))
+}
+
+/// Resuelve `(DEPARTAMENTO, ZONA)` aplicando estrictamente la prioridad de fuentes:
+/// - Prioridad 1: `kp_gold.search_direcciones` (incluyendo regla `provincia == 'CALLAO'` cuando `departamento` está vacío/NULL).
+/// - Prioridad 2: `kp_crm_replica.clientes_cuentas.dpto`.
+/// - Prioridad 3: valor actual en `kp_reportes.asignaciones.DEPARTAMENTO`.
+/// - Si ninguna fuente mapea a uno de los 25 departamentos oficiales de Perú, retorna `None` (`DEPARTAMENTO = NULL, ZONA = NULL`).
+pub fn resolve_departamento_and_zona_with_priority(
+    search_dir_dpto: Option<&str>,
+    search_dir_prov: Option<&str>,
+    crm_dpto: Option<&str>,
+    current_dpto: Option<&str>,
+) -> Option<(&'static str, &'static str)> {
+    // Prioridad 1: search_direcciones (con regla obligatoria de CALLAO por provincia)
+    let p1_raw = search_dir_dpto
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            search_dir_prov
+                .filter(|p| normalize_label(p) == "CALLAO")
+                .map(|_| "CALLAO")
+        });
+    if let Some(v) = p1_raw {
+        if let Some(res) = canonical_peru_departamento_and_zona(v) {
+            return Some(res);
+        }
+    }
+
+    // Prioridad 2: clientes_cuentas.dpto
+    if let Some(v) = crm_dpto {
+        if let Some(res) = canonical_peru_departamento_and_zona(v) {
+            return Some(res);
+        }
+    }
+
+    // Prioridad 3: valor actual en asignaciones.DEPARTAMENTO
+    if let Some(v) = current_dpto {
+        if let Some(res) = canonical_peru_departamento_and_zona(v) {
+            return Some(res);
+        }
+    }
+
+    None
+}
+
 /// Evalúa la clasificación comercial efectiva de `SITUACION` y `MC` siguiendo el orden de prioridad
 /// aprobado para la fotografía de apertura de `periodo`:
 /// 1. Comportamiento de pagos históricos (`< periodo`):
@@ -1703,6 +1806,8 @@ impl AsignacionesV2Generator {
         if existing_count == 0 {
             Self::enrich_opening_commercial_fields_tx(&mut tx, reports_db, periodo).await?;
         }
+        Self::normalize_departamento_and_zona_tx(&mut tx, replica_schema, reports_db, periodo)
+            .await?;
         Self::sync_monthly_gestiones_tx(&mut tx, reports_db, periodo, false).await?;
 
         // 7b. Preservar `asignaciones_cuentas_apertura` existente para periodos ya publicados;
@@ -2613,8 +2718,9 @@ impl AsignacionesV2Generator {
     }
 
     /// Al abrir un nuevo periodo mensual, hereda los atributos comerciales/demográficos y teléfonos
-    /// (`ZONA`, `EDAD`, `SEXO`, `ESTADO_CIVIL`, `CEL1..CEL3`, `ORIGEN`, `MEJOR_REACCION`, `ULTIMA_GESTION`)
-    /// del periodo inmediato anterior si existen, completando así los campos no financieros.
+    /// (`EDAD`, `SEXO`, `ESTADO_CIVIL`, `CEL1..CEL3`, `ORIGEN`, `MEJOR_REACCION`, `ULTIMA_GESTION`)
+    /// del periodo inmediato anterior si existen. `ZONA` NO se hereda del mes previo: siempre se
+    /// deriva mediante `LEFT JOIN` contra el catálogo oficial `asignaciones_departamentos_zonas`.
     async fn enrich_opening_commercial_fields_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
         reports_db: &str,
@@ -2628,8 +2734,7 @@ impl AsignacionesV2Generator {
                 AND prev.DOCUMENTO = cur.DOCUMENTO \
                 AND COALESCE(prev.ENTIDAD, '') = COALESCE(cur.ENTIDAD, '') \
                 AND COALESCE(prev.COSECHA, '') = COALESCE(cur.COSECHA, '') \
-             SET cur.ZONA = COALESCE(cur.ZONA, prev.ZONA), \
-                 cur.TIPO_MONTO = COALESCE(cur.TIPO_MONTO, prev.TIPO_MONTO), \
+             SET cur.TIPO_MONTO = COALESCE(cur.TIPO_MONTO, prev.TIPO_MONTO), \
                  cur.R_KAPITAL = COALESCE(cur.R_KAPITAL, prev.R_KAPITAL), \
                  cur.EDAD = COALESCE(cur.EDAD, prev.EDAD), \
                  cur.SEXO = COALESCE(cur.SEXO, prev.SEXO), \
@@ -2650,6 +2755,178 @@ impl AsignacionesV2Generator {
             target: format!("{reports_db}.asignaciones enrich commercial fields"),
             source: e,
         })?;
+        Ok(())
+    }
+
+    /// Normaliza `DEPARTAMENTO` y deriva `ZONA` para el periodo activo dentro de la transacción:
+    /// - Prioridad 1: `kp_gold.search_direcciones` (incluyendo regla `provincia = 'CALLAO'`).
+    /// - Prioridad 2: `{replica_schema}.clientes_cuentas.dpto`.
+    /// - Prioridad 3: `asignaciones.DEPARTAMENTO` actual si mapea a los 25 oficiales.
+    /// - Deriva `ZONA` siempre por `LEFT JOIN` contra `asignaciones_departamentos_zonas`.
+    async fn normalize_departamento_and_zona_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+        replica_schema: &str,
+        reports_db: &str,
+        periodo: u32,
+    ) -> Result<()> {
+        let has_catalog: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = ? \
+               AND TABLE_NAME IN ('asignaciones_departamentos_zonas', 'asignaciones_departamentos_alias')",
+        )
+        .bind(reports_db)
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap_or(0);
+
+        if has_catalog < 2 {
+            return Ok(());
+        }
+
+        let has_gold_dir: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = 'kp_gold' AND TABLE_NAME = 'search_direcciones'",
+        )
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap_or(0);
+
+        for tmp in ["tmp_dz_docs", "tmp_dz_p1", "tmp_dz_p2"] {
+            sqlx::query(&format!("DROP TEMPORARY TABLE IF EXISTS `{tmp}`"))
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| DatabaseError::QueryFailed {
+                    target: format!("drop {tmp}"),
+                    source: e,
+                })?;
+        }
+
+        sqlx::query(&format!(
+            "CREATE TEMPORARY TABLE `tmp_dz_docs` ENGINE=InnoDB AS \
+             SELECT DISTINCT DOCUMENTO FROM `{reports_db}`.`asignaciones` \
+             WHERE PERIODO = ? AND DOCUMENTO IS NOT NULL AND TRIM(DOCUMENTO) <> ''"
+        ))
+        .bind(periodo)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.tmp_dz_docs"),
+            source: e,
+        })?;
+        sqlx::query("ALTER TABLE `tmp_dz_docs` ADD PRIMARY KEY (DOCUMENTO)")
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: "tmp_dz_docs pk".into(),
+                source: e,
+            })?;
+
+        sqlx::query(
+            "CREATE TEMPORARY TABLE `tmp_dz_p1` ( \
+                 DOCUMENTO VARCHAR(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL, \
+                 dpto_canon VARCHAR(80) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL, \
+                 PRIMARY KEY (DOCUMENTO) \
+             ) ENGINE=InnoDB",
+        )
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: "tmp_dz_p1 create".into(),
+            source: e,
+        })?;
+
+        if has_gold_dir > 0 {
+            sqlx::query(&format!(
+                "INSERT INTO `tmp_dz_p1` (DOCUMENTO, dpto_canon) \
+                 WITH ranked AS ( \
+                     SELECT \
+                         (sd.documento COLLATE utf8mb4_unicode_ci) AS doc, \
+                         COALESCE( \
+                             NULLIF(UPPER(REGEXP_REPLACE(TRIM(REPLACE(COALESCE(sd.departamento, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')), '[[:space:]]+', ' ')), ''), \
+                             CASE WHEN UPPER(REGEXP_REPLACE(TRIM(REPLACE(COALESCE(sd.provincia, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')), '[[:space:]]+', ' ')) = 'CALLAO' THEN 'CALLAO' ELSE NULL END \
+                         ) AS raw_dpto, \
+                         ROW_NUMBER() OVER ( \
+                             PARTITION BY (sd.documento COLLATE utf8mb4_unicode_ci) \
+                             ORDER BY (sd.procedencia_anio IS NULL), sd.procedencia_anio DESC, (sd.updated_at IS NULL), sd.updated_at DESC, sd.address_id DESC \
+                         ) AS rn \
+                     FROM `kp_gold`.`search_direcciones` sd \
+                     INNER JOIN `tmp_dz_docs` dp ON dp.DOCUMENTO = (sd.documento COLLATE utf8mb4_unicode_ci) \
+                 ) \
+                 SELECT r.doc, al.DEPARTAMENTO \
+                 FROM ranked r \
+                 INNER JOIN `{reports_db}`.`asignaciones_departamentos_alias` al \
+                     ON al.ACTIVO = 1 AND al.ALIAS_NORM = r.raw_dpto \
+                 INNER JOIN `{reports_db}`.`asignaciones_departamentos_zonas` dz \
+                     ON dz.ACTIVO = 1 AND dz.DEPARTAMENTO = al.DEPARTAMENTO \
+                 WHERE r.rn = 1 AND r.raw_dpto IS NOT NULL AND r.raw_dpto <> 'NULL'"
+            ))
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: format!("{reports_db}.tmp_dz_p1 insert"),
+                source: e,
+            })?;
+        }
+
+        sqlx::query(&format!(
+            "CREATE TEMPORARY TABLE `tmp_dz_p2` ENGINE=InnoDB AS \
+             SELECT cc.numdoc AS DOCUMENTO, MIN(al.DEPARTAMENTO) AS dpto_canon \
+             FROM `{replica_schema}`.`clientes_cuentas` cc \
+             INNER JOIN `tmp_dz_docs` dp ON dp.DOCUMENTO = cc.numdoc \
+             INNER JOIN `{reports_db}`.`asignaciones_departamentos_alias` al \
+                 ON al.ACTIVO = 1 \
+                AND al.ALIAS_NORM = UPPER(REGEXP_REPLACE(TRIM(REPLACE(COALESCE(cc.dpto, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')), '[[:space:]]+', ' ')) \
+             INNER JOIN `{reports_db}`.`asignaciones_departamentos_zonas` dz \
+                 ON dz.ACTIVO = 1 AND dz.DEPARTAMENTO = al.DEPARTAMENTO \
+             WHERE cc.dpto IS NOT NULL AND UPPER(TRIM(cc.dpto)) NOT IN ('', 'NULL') \
+             GROUP BY cc.numdoc"
+        ))
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.tmp_dz_p2 create"),
+            source: e,
+        })?;
+        sqlx::query("ALTER TABLE `tmp_dz_p2` ADD PRIMARY KEY (DOCUMENTO)")
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| DatabaseError::QueryFailed {
+                target: "tmp_dz_p2 pk".into(),
+                source: e,
+            })?;
+
+        sqlx::query(&format!(
+            "UPDATE `{reports_db}`.`asignaciones` a \
+             LEFT JOIN `tmp_dz_p1` p1 ON p1.DOCUMENTO = a.DOCUMENTO \
+             LEFT JOIN `tmp_dz_p2` p2 ON p2.DOCUMENTO = a.DOCUMENTO \
+             LEFT JOIN `{reports_db}`.`asignaciones_departamentos_alias` al3 \
+                 ON al3.ACTIVO = 1 \
+                AND al3.ALIAS_NORM = UPPER(REGEXP_REPLACE(TRIM(REPLACE(COALESCE(a.DEPARTAMENTO, ''), CONVERT(0xC2A0 USING utf8mb4), ' ')), '[[:space:]]+', ' ')) \
+             LEFT JOIN `{reports_db}`.`asignaciones_departamentos_zonas` dz \
+                 ON dz.ACTIVO = 1 \
+                AND dz.DEPARTAMENTO = COALESCE(p1.dpto_canon, p2.dpto_canon, al3.DEPARTAMENTO) \
+             SET a.DEPARTAMENTO = COALESCE(p1.dpto_canon, p2.dpto_canon, al3.DEPARTAMENTO), \
+                 a.ZONA = dz.ZONA \
+             WHERE a.PERIODO = ? \
+               AND ( \
+                   NOT (a.DEPARTAMENTO <=> COALESCE(p1.dpto_canon, p2.dpto_canon, al3.DEPARTAMENTO)) \
+                   OR NOT (a.ZONA <=> dz.ZONA) \
+               )"
+        ))
+        .bind(periodo)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| DatabaseError::QueryFailed {
+            target: format!("{reports_db}.asignaciones normalize departamento/zona"),
+            source: e,
+        })?;
+
+        for tmp in ["tmp_dz_docs", "tmp_dz_p1", "tmp_dz_p2"] {
+            let _ = sqlx::query(&format!("DROP TEMPORARY TABLE IF EXISTS `{tmp}`"))
+                .execute(&mut **tx)
+                .await;
+        }
+
         Ok(())
     }
 
